@@ -21,10 +21,10 @@ Tether is built for people who want a self-managed sync workflow across desktop 
 
 ## How it works
 
-1. Create your own Google Cloud OAuth app.
-2. Use Tether's hosted setup pages for the OAuth homepage, privacy policy, terms, logo, and redirect URI.
+1. Create a Google Cloud OAuth client in Personal mode with the Google account you use for Drive.
+2. Enable the Google Drive API in your project and use Tether's callback URL as the authorized redirect URI.
 3. Paste your client ID and client secret into Tether.
-4. Sign in with Google from inside Obsidian.
+4. Sign in with the same Google account from inside Obsidian.
 5. Choose a Google Drive folder for Tether to use.
 6. Tether creates a vault-named folder inside that Drive folder and keeps both sides in sync.
 
@@ -51,14 +51,12 @@ Until the community listing is live, you can install Tether manually:
 ## Quick start
 
 1. Open the Tether settings tab in Obsidian.
-2. Select `Open Guide` if you want the in-app screenshot walkthrough.
-3. Configure Google Cloud with the hosted Tether URLs listed in the guide.
-4. Add your Google Cloud `Client ID` and `Client Secret`.
-5. Select `Open Login Page`, sign in with Google, and paste the returned URL into `Authorization URL`.
+2. Create your own Google Cloud credentials in Personal mode using `Open Guide` or the [walkthrough below](#full-google-cloud-setup).
+3. Paste your `Client ID` and `Client Secret`, then select `Continue`.
+4. Select `Open Login Page` and sign in with the Google account that created the Personal mode app.
+5. Paste the full URL from Tether's callback page into `Authorization URL` and select `Verify Login`.
 6. Choose the Google Drive folder you want Tether to use.
 7. Tether starts an initial push after folder selection. When Obsidian opens later, Tether pulls Drive changes first, and the interval timer pushes local changes.
-
-> Important: if your Google Cloud OAuth app stays `External` + `Testing`, Google issues Drive refresh tokens that expire after 7 days. After confirming the setup works, move the OAuth app to `In production` in Google Cloud, then log in to Tether once more so Google issues a new refresh token. Tether can refresh normal access tokens automatically, but no local plugin can keep using a refresh token after Google expires or revokes it.
 
 ## iOS setup
 
@@ -144,110 +142,54 @@ This is an editor layout workaround, not a conversion of the ink. It leaves stro
 
 ## Full Google Cloud setup
 
-Tether includes an in-app setup guide with screenshots. If you prefer a GitHub-readable version, expand the walkthrough below.
+Use **Personal mode** when you sync with your own Google account. Only the account that creates the Personal mode app can authorize it. Google skips app verification and the unverified-app warning for that account, and the seven-day Testing token limit does not apply. [Google's Personal mode guide](https://support.google.com/cloud/answer/15544987?hl=en#quick_setup_personal)
 
 <details>
 <summary>Open the full setup walkthrough</summary>
 
-### 1. Create a Google Cloud project
+### 1. Create a Personal mode OAuth client
 
-1. Go to [Google Cloud Console](https://console.cloud.google.com/).
-2. Select or create a project.
-3. Create a new project named `Tether-Sync`.
-
-### 2. Enable the Google Drive API
-
-1. Open `APIs & Services`.
-2. Open `Library`.
-3. Search for `Google Drive API`.
-4. Open it and select `Enable`.
-
-### 3. Configure the OAuth consent screen
-
-1. Open `OAuth consent screen`.
-2. Select `Get started`.
-3. Use `Tether` as the app name.
-4. Choose your support email.
-5. Select `External`.
-6. Add your email under developer contact info.
-7. Accept the Google API Services: User Data Policy and create the app.
-
-### 4. Add Tether branding and app domain links
-
-Use the hosted Tether support site for the values Google asks for during branding and OAuth setup:
-
-```text
-Homepage URL: https://llewellyn500.github.io/obsidian-tether/
-Privacy Policy URL: https://llewellyn500.github.io/obsidian-tether/privacy.html
-Terms of Service URL: https://llewellyn500.github.io/obsidian-tether/terms.html
-Authorized Domain: llewellyn500.github.io
-Logo URL: https://llewellyn500.github.io/obsidian-tether/assets/tether-google-cloud-logo.png
-```
-
-1. Open `Branding`.
-2. Add the app homepage, privacy policy, and terms of service URLs.
-3. Add `llewellyn500.github.io` under authorized domains if Google asks for an authorized domain.
-4. Download the logo from the logo URL above and upload it as the app logo.
-5. Save or publish the branding changes when Google allows it.
-
-If Google requires a verified custom domain before full verification, you can still use these pages for setup while testing, then point a custom domain at the same GitHub Pages site later.
-
-### 5. Add the required scopes
-
-1. Open `Data Access`.
-2. Select `Add or remove scopes`.
-3. Add this scope string:
-
-```text
-https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/drive.metadata.readonly openid email
-```
-
-4. Update and save.
-
-### 6. Create an OAuth client
-
-1. Open `Audience` and add your email as a test user.
-2. Open `Clients` and select `Create client`.
-3. Choose `Web application`.
-4. Set the client name to `Tether Sync`.
-5. Add this redirect URI:
+1. Open [Google's Personal mode setup](https://console.cloud.google.com/auth/overview/personal) and sign in with the Google account you want Tether to sync with.
+2. Create a Personal mode project or select an existing Personal mode project.
+3. Choose `Web application` and enter the following value under `Authorized redirect URIs`.
 
 ```text
 https://llewellyn500.github.io/obsidian-tether/oauth/callback.html
 ```
 
-6. Create the client.
-7. Copy the generated client ID and client secret into Tether.
+4. Create the client. Save the `Client ID` and `Client Secret` before closing the dialog.
 
-### 7. Authenticate in Tether
+### 2. Enable the Google Drive API
 
-1. Open Tether settings in Obsidian.
-2. Select `Open Login Page`.
-3. Sign in to Google.
-4. When you are redirected to Tether's callback page, copy the full URL shown on the page.
-5. Paste it into `Authorization URL`.
-6. Select `Verify Login`.
-7. After your first successful login, return to `Audience` in Google Cloud and publish the OAuth app to `In production` to avoid weekly re-logins. If it remains `External` + `Testing`, Google expires Drive refresh tokens after 7 days. After changing the publishing status, log in to Tether again so Google issues a fresh refresh token.
+1. Select the same project in Google Cloud Console.
+2. Open `APIs & Services` → `Library`, search for `Google Drive API`, and select `Enable`.
 
-### 8. Choose a sync folder
+### 3. Connect Tether
+
+1. In Obsidian, open Tether settings, paste your `Client ID` and `Client Secret`, and select `Continue`.
+2. Select `Open Login Page`, sign in with the Google account that created the Personal mode app, and grant the requested Drive permissions.
+3. Copy the full URL shown on Tether's callback page, paste it into `Authorization URL`, and select `Verify Login`.
+
+### 4. Choose a sync folder
 
 1. Select `Select Folder`.
 2. Pick an existing Google Drive folder or create a new one.
 3. Tether will create a subfolder named after your vault inside that folder.
+
+### If you already have an External project
+
+You can keep using your current project, credentials, and billing setup. To remove the warning on that project, submit Tether's Drive permissions for review in Google Auth Platform → Verification Center. [Google's verification guide](https://developers.google.com/identity/protocols/oauth2/production-readiness/restricted-scope-verification)
+
+Google sets Personal mode when you create a project. If you prefer this route, create a separate Personal mode project alongside your External project. In Tether, select `Log Out` if you're signed in, then select `Edit Keys`, paste the new credentials, and sign in with the Google account that created the Personal mode app. Repeat on every device or vault that uses the old credentials.
 
 ### Troubleshooting folder picker 403 errors
 
 If login succeeds but `Select Folder` fails with `Google Drive API Error` or `status 403`, check these items in the same Google Cloud project that owns your OAuth client:
 
 1. Open `APIs & Services` > `Library` and confirm `Google Drive API` is enabled.
-2. Open `Google Auth Platform` > `Data Access` and confirm these scopes are added:
-
-```text
-https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/drive.metadata.readonly openid email
-```
-
-3. If the OAuth app is still in `Testing`, open `Audience` and confirm the user's Google account is added as a test user.
-4. If you changed scopes, test users, or API enablement after the user already logged in, have them log out of Tether and log in again before selecting a folder.
+2. For a Personal mode client, confirm you're signed in with the Google account that created it and granted the requested Drive permissions.
+3. If you're still using an External app in `Testing`, open `Audience` and confirm your Google account is listed under `Test users`.
+4. If you changed OAuth settings or permissions, log out of Tether and sign in again before selecting a folder.
 5. If this is a Google Workspace account, an admin policy may block third-party Drive apps until the app is allowed by the workspace admin.
 
 </details>

@@ -3,8 +3,9 @@
 <head>
 	<meta charset="utf-8">
 	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<meta name="color-scheme" content="light dark">
 	<title>Tether Google Cloud Setup</title>
-	<meta name="description" content="Google Cloud OAuth values for configuring Tether.">
+	<meta name="description" content="Set up your own Google Cloud OAuth client for Tether in Personal mode.">
 	<link rel="icon" href="assets/tether-google-cloud-logo.png">
 	<link rel="stylesheet" href="assets/site.css">
 </head>
@@ -25,42 +26,37 @@
 		<section class="section">
 			<div class="section-header">
 				<p class="eyebrow">Google Auth Platform</p>
-				<h1>Google Cloud Setup Values</h1>
-				<p class="lead">Use these exact values when configuring Tether's OAuth consent screen, app domain links, and OAuth client redirect URI.</p>
+				<h1>Set up Tether with Google</h1>
+				<p class="lead">Use Personal mode to sync with your own Google account. Google skips app verification, the unverified-app warning, and the seven-day Testing token limit for this setup.</p>
+				<a class="button" href="https://console.cloud.google.com/auth/overview/personal">Open Google Personal mode setup</a>
 			</div>
 
 			<div class="code-list">
-				<div class="code-row"><span>Application name</span><code>Tether</code></div>
-				<div class="code-row"><span>Application home page</span><code>https://llewellyn500.github.io/obsidian-tether/</code></div>
-				<div class="code-row"><span>Privacy policy</span><code>https://llewellyn500.github.io/obsidian-tether/privacy.html</code></div>
-				<div class="code-row"><span>Terms of service</span><code>https://llewellyn500.github.io/obsidian-tether/terms.html</code></div>
-				<div class="code-row"><span>Authorized domain</span><code>llewellyn500.github.io</code></div>
 				<div class="code-row"><span>Authorized redirect URI</span><code>https://llewellyn500.github.io/obsidian-tether/oauth/callback.html</code></div>
-				<div class="code-row"><span>Logo file</span><code>https://llewellyn500.github.io/obsidian-tether/assets/tether-google-cloud-logo.png</code></div>
-				<div class="code-row"><span>Scopes</span><code>https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/drive.metadata.readonly openid email</code></div>
 			</div>
 		</section>
 
 		<section class="section tight">
 			<div class="grid">
 				<article class="card accent">
-					<h3>1. Add branding</h3>
-					<p>In Google Auth Platform, open Branding. Set the app name, support email, logo, homepage, privacy policy, and terms links.</p>
+					<h3>1. Create your OAuth client</h3>
+					<p>Sign in with the Google account you use for Drive. Create or select a Personal mode project, choose Web application, and add the redirect URI above. Save the Client ID and Client Secret before closing the dialog.</p>
 				</article>
 				<article class="card teal">
-					<h3>2. Add data access</h3>
-					<p>Open Data Access and add the Drive, Drive metadata, openid, and email scopes listed above.</p>
+					<h3>2. Enable Google Drive</h3>
+					<p>In the same project, open APIs &amp; Services → Library. Search for Google Drive API and select Enable.</p>
 				</article>
 				<article class="card gold">
-					<h3>3. Publish after testing</h3>
-					<p>Keep Testing while setup is incomplete. After one successful login, publish to In production, then log in to Tether again for a fresh refresh token.</p>
+					<h3>3. Connect Tether</h3>
+					<p>Paste your credentials into Tether settings and select Continue. Select Open Login Page, sign in with the same Google account, and grant the Drive permissions. Copy the full URL from the callback page, paste it into Authorization URL, and select Verify Login. Then select your sync folder.</p>
 				</article>
 			</div>
 		</section>
 
 		<section class="section tight">
 			<div class="notice">
-				If Google requires additional verification, complete the requested Google verification steps. Publishing to production avoids the normal 7-day Testing refresh-token expiry, but unverified apps may still show Google's warning screen or user cap.
+				<strong>Already have an External project?</strong> You can keep using your current project and billing setup. To remove the warning on that project, submit the Drive permissions in Google Auth Platform → <a href="https://console.cloud.google.com/auth/verification">Verification Center</a>.
+				<p>Google sets Personal mode when you create a project. If you prefer this route, create a separate Personal mode project alongside your existing project. In Tether, select Log Out if you're signed in, then select Edit Keys and replace your credentials. Sign in with the account that created the Personal mode app. Repeat on every device or vault that uses the old credentials.</p>
 			</div>
 		</section>
 
@@ -77,10 +73,10 @@
 				<p>If login succeeds but Tether cannot load Google Drive folders, Google is denying the Drive API request. Check these items in the same Google Cloud project that owns the OAuth client.</p>
 			</div>
 			<ol class="value-list">
-				<li>Open APIs & Services > Library and confirm Google Drive API is enabled.</li>
-				<li>Open Google Auth Platform > Data Access and confirm the Drive, Drive metadata, openid, and email scopes are added.</li>
-				<li>If the app is still in Testing, open Audience and confirm the user's Google account is listed as a test user.</li>
-				<li>If scopes or tester access changed after login, log out of Tether and log in again before selecting a folder.</li>
+				<li>Open APIs &amp; Services → Library and confirm Google Drive API is enabled.</li>
+				<li>For Personal mode, confirm you signed in with the account that created the app and granted the requested Drive permissions.</li>
+				<li>If you're still using an External app in Testing, open Audience and confirm your Google account is listed under Test users.</li>
+				<li>If you changed OAuth settings or permissions, log out of Tether and sign in again before selecting a folder.</li>
 				<li>For Google Workspace accounts, ask the workspace admin whether third-party Drive apps are blocked.</li>
 			</ol>
 		</section>

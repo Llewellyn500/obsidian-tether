@@ -2477,15 +2477,14 @@ var FolderSuggestModal = class extends import_obsidian6.Modal {
     const steps = this.getFolderFetchSteps(error);
     const list = parent.createEl("ol", { cls: "gdrive-folder-error-steps" });
     steps.forEach((step) => list.createEl("li", { text: step }));
-    new import_obsidian6.Setting(parent).setName("Try again").setDesc("After updating Google Cloud settings, log in again if you changed scopes or tester access.").addButton((btn) => btn.setButtonText("Retry").setCta().onClick(() => this.render()));
+    new import_obsidian6.Setting(parent).setName("Try again").setDesc("If you changed OAuth settings or permissions, sign in to Tether again before retrying.").addButton((btn) => btn.setButtonText("Retry").setCta().onClick(() => this.render()));
   }
   getFolderFetchSteps(error) {
     if (error instanceof GoogleDriveApiError && error.status === 403) {
       const steps = [
         "In Google Cloud, confirm the Google Drive API is enabled for the same project that owns this OAuth client.",
-        "Open Google Auth Platform > Data Access and confirm the Drive, Drive metadata, openid, and email scopes are added.",
-        "If the OAuth app is still in Testing, confirm this Google account is listed under Audience > Test users.",
-        "If you changed scopes or test users, log out of Tether and log in again before selecting a folder."
+        "For Personal mode, sign in with the Google account that created the app and grant the requested Drive permissions.",
+        "For an External app, check the requested Drive scopes under Data Access. If it is still in Testing, confirm your account is listed under Audience > Test users."
       ];
       if (error.hint) {
         return [error.hint, ...steps];
@@ -2538,16 +2537,8 @@ var CreateFolderModal = class extends import_obsidian6.Modal {
 
 // ui/setup-guide.ts
 var import_obsidian7 = require("obsidian");
-var SETUP_GUIDE_IMAGE_BASE_URL = "https://raw.githubusercontent.com/Llewellyn500/obsidian-tether/main/images";
-var TETHER_HOME_URL = "https://llewellyn500.github.io/obsidian-tether/";
-var TETHER_PRIVACY_URL = "https://llewellyn500.github.io/obsidian-tether/privacy.html";
-var TETHER_TERMS_URL = "https://llewellyn500.github.io/obsidian-tether/terms.html";
+var PERSONAL_MODE_SETUP_URL = "https://console.cloud.google.com/auth/overview/personal";
 var TETHER_REDIRECT_URI = "https://llewellyn500.github.io/obsidian-tether/oauth/callback.html";
-var TETHER_LOGO_URL = "https://llewellyn500.github.io/obsidian-tether/assets/tether-google-cloud-logo.png";
-var TETHER_AUTHORIZED_DOMAIN = "llewellyn500.github.io";
-function getSetupGuideImageUrl(imageName) {
-  return `${SETUP_GUIDE_IMAGE_BASE_URL}/${imageName}.png`;
-}
 var SetupGuideModal = class extends import_obsidian7.Modal {
   constructor(app) {
     super(app);
@@ -2556,136 +2547,46 @@ var SetupGuideModal = class extends import_obsidian7.Modal {
     const { contentEl } = this;
     contentEl.empty();
     contentEl.addClass("gdrive-setup-modal");
-    contentEl.createEl("h2", { text: "\u{1F680} Tether: Full Setup Guide" });
-    const subtitle = contentEl.createEl("p", {
-      text: "Follow these steps to configure your Google Cloud project. This ensures full vault sync (including hidden folders) works perfectly."
+    contentEl.createEl("h2", { text: "Set up Tether with Google" });
+    const guide = contentEl.createDiv({ cls: "setup-steps-scroll" });
+    guide.setAttr("style", "max-height: 70vh; overflow-y: auto; padding-right: 10px; margin-bottom: 20px;");
+    guide.createEl("p", {
+      text: "Use Personal mode to sync with your own Google account. Google skips app verification, the unverified-app warning, and the seven-day Testing token limit for this setup."
     });
-    subtitle.setAttr("style", "opacity: 0.8; margin-bottom: 16px;");
-    const stepsContainer = contentEl.createDiv({ cls: "setup-steps-scroll" });
-    stepsContainer.setAttr("style", "max-height: 70vh; overflow-y: auto; padding-right: 10px; margin-bottom: 20px;");
-    const steps = [
-      { text: "Go to Google Cloud Console", image: "step-1" },
-      { text: 'Click "Select a project"', image: "step-2" },
-      { text: 'Click "New project"', image: "step-3" },
-      { text: 'In the project name field, type "Tether-Sync"', image: "step-4" },
-      { text: 'Click "Create"', image: "step-5" },
-      { text: 'Click "APIs & Services"', image: "step-6" },
-      { text: 'Click "Library"', image: "step-7" },
-      { text: 'Click the "Search for APIs & Services" field.', image: "step-8" },
-      { text: 'Type "Google drive"' },
-      { text: 'Click "google drive api"', image: "step-10" },
-      { text: 'Click "Google Drive API"', image: "step-11" },
-      { text: 'Click "Enable"', image: "step-12" },
-      { text: 'Click "OAuth consent screen"', image: "step-13" },
-      { text: 'Click "Get started"', image: "step-14" },
-      { text: 'Click the "App name" field.', image: "step-15" },
-      { text: 'Type "Tether"' },
-      { text: "Click User Support email.", image: "step-17" },
-      { text: "Click your email address from the dropdown." },
-      { text: 'Click "External"', image: "step-19" },
-      { text: `Pick the developer's "Email address" (Developer contact info)`, image: "step-20" },
-      { text: 'Click the "I agree to the Google API Services: User Data Policy." field.' },
-      { text: 'Click "Create"', image: "step-22" },
-      {
-        text: "Open Branding and add this homepage URL:",
-        codeBlock: TETHER_HOME_URL
-      },
-      {
-        text: "Add this privacy policy URL:",
-        codeBlock: TETHER_PRIVACY_URL
-      },
-      {
-        text: "Add this terms of service URL:",
-        codeBlock: TETHER_TERMS_URL
-      },
-      {
-        text: "Add this authorized domain if Google asks for one:",
-        codeBlock: TETHER_AUTHORIZED_DOMAIN
-      },
-      {
-        text: "Download this logo and upload it as the Google Cloud app logo:",
-        codeBlock: TETHER_LOGO_URL
-      },
-      { text: 'Click "Data Access"', image: "step-23" },
-      { text: 'Click "Add or remove scopes"', image: "step-24" },
-      {
-        text: "Copy the scope string below:",
-        codeBlock: "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/drive.metadata.readonly openid email"
-      },
-      { text: 'Paste the string in the "Manually add scopes" field.', image: "step-26" },
-      { text: 'Click "Add to table"', image: "step-27" },
-      { text: 'Click "Update"', image: "step-28" },
-      { text: 'Click "Save"', image: "step-29" },
-      { text: 'Click "Audience"', image: "step-30" },
-      { text: 'Click "Add users"', image: "step-31" },
-      { text: "Add your email as a user." },
-      { text: 'Click "Clients"', image: "step-33" },
-      { text: 'Click "Create client"', image: "step-34" },
-      { text: 'Choose "Web application" as the application type.', image: "step-35" },
-      { text: 'Type "Tether Sync" in the "Name" field.', image: "step-36" },
-      {
-        text: "Copy the redirect URI below:",
-        codeBlock: TETHER_REDIRECT_URI
-      },
-      { text: 'Click the "Add URI" icon.', image: "step-38" },
-      { text: 'Paste the redirect URI in the "URIs 1" field.', image: "step-39" },
-      { text: 'Click "Create"' },
-      { text: "Copy the Client ID and paste it in Tether's settings." },
-      { text: "Copy the Client Secret and paste it in Tether's settings.", image: "step-42" }
+    const steps = guide.createEl("ol");
+    const createProject = steps.createEl("li");
+    createProject.createEl("a", {
+      text: "Open Google Personal mode setup",
+      href: PERSONAL_MODE_SETUP_URL,
+      cls: "external-link"
+    });
+    createProject.appendText(" with the Google account you use for Drive. Create or select a Personal mode project.");
+    const createClient = steps.createEl("li", {
+      text: "Choose Web application and add this value under Authorized redirect URIs."
+    });
+    const redirect = createClient.createEl("code", { text: TETHER_REDIRECT_URI });
+    redirect.setAttr("style", "display: block; margin: 8px 0; padding: 8px; overflow-wrap: anywhere; user-select: all;");
+    const remainingSteps = [
+      "Create the client. Save the Client ID and Client Secret before closing the dialog.",
+      "In the same project, open APIs & Services \u2192 Library, search for Google Drive API, and select Enable.",
+      "Paste your credentials into Tether settings and select Continue.",
+      "Select Open Login Page, sign in with the same Google account, and grant the requested Drive permissions.",
+      "Copy the full URL from the callback page, paste it into Authorization URL, and select Verify Login.",
+      "Select a Drive folder. Tether starts by pushing this local vault into a subfolder named after the vault."
     ];
-    steps.forEach((step, index) => {
-      const stepDiv = stepsContainer.createDiv({ cls: "setup-step" });
-      stepDiv.setAttr("style", "margin-bottom: 24px; border-bottom: 1px solid var(--background-modifier-border); padding-bottom: 20px;");
-      const headerEl = stepDiv.createEl("div");
-      headerEl.setAttr("style", "display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px;");
-      const badge = headerEl.createEl("span", { text: `${index + 1}` });
-      badge.setAttr("style", "display: inline-flex; align-items: center; justify-content: center; min-width: 28px; height: 28px; border-radius: 50%; background: var(--interactive-accent); color: var(--text-on-accent); font-weight: 700; font-size: 13px; flex-shrink: 0;");
-      const textEl = headerEl.createEl("span", { text: step.text });
-      textEl.setAttr("style", "font-size: 15px; line-height: 1.5;");
-      if (step.codeBlock) {
-        const codeWrapper = stepDiv.createEl("div");
-        codeWrapper.setAttr("style", "position: relative; margin-top: 8px; border-radius: 6px; overflow: hidden;");
-        const code = codeWrapper.createEl("code", { text: step.codeBlock });
-        code.setAttr("style", "display: block; background: var(--code-background); padding: 12px 14px; color: var(--code-normal); font-size: 13px; word-break: break-all; border-radius: 6px; border: 1px solid var(--background-modifier-border); font-family: var(--font-monospace); user-select: all; cursor: text;");
-      }
-      if (step.image) {
-        const img = stepDiv.createEl("img");
-        img.setAttr("src", getSetupGuideImageUrl(step.image));
-        img.setAttr("alt", `Screenshot for Step ${index + 1}`);
-        img.setAttr("loading", "lazy");
-        img.setAttr("style", "max-width: 100%; border: 1px solid var(--background-modifier-border); border-radius: 6px; display: block; margin-top: 10px; min-height: 40px; background: var(--background-secondary);");
-      }
+    remainingSteps.forEach((text) => steps.createEl("li", { text }));
+    guide.createEl("h3", { text: "If you already have an External project" });
+    guide.createEl("p", {
+      text: "You can keep using your current project and billing setup. To remove the warning on that project, submit the Drive permissions in Google Auth Platform \u2192 Verification Center."
     });
-    const finalStep = stepsContainer.createDiv({ cls: "setup-step" });
-    finalStep.setAttr("style", "margin-bottom: 24px; padding-bottom: 20px;");
-    const finalHeader = finalStep.createEl("h3", { text: "\u{1F510} Final Step: Authentication" });
-    finalHeader.setAttr("style", "margin-top: 8px; margin-bottom: 12px;");
-    const loginSteps = [
-      'In Obsidian settings for Tether, click "Open Login Page".',
-      "Log in with your Google account.",
-      "You will be redirected to Tether's callback page. Copy the full URL shown there.",
-      'Paste that URL into the "Authorization URL" box in Obsidian and click Verify Login.',
-      "Select your Google Drive folder. Tether will start with an initial push from this local vault.",
-      "On future app opens and after plugin updates, Tether pulls Drive changes first. The interval timer pushes local edits back to Drive.",
-      "If Select Folder shows a 403 error, confirm Google Drive API is enabled, the required Drive scopes are added, and this Google account is added under Audience > Test users if the app is still in Testing.",
-      "If you changed API access, scopes, or test users after logging in, log out of Tether and log in again before selecting a folder.",
-      "After your first successful login, return to Audience in Google Cloud and publish the app to In production to avoid weekly re-logins.",
-      "After changing the publishing status, log in to Tether again so Google issues a fresh refresh token."
-    ];
-    const list = finalStep.createEl("ol");
-    list.setAttr("style", "padding-left: 22px; line-height: 1.8;");
-    loginSteps.forEach((text) => {
-      list.createEl("li", { text });
+    guide.createEl("p", {
+      text: "Google sets Personal mode when you create a project. If you prefer this route, create a separate Personal mode project alongside your External project. In Tether, select Log Out if you are signed in, then select Edit Keys and replace your credentials. Sign in with the account that created the Personal mode app. Repeat on every device or vault using the old credentials."
     });
-    const readyBanner = contentEl.createEl("div");
-    readyBanner.setAttr("style", "text-align: center; padding: 12px; margin-bottom: 8px; border-radius: 8px; background: var(--background-secondary);");
-    readyBanner.createEl("span", { text: "\u{1F389} You are ready to go!" }).setAttr("style", "font-weight: 700; font-size: 16px;");
-    const btnContainer = contentEl.createDiv({ cls: "modal-button-container" });
-    btnContainer.createEl("button", { text: "Got it, let's go!", cls: "mod-cta" }).onClickEvent(() => this.close());
+    const buttons = contentEl.createDiv({ cls: "modal-button-container" });
+    buttons.createEl("button", { text: "Done", cls: "mod-cta" }).onClickEvent(() => this.close());
   }
   onClose() {
-    const { contentEl } = this;
-    contentEl.empty();
+    this.contentEl.empty();
   }
 };
 

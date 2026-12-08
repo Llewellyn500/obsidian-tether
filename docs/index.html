@@ -3,6 +3,7 @@
 <head>
 	<meta charset="utf-8">
 	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<meta name="color-scheme" content="light dark">
 	<title>Tether - Google Drive sync for Obsidian</title>
 	<meta name="description" content="Tether is an Obsidian plugin that syncs a vault with Google Drive using the user's own Google Cloud OAuth project.">
 	<link rel="icon" href="assets/tether-google-cloud-logo.png">
@@ -32,7 +33,7 @@
 					<h1>Tether</h1>
 					<p class="lead">Tether keeps an Obsidian vault in sync with Google Drive using the user's own Google Cloud OAuth project and local Obsidian plugin settings.</p>
 					<div class="hero-actions">
-						<a class="button" href="setup.html">Use These OAuth URLs</a>
+						<a class="button" href="setup.html">Set up Google Drive</a>
 						<a class="button secondary" href="privacy.html">Read Privacy Policy</a>
 					</div>
 				</div>
@@ -65,22 +66,8 @@
 
 		<section class="section">
 			<div class="section-header">
-				<h2>Google Cloud Values</h2>
-				<p>Use these values when configuring OAuth branding, app domains, and redirect settings in Google Cloud.</p>
-			</div>
-			<div class="code-list">
-				<div class="code-row"><span>Homepage URL</span><code>https://llewellyn500.github.io/obsidian-tether/</code></div>
-				<div class="code-row"><span>Privacy Policy URL</span><code>https://llewellyn500.github.io/obsidian-tether/privacy.html</code></div>
-				<div class="code-row"><span>Terms of Service URL</span><code>https://llewellyn500.github.io/obsidian-tether/terms.html</code></div>
-				<div class="code-row"><span>Authorized Redirect URI</span><code>https://llewellyn500.github.io/obsidian-tether/oauth/callback.html</code></div>
-				<div class="code-row"><span>Authorized Domain</span><code>llewellyn500.github.io</code></div>
-				<div class="code-row"><span>Google Cloud Logo Upload</span><code>https://llewellyn500.github.io/obsidian-tether/assets/tether-google-cloud-logo.png</code></div>
-			</div>
-		</section>
-
-		<section class="section tight">
-			<div class="notice">
-				Tether is not affiliated with Google or Obsidian. Google may still show an unverified app warning until the OAuth project completes any required Google verification.
+				<h2>Google Cloud setup</h2>
+				<p>Create a Personal mode OAuth client with the Google account you use for Drive. Follow the <a href="setup.html">setup guide</a> for the redirect URI and steps to connect Tether.</p>
 			</div>
 		</section>
 	</main>

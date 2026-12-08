@@ -114,7 +114,7 @@ export class FolderSuggestModal extends Modal {
 
 		new Setting(parent)
 			.setName('Try again')
-			.setDesc('After updating Google Cloud settings, log in again if you changed scopes or tester access.')
+			.setDesc('If you changed OAuth settings or permissions, sign in to Tether again before retrying.')
 			.addButton(btn => btn
 				.setButtonText('Retry')
 				.setCta()
@@ -125,9 +125,8 @@ export class FolderSuggestModal extends Modal {
 		if (error instanceof GoogleDriveApiError && error.status === 403) {
 			const steps = [
 				'In Google Cloud, confirm the Google Drive API is enabled for the same project that owns this OAuth client.',
-				'Open Google Auth Platform > Data Access and confirm the Drive, Drive metadata, openid, and email scopes are added.',
-				'If the OAuth app is still in Testing, confirm this Google account is listed under Audience > Test users.',
-				'If you changed scopes or test users, log out of Tether and log in again before selecting a folder.'
+				'For Personal mode, sign in with the Google account that created the app and grant the requested Drive permissions.',
+				'For an External app, check the requested Drive scopes under Data Access. If it is still in Testing, confirm your account is listed under Audience > Test users.'
 			];
 
 			if (error.hint) {
