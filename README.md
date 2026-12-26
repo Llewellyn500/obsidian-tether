@@ -1,7 +1,5 @@
 <div align="center">
 
-<img src="docs/assets/tether-google-cloud-logo.png" alt="Tether logo" width="96">
-
 # Tether
 
 **Your Obsidian vault, on all your devices.**
