@@ -1,3 +1,8 @@
+## Tether 2.0.4
+
+- Automatically clear unedited Tether recovery copies only after the original matches the verified Drive revision and the agreement is saved. Failed or unresolved conflicts keep their copies.
+- Clean up older resolved recovery files during the local inventory. Timestamp-only legacy backups move to local trash; edited, open and orphaned recovery copies are protected.
+
 ## Tether 2.0.3
 
 - Faster mobile inventories and incremental checks: retry unavailable or changing files individually instead of replaying the complete Drive history.

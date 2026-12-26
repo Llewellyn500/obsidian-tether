@@ -133,6 +133,7 @@ test('ambiguous checklist edits preserve both notes and remain reviewable after 
 	await left.sync();
 	assert.equal(await a.adapter.read('Note.md'), task);
 	assert.equal(resumed.stateManager.pending.size, 0);
+	assert.equal((await b.adapter.list('')).files.filter(path=>path.includes('Tether recovery')).length,0);
 });
 
 test('an unresolved startup conflict does not repeat the local inventory on every app poll', async t => {
@@ -194,6 +195,7 @@ test('offline edits merge after restart and a reviewed conflict converges on bot
 	await left.sync();
 	assert.equal(await a.adapter.read('Note.md'), 'first\nsecond\n');
 	assert.equal(again.stateManager.pending.size, 0);
+	assert.equal((await b.adapter.list('')).files.filter(path=>path.includes('Tether recovery')).length,0);
 });
 
 test('chained moves, a remote edit and a folder rename keep the original ID', async t => {
@@ -1341,7 +1343,7 @@ test('missing hidden metadata checkpoints the cursor and does not repeat full in
  assert.equal(right.stateManager.get(ROOT)?.remoteRetries,undefined);
 });
 
-test('hidden conflicts prefer Drive within two minutes, otherwise preserve Drive and use the newer local copy',async t=>{
+test('hidden conflicts prefer Drive within two minutes, otherwise use newer local copy and clean recovery files',async t=>{
  const {a,b,left,right,drive}=await pair(t);
  const paths=['.obsidian/near.json','.obsidian/newer.json'];
  for(const path of paths){await a.adapter.write(path,'baseline');await left.queueChange(path,{kind:'write'});}
@@ -1359,10 +1361,7 @@ test('hidden conflicts prefer Drive within two minutes, otherwise preserve Drive
  const id=left.stateManager.get(paths[1])!.driveId;
  assert.equal(new TextDecoder().decode(await drive.downloadFile(id)),'local change');
  const recovery=(await b.adapter.list('.obsidian')).files.filter(path=>path.includes('Tether recovery'));
- assert.ok(recovery.some(path=>path.includes('near')&&path.includes('local')));
- assert.ok(recovery.some(path=>path.includes('newer')&&path.includes('drive')));
- assert.equal(await b.adapter.read(recovery.find(path=>path.includes('near'))!),'local change');
- assert.equal(await b.adapter.read(recovery.find(path=>path.includes('newer'))!),'drive change');
+ assert.deepEqual(recovery,[]);
 });
 
 
@@ -1380,4 +1379,47 @@ test('a replacement hidden Drive file at the same path repairs an unavailable tr
  assert.equal(right.stateManager.get(path)?.driveId,newId);
  assert.equal(right.stateManager.get(ROOT)?.remoteRetries,undefined);
  assert.equal(right.stats.conflicts.length,0);
+});
+
+
+test('resolved choices remove only unedited recovery copies after agreement',async t=>{
+ const {a,b,left,right,drive,id}=await pair(t,'Original');
+ await a.adapter.write('Note.md','Drive version');await left.queueChange('Note.md',{kind:'write'});await left.sync();
+ await b.adapter.write('Note.md','Device version');await right.queueChange('Note.md',{kind:'write'});await right.sync();
+ const saved=right.stats.conflicts[0];assert.ok(await b.adapter.exists(saved.path));
+ const unrelated='Note (Tether recovery letters).md';
+ const edited='Note (Tether recovery 0123456789ab).md';
+ await b.adapter.write(unrelated,'unrelated');await b.adapter.write(edited,'edited backup');
+ await right.resolveConflict(saved,'remote');await right.sync();
+ assert.equal(await b.adapter.read('Note.md'),'Drive version');
+ assert.equal(new TextDecoder().decode(await drive.downloadFile(id)),'Drive version');
+ assert.equal(await b.adapter.exists(saved.path),false);
+ assert.equal(await b.adapter.exists('Note (Tether recovery local '+digest(encode('Device version')).slice(0,12)+').md'),false);
+ assert.equal(await b.adapter.read(unrelated),'unrelated');assert.equal(await b.adapter.read(edited),'edited backup');
+});
+
+test('startup cleans old unedited snapshots for an agreed note, not orphans or edited copies',async t=>{
+ const {b,right}=await pair(t,'Original');
+ const old='Note (Tether recovery '+digest(encode('old Drive version')).slice(0,12)+').md';
+ const legacy='Note (Tether recovery local '+Date.now()+').md';
+ const orphan='Missing (Tether recovery '+digest(encode('orphan')).slice(0,12)+').md';
+ const edited='Note (Tether recovery '+digest(encode('before edit')).slice(0,12)+').md';
+ await b.adapter.write(old,'old Drive version');await b.adapter.write(legacy,'old local version');
+ await b.adapter.write(orphan,'orphan');await b.adapter.write(edited,'after edit');
+ const resumed=await b.restart();await resumed.sync();
+ assert.equal(await b.adapter.exists(old),false);assert.equal(await b.adapter.exists(legacy),false);
+ assert.equal((await b.adapter.list('.trash')).files.length,1);
+ assert.equal(await b.adapter.read(orphan),'orphan');assert.equal(await b.adapter.read(edited),'after edit');
+ assert.equal(await b.adapter.read('Note.md'),'Original');
+});
+
+test('recovery files survive failed decisions and disappear when the saved decision succeeds',async t=>{
+ const {a,b,left,right,drive,id}=await pair(t,'Original');
+ await a.adapter.write('Note.md','Drive version');await left.queueChange('Note.md',{kind:'write'});await left.sync();
+ await b.adapter.write('Note.md','Device version');await right.queueChange('Note.md',{kind:'write'});await right.sync();
+ const saved=right.stats.conflicts[0];await right.resolveConflict(saved,'remote');
+ const download=drive.downloadFile.bind(drive);drive.downloadFile=async fileId=>{if(fileId===id)throw new Error('offline');return download(fileId);};
+ await right.sync();assert.ok(await b.adapter.exists(saved.path));assert.equal(await b.adapter.read('Note.md'),'Device version');
+ drive.downloadFile=download;const resumed=await b.restart();await resumed.sync();
+ assert.equal(await b.adapter.exists(saved.path),false);assert.equal(await b.adapter.read('Note.md'),'Drive version');
 });

@@ -196,6 +196,8 @@ export class SyncEngine {
 	private forceRead = new Set<string>();
 	private cachedConflicts = new Map<string, { stat: Stat; conflict: SyncStats['conflicts'][number] }>();
 	private decisions = new Map<string, ConflictDecision>();
+	// Only known Tether recovery names are candidates; never scan for them on idle polls.
+	private recoveryCandidates = new Map<string, Set<string>>();
 
 	async queueChange(path: string, op: Operation) {
 		if (this.isExcluded(path) || this.applyingRemotePaths.has(path)) return;
@@ -361,6 +363,7 @@ export class SyncEngine {
 				if (this.stats.processed || !state.get(ROOT)?.lastSuccess) state.set(ROOT, { ...state.get(ROOT)!, lastSuccess });
 			}
 			await state.save();
+			if (!this.stats.failed) await this.cleanupSyncedRecoveryCopies();
 			const status = this.stats.failed ? 'Failed' : this.stats.conflicts.length ? 'Conflict'
 				: this.stats.deferred.length || visiblePending ? 'Pending' : 'Synced';
 			if (status === 'Synced') {
@@ -1206,7 +1209,7 @@ export class SyncEngine {
 			this.throwIfStopped();
 			if (!this.isExcluded(file)) {
 				items.add(file);
-			}
+			} else this.trackRecoveryCopy(file);
 		}
 		
 		for (const folder of result.folders) {
@@ -1362,6 +1365,7 @@ export class SyncEngine {
 			if (preferLocal) {
 				// Save the losing Drive bytes locally as an excluded recovery copy.
 				const backup = await this.verifiedRecoveryPath(path, 'drive', remote.sha256Checksum);
+				this.trackRecoveryCopy(backup);
 				if (!await this.app.vault.adapter.exists(backup) && !await this.downloadAndWrite(backup, remote)) {
 					this.transferDeferredToOriginal(backup, path);
 					return;
@@ -1378,7 +1382,7 @@ export class SyncEngine {
 				this.addDeferredFile(path, 'The original note has an open editor with unsaved changes or cannot be updated safely. Close it to continue.', 'close-note');
 				return;
 			}
-			await this.backupLocal(path);
+			await this.backupLocal(path, local.checksum);
 			await this.applyMerged(path, remote, local, decision.draft);
 			return;
 		}
@@ -1396,7 +1400,7 @@ export class SyncEngine {
 				this.addDeferredFile(path, 'A newer Drive copy is waiting. Close this note tab so Tether can apply it without interrupting your edits.', 'close-note');
 				return;
 			}
-			if (choice === 'remote') await this.backupLocal(path);
+			if (choice === 'remote') await this.backupLocal(path, local.checksum);
 			await this.download(path, remote, stat);
 			return;
 		}
@@ -1558,6 +1562,77 @@ export class SyncEngine {
 		return `${name} (Tether recovery ${suffix})${extension}`;
 	}
 
+	// The first format is the conflict snapshot; the second is a verified
+	// losing copy. Older releases also used a timestamp for local backups.
+	private recoveryInfo(path: string) {
+		const match = /^(.*) \(Tether recovery (?:([a-f0-9]{12})|(?:local|drive) ([a-f0-9]{12})(?: [0-9]+)?|local ([0-9]{13}))\)(\.[^/.]+)?$/.exec(path);
+		if (!match) return;
+		const original = match[1] + (match[5] || '');
+		if (this.isExcluded(original)) return;
+		return { original, hash: match[2] || match[3], created: match[4] ? Number(match[4]) : undefined };
+	}
+
+	private trackRecoveryCopy(path: string) {
+		const info = this.recoveryInfo(path);
+		if (!info) return;
+		let copies = this.recoveryCandidates.get(info.original);
+		if (!copies) this.recoveryCandidates.set(info.original, copies = new Set());
+		copies.add(path);
+	}
+
+	private async cleanupSyncedRecoveryCopies() {
+		const adapter = this.app.vault.adapter;
+		const state = this.stateManager;
+		for (const [path, copies] of this.recoveryCandidates) {
+			this.throwIfStopped();
+			const entry = state.get(path);
+			const ready = () => state.get(path) === entry && !state.pending.has(path) && !this.blocked.has(path);
+			if (!entry?.etag || entry.folder || entry.deletedAt || entry.upload || entry.preserved || !ready()) continue;
+			try {
+				const stat = await this.safeStat(path);
+				if (!stat || stat.type !== 'file' || !this.unchanged(entry, stat)) continue;
+				// Check actual disk bytes and the current Drive head, not a stale
+				// status label. Nothing is removed until agreement was saved.
+				const local = await localContent(adapter, path, stat, () => this.throwIfStopped());
+				if (local.checksum !== entry.etag || !this.sameLocalFile(stat, await this.safeStat(path))) continue;
+				const head = await this.lookup(entry.driveId);
+				const parent = state.get(parentOf(path) || ROOT)?.driveId;
+				if (!head || head.trashed || head.sha256Checksum !== entry.etag ||
+					head.name !== nameOf(path) || !head.parents?.includes(parent!) ||
+					this.revision(head) !== entry.revision) continue;
+				for (const copy of copies) {
+					this.throwIfStopped();
+					const info = this.recoveryInfo(copy);
+					const backup = await this.safeStat(copy);
+					if (!backup) { copies.delete(copy); continue; }
+					if (!info || backup.type !== 'file' || this.isOpenFilePath(copy)) continue;
+					if (info.hash) {
+						const saved = await localContent(adapter, copy, backup, () => this.throwIfStopped());
+						// An edited recovery note is no longer a disposable copy.
+						if (!saved.checksum.startsWith(info.hash)) { copies.delete(copy); continue; }
+					} else if (!info.created || backup.mtime > info.created + 2000) {
+						// Legacy timestamp names cannot prove their contents.
+						// Do not remove a copy modified after its creation.
+						copies.delete(copy);
+						continue;
+					}
+					if (!ready() || !this.sameLocalFile(stat, await this.safeStat(path))) break;
+					if (!this.sameLocalFile(backup, await this.safeStat(copy)) || this.isOpenFilePath(copy)) continue;
+					this.throwIfStopped();
+					// Legacy timestamp copies lack a checksum; move those to
+					// Obsidian trash rather than irreversibly deleting them.
+					if (info.hash) await adapter.remove(copy);
+					else await adapter.trashLocal(copy);
+					copies.delete(copy);
+				}
+			} catch (error) {
+				if (error instanceof SyncStoppedError || isSessionExpiredError(error)) throw error;
+				syncDiagnostics.warn('Recovery cleanup will retry: ' + this.getErrorMessage(error), path);
+			}
+			if (!copies.size) this.recoveryCandidates.delete(path);
+		}
+	}
+
 	private async verifiedRecoveryPath(path: string, source: string, hash: string) {
 		const adapter = this.app.vault.adapter;
 		const name = source + ' ' + hash.slice(0, 12);
@@ -1571,8 +1646,9 @@ export class SyncEngine {
 		return backup;
 	}
 
-	private async backupLocal(path: string, hash?: string) {
-		const backup = hash ? await this.verifiedRecoveryPath(path, 'local', hash) : this.recoveryName(path, 'local ' + Date.now());
+	private async backupLocal(path: string, hash: string) {
+		const backup = await this.verifiedRecoveryPath(path, 'local', hash);
+		this.trackRecoveryCopy(backup);
 		if (!await this.app.vault.adapter.exists(backup)) await this.app.vault.adapter.copy(path, backup);
 		if (hash) {
 			const stat = await this.safeStat(backup);
@@ -1590,6 +1666,7 @@ export class SyncEngine {
 	private async preserveConflict(path: string, remote: DriveFile, hash: string, stat: Stat) {
 		const revision = this.revision(remote);
 		const recoveryPath = this.recoveryName(path, remote.sha256Checksum!.slice(0, 12));
+		this.trackRecoveryCopy(recoveryPath);
 		if (this.blocked.has(path)) return;
 		if (!(await this.app.vault.adapter.exists(recoveryPath))) {
 			if (!await this.downloadAndWrite(recoveryPath, remote)) {
