@@ -59,7 +59,7 @@ If an upload stops, Tether resumes where Drive left off while the session is val
 
 - If only one copy changed, Tether uses that edit. It can combine separate line edits in Markdown using the last agreed text. It never merges binary files as text.
 - If edits overlap or Tether can't tell which repeated line changed, it keeps your original and saves the Drive copy beside it with `Tether recovery` in the name. Open **Review conflicts** during sync. New files appear automatically. Tap the file count to switch between them.
-- **Changes** shows the section where the notes differ. **Full notes** shows both copies. **Merge** starts with the full device copy. Your draft stays in the tab when you switch files. Once sync finishes, close the original note and choose **Keep device copy**, **Keep Drive copy** or **Save merged note**. Keep the recovery files until you have checked the result.
+- **Changes** shows the section where the notes differ. **Full notes** shows both copies. **Merge** combines independent edits and keeps overlapping edits from both copies for you to review. Your draft stays in the tab when you switch files. Choose **Keep device copy**, **Keep Drive copy** or **Save merged note** even while sync is running. Tether applies the choice after the current pass and moves to the next conflict when confirmed. If the original note is open, close its tab and retry. Keep the recovery files until you have checked the result.
 - A Drive update can race another write. Tether rechecks the revision, records the starting revision, verifies the upload and checks history for intervening edits. If prompted, open **Manage versions** in Drive, save any version you need, then confirm the review in Tether. Google limits [revisions kept permanently](https://developers.google.com/workspace/drive/api/guides/manage-revisions). A failed check stays visible for retry.
 - Renaming or moving an item in Obsidian updates the same Drive ID. If two devices rename it, the committed Drive name takes precedence. A conflicting edit takes priority over a deletion.
 - Deleting a tracked file in Obsidian sends it to Drive Trash. Confirmed Drive deletions move unchanged copies to local trash. Review large batches with a manual sync. Restore mistakes from trash. Tether keeps deletion records locally. After a long absence, an inaccessible or missing Drive file stays pending for review. Check the account and folder before restoring a copy.
@@ -102,7 +102,7 @@ This is an editor layout workaround, not a conversion of the ink. It leaves stro
 ### Disclosures
 
 - Plugin might make requests to 5 external domains: `accounts.google.com`, `oauth2.googleapis.com`, `llewellyn500.github.io`, `raw.githubusercontent.com`, and `www.googleapis.com`.
-- Clipboard access: reads or writes the system clipboard, which may expose content the user copied from outside Obsidian.
+- The plugin shows selectable text for login links, credentials and diagnostics. It does not read or write the clipboard. The separate browser callback page copies its URL when you choose **Copy URL**.
 - Found `atob()`/`btoa()` base64 calls (2 total), which may be used to obscure strings.
 - Vault read: reads individual vault files via the Obsidian API (`vault.read`, `vault.cachedRead`).
 - Vault write: creates or modifies vault files via the Obsidian API (`vault.modify`, `vault.create`, etc.).

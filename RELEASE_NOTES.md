@@ -1,3 +1,10 @@
+## Tether 2.0.1
+
+- Conflict choices now show immediate feedback and wait safely for any active sync.
+- A confirmed resolution clears that conflict and opens the next one. If a note is open or a copy changed, Tether explains why it cannot apply the choice.
+- The conflict list and empty state remain stable during background checks.
+- Login details and diagnostics use selectable text instead of direct plugin clipboard access.
+
 ## Tether v2 (2.0.0)
 
 Back up your vault and pause sync on all devices before upgrading. Install the same v2 build on every device before resuming. Keep the same Google account and linked Drive folder, then select **Sync now** to confirm the upgrade. Older clients can still overwrite files. Test with a disposable vault first.

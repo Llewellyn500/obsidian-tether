@@ -1,3 +1,4 @@
+import GoogleDriveSyncPlugin from '../main';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mergeMarkdown } from '../sync/merge';
@@ -641,6 +642,17 @@ test('three offline clients converge without losing separate edits', async t => 
 
 test('download resumes verified partial bytes across a restart and rejects stale partials', async t => {
  const { drive, b, right } = await pair(t);
+ const originalFetch = globalThis.fetch;
+ t.after(() => { globalThis.fetch = originalFetch; });
+ (b.adapter as any).getResourcePath = (path: string) => 'app://vault/' + path;
+ globalThis.fetch = async (url, options) => {
+  assert.equal(String(url), 'app://vault/large.bin.tether-part');
+  const partial = await b.adapter.readBinary('large.bin.tether-part');
+  const [start, end] = (options?.headers as any).Range.slice(6).split('-').map(Number);
+  return new Response(partial.slice(start, end + 1), {
+   status: 206, headers: { 'Content-Range': 'bytes ' + start + '-' + end + '/' + partial.byteLength }
+  });
+ };
  const root = right.stateManager.get(ROOT)!.driveId;
  const total = 5 * 1024 * 1024 + 7;
  const bytes = new Uint8Array(total).fill(11).buffer;
@@ -1166,4 +1178,49 @@ test('open note safety warning survives background retries and clears after the 
  assert.equal(await b.adapter.read('Note.md'),'New Drive version');
  assert.equal(right.stats.status,'Synced');assert.equal(right.stats.deferred.length,0);
  assert.equal(right.stats.previousWaiting,undefined);assert.equal(labels.at(-1),'Tether: Synced');
+});
+
+
+test('the plugin queues a choice behind an active pass and confirms the selected Drive bytes', async t => {
+ const {a,b,left,right,drive,id}=await pair(t,'Original');
+ await a.adapter.write('Note.md','Drive version');await left.queueChange('Note.md',{kind:'write'});await left.sync();
+ await b.adapter.write('Note.md','Device version');await right.queueChange('Note.md',{kind:'write'});await right.sync();
+ const conflict=right.stats.conflicts[0];assert.ok(conflict);
+ const plugin=new (GoogleDriveSyncPlugin as any)();
+ Object.assign(plugin,{syncEngine:right,stateManager:right.stateManager,
+  settings:{accessToken:'fake',folderId:'parent',vaultRootId:'root-id',initialPullComplete:true,lastPluginVersion:'2.0.0'},
+  manifest:{version:'2.0.0'},ensureValidSession:async()=>true,setupSyncEngine:()=>{},refreshStatusViews:()=>{}});
+ const original=right.sync.bind(right);
+ let unblock!:()=>void;
+ const gate=new Promise<void>(resolve=>unblock=resolve);
+ let passes=0;
+ right.sync=async options=>{passes++;if(passes===1)await gate;await original(options);};
+ const background=plugin.runSync('sync',{silent:true,revealStatus:false});
+ let applying=false;
+ const save=plugin.applyConflictReview({path:'Note.md',conflict},'remote',undefined,()=>{applying=true;});
+ await Promise.resolve();assert.equal(applying,false);assert.equal(passes,0);
+ await assert.rejects(plugin.applyConflictReview({path:'Note.md',conflict},'local'),/already being applied/);
+ unblock();await background;assert.equal(await save,'Conflict resolved.');
+ assert.equal(applying,true);assert.equal(passes,2);
+ assert.equal(await b.adapter.read('Note.md'),'Drive version');
+ assert.equal(new TextDecoder().decode(await drive.downloadFile(id)),'Drive version');
+ assert.equal(right.stats.conflicts.length,0);
+});
+
+test('a reviewed remote copy stays protected while the note is open and succeeds after closing', async t=>{
+ const {a,b,left,right}=await pair(t,'Original');
+ await a.adapter.write('Note.md','Drive version');await left.queueChange('Note.md',{kind:'write'});await left.sync();
+ await b.adapter.write('Note.md','Device version');await right.queueChange('Note.md',{kind:'write'});await right.sync();
+ const conflict=right.stats.conflicts[0];assert.ok(conflict);
+ const plugin=new (GoogleDriveSyncPlugin as any)();
+ Object.assign(plugin,{syncEngine:right,stateManager:right.stateManager,
+  settings:{accessToken:'fake',folderId:'parent',vaultRootId:'root-id',initialPullComplete:true,lastPluginVersion:'2.0.0'},
+  manifest:{version:'2.0.0'},ensureValidSession:async()=>true,setupSyncEngine:()=>{},refreshStatusViews:()=>{}});
+ (right.app.workspace as any).getActiveFile=()=>({path:'Note.md'});
+ await assert.rejects(plugin.applyConflictReview({path:'Note.md',conflict},'remote'),/Close the original note/);
+ assert.equal(await b.adapter.read('Note.md'),'Device version');
+ assert.equal(right.stats.deferred[0].action,'close-note');
+ (right.app.workspace as any).getActiveFile=()=>null;
+ assert.equal(await plugin.applyConflictReview({path:'Note.md',conflict},'remote'),'Conflict resolved.');
+ assert.equal(await b.adapter.read('Note.md'),'Drive version');
 });

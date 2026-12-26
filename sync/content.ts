@@ -1,4 +1,4 @@
-import { DataAdapter, Platform, Stat } from 'obsidian';
+import { DataAdapter, Stat } from 'obsidian';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 
@@ -50,23 +50,6 @@ export async function localContent(adapter: DataAdapter, path: string, stat: Sta
 
 export async function openRangeSource(adapter: DataAdapter, path: string, size: number): Promise<ChunkSource | undefined> {
 	if (size <= 1024 * 1024) return;
-	if (Platform.isDesktopApp && !Platform.isMobileApp && 'getFullPath' in adapter) {
-		const absolute = (adapter as DataAdapter & { getFullPath(path: string): string }).getFullPath(path);
-		return {
-			byteLength: size,
-			async read(start, end) {
-				const handle = await require('fs').promises.open(absolute, 'r');
-				try {
-					const buffer = new Uint8Array(end - start);
-					const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
-					if (bytesRead !== buffer.length) throw new Error('Short local read. Retry sync.');
-					return buffer.buffer;
-				} finally {
-					await handle.close();
-				}
-			}
-		};
-	}
 	if (adapter.getResourcePath) {
 		let url: string;
 		const read = async (start: number, end: number) => {

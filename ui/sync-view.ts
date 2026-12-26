@@ -1,5 +1,6 @@
 import { ItemView, Notice, WorkspaceLeaf, normalizePath } from 'obsidian';
 import { syncDiagnostics } from '../sync/diagnostics';
+import { showSelectableText } from './selectable-text';
 
 export const VIEW_TYPE_SYNC_STATUS = 'gdrive-sync-status-view';
 export { ConflictView, VIEW_TYPE_CONFLICTS } from './conflict-view';
@@ -230,14 +231,14 @@ export class SyncStatusView extends ItemView {
    row.createEl('p', { text: item.message });
   }
   const diag = details.createDiv({ cls: 'sync-diag-row' });
-  for (const method of ['Copy', 'Save']) {
+  for (const method of ['View', 'Save']) {
    const button = diag.createEl('button', { text: method + ' diagnostics' });
    button.onClickEvent(async () => {
     try {
      const report = syncDiagnostics.formatReport(plugin?.manifest?.version || 'unknown', plugin?.syncEngine?.stats || this.stats);
-     if (method === 'Copy') await navigator.clipboard.writeText(report);
-     else await this.app.vault.adapter.write(normalizePath((this.app.vault.configDir || '.obsidian') + '/tether-diagnostics.txt'), report);
-     new Notice(method === 'Copy' ? 'Diagnostics copied.' : 'Diagnostics saved to the vault configuration folder.');
+     if (method === 'View') return showSelectableText(this.app, 'Sync diagnostics', 'Check for private file names before copying this report.', report, 14);
+     await this.app.vault.adapter.write(normalizePath((this.app.vault.configDir || '.obsidian') + '/tether-diagnostics.txt'), report);
+     new Notice('Diagnostics saved to the vault configuration folder.');
     } catch { new Notice('Could not export diagnostics.'); }
    });
   }

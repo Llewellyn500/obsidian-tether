@@ -1,16 +1,21 @@
 import { App, Plugin, PluginSettingTab, Setting, Notice, addIcon, WorkspaceLeaf, TAbstractFile, TFile, Modal, Platform } from 'obsidian';
 import { StateManager, ROOT } from './sync/state';
+import { digest } from './sync/content';
 import { GoogleDriveClient, DriveFile, isSessionExpiredError } from './sync/gdrive';
 import { SyncEngine, SyncMode, SyncStoppedError } from './sync/engine';
+import { showSelectableText } from './ui/selectable-text';
 import { FolderSuggestModal } from './ui/folder-modal';
 import { SetupGuideModal } from './ui/setup-guide';
 import { renderVaultSettings } from './ui/vault-settings';
 import { OAuthManager, OAuthTokenResponse } from './auth/oauth';
 import { SyncStatusView, ConflictView, VIEW_TYPE_SYNC_STATUS, VIEW_TYPE_CONFLICTS } from './ui/sync-view';
+import type { Review, ReviewChoice } from './ui/conflict-view';
 import { ConflictFileView, VIEW_TYPE_CONFLICT_FILE } from './ui/conflict-file-view';
 import { HandwritingLayoutSupport } from './sync/handwriting-layout';
 
 import { cloudCheckDelay, LOCAL_CHANGE_DEBOUNCE_MS, DEFAULT_CLOUD_CHECK_MINUTES, POLL_POLICY_VERSION, ACTIVE_WINDOW_MS } from './sync/scheduling';
+
+type RunOptions = { silent?: boolean; revealStatus?: boolean; showStartNotice?: boolean; selectedVault?: DriveFile; prepare?: () => Promise<void> };
 
 const STARTUP_PULL_DELAY_MS = 1800;
 const BACKGROUND_SYNC_IDLE_DELAY_MS = LOCAL_CHANGE_DEBOUNCE_MS;
@@ -66,6 +71,8 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 	syncEngine!: SyncEngine;
 	statusBarItem!: HTMLElement;
 	isSyncing: boolean = false;
+	private activeSync?: Promise<boolean>;
+	private reviewingConflict = false;
 	private lastLocalChangeAt = 0;
 	private startupPullTimeoutId: number | null = null;
 	private backgroundSyncIntervalId: number | null = null;
@@ -458,18 +465,100 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		new Notice('Tether auto sync resumed.');
 	}
 
-	private async runSync(mode: SyncMode, options: { silent?: boolean, revealStatus?: boolean, showStartNotice?: boolean, selectedVault?: DriveFile } = {}) {
+	// Take a single sync slot, including the session check and preparation.
+	private runSync(mode: SyncMode, options: RunOptions = {}): Promise<boolean> {
+		if (this.activeSync || this.isSyncing) {
+			if (!options.silent) new Notice('Tether is already checking or syncing your changes.');
+			return Promise.resolve(false);
+		}
+		const pass = this.runSyncPass(mode, options).finally(() => {
+			if (this.activeSync === pass) this.activeSync = undefined;
+		});
+		this.activeSync = pass;
+		return pass;
+	}
+
+	async applyConflictReview(review: Review, choice?: ReviewChoice, draft?: string, applying?: () => void) {
+		if (this.reviewingConflict) throw new Error('Another conflict is already being applied.');
+		this.reviewingConflict = true;
+		const root = this.settings.vaultRootId;
+		const folder = this.settings.folderId;
+		try {
+			// Wait for the whole pass, not just its transfer. A decision queued
+			// inside an existing reconciliation can otherwise be discarded.
+			while (this.activeSync) await this.activeSync;
+			if (this.disposed || !this.settings.accessToken || !folder ||
+				this.settings.folderId !== folder || this.settings.vaultRootId !== root || !this.syncEngine) {
+				throw new Error('Reconnect to the same vault and try again.');
+			}
+			const engine = this.syncEngine;
+			const entry = this.stateManager.get(review.path);
+			const current = engine.stats.conflicts.find(item => item.originalPath === review.path);
+			const deferred = engine.stats.deferred.find(item => item.path === review.path);
+			if ('conflict' in review) {
+				if (current && (current.hash !== review.conflict.hash || current.revision !== review.conflict.revision)) {
+					throw new Error('This file changed during review. Compare the latest copies before choosing again.');
+				}
+				if (!current && !deferred && !engine.stats.failed && ['Synced', 'Conflict', 'Pending'].includes(engine.stats.status) &&
+					entry?.etag && !entry.deletedAt && !entry.preserved?.length && !this.stateManager.pending.has(review.path)) {
+					return 'Already resolved.';
+				}
+				if (!choice) throw new Error('Choose a copy to keep.');
+				const pending = this.stateManager.pending.get(review.path);
+				if (pending && pending.kind !== 'write') throw new Error('The file moved or was deleted. Sync and review again.');
+			} else if (!entry?.preserved || entry.driveId !== review.driveId ||
+				JSON.stringify(entry.preserved) !== JSON.stringify(review.revisions)) {
+				throw new Error('The Drive versions changed. Review the latest versions.');
+			}
+			applying?.();
+			const completed = await this.runSync('sync', {
+				revealStatus: false, showStartNotice: false,
+				prepare: async () => {
+					if (this.disposed || this.syncEngine !== engine || this.settings.folderId !== folder || this.settings.vaultRootId !== root) throw new Error('The linked vault changed. Review again.');
+					if ('conflict' in review) await engine.resolveConflict(review.conflict, choice!, draft);
+					else await engine.reviewedVersions(review.path);
+				}
+			});
+			const stats = engine.stats;
+			const waiting = stats.deferred.find(item => item.path === review.path);
+			if (waiting) {
+				if (waiting.action === 'close-note') throw new Error('Close the original note tab, then choose the copy again. Both copies are safe.');
+				throw new Error(waiting.reason);
+			}
+			if (!completed || stats.failed || this.syncEngine !== engine ||
+				!['Synced', 'Conflict', 'Pending'].includes(stats.status)) {
+				throw new Error('Could not confirm the resolution. Check your connection and try again.');
+			}
+			if (stats.conflicts.some(item => item.originalPath === review.path) ||
+				this.stateManager.pending.has(review.path) || this.stateManager.get(review.path)?.preserved?.length) {
+				throw new Error('This conflict is still unresolved. Compare the copies and try again.');
+			}
+			if ('conflict' in review) {
+				const agreed = this.stateManager.get(review.path);
+				const expected = choice === 'local' ? review.conflict.hash : choice === 'merged' && draft !== undefined
+					? digest(new TextEncoder().encode(draft).buffer) : undefined;
+				if (!agreed?.etag || agreed.deletedAt || (expected ? agreed.etag !== expected : agreed.revision !== review.conflict.revision)) {
+					throw new Error('The selected copy could not be confirmed. Check both versions before trying again.');
+				}
+			}
+			return 'Conflict resolved.';
+		} finally {
+			this.reviewingConflict = false;
+		}
+	}
+
+	private async runSyncPass(mode: SyncMode, options: RunOptions): Promise<boolean> {
 		if (this.isSyncing) {
 			if (!options.silent) new Notice('Tether is already checking or syncing your changes.');
-			return;
+			return false;
 		}
 		if (!this.settings.accessToken) {
 			new Notice('Please log in to Google Drive first in settings.');
-			return;
+			return false;
 		}
 		if (!this.settings.folderId) {
 			new Notice('Please select a Google Drive folder in settings.');
-			return;
+			return false;
 		}
 		this.isSyncing = true;
 		this.settingTab?.refreshVaultSection();
@@ -477,10 +566,11 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		try {
 			if (!(await this.ensureValidSession(!options.silent))) {
 				if (this.settings.accessToken) this.syncEngine?.updateStatus('Failed', { failed: 1, errors: [{ path: 'Google Drive', message: 'Check your connection and retry sign-in.' }] }, true);
-				return;
+				return false;
 			}
 			if (options.revealStatus ?? true) await this.activateView();
 			this.setupSyncEngine();
+			await options.prepare?.();
 			if (!options.silent && (options.showStartNotice ?? true)) {
 				new Notice('Syncing vault…');
 			}
@@ -498,6 +588,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			if (settingsChanged) {
 				await this.saveSettings();
 			}
+			return true;
 		} catch (error) {
 			if (error instanceof SyncStoppedError) {
 				this.syncEngine.updateStatus('Stopped', { currentFile: '' }, true);
@@ -512,6 +603,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			} else {
 				console.error(`${mode} failed`, error);
 			}
+			return false;
 		} finally {
 			this.isSyncing = false;
 			this.refreshStatusViews();
@@ -653,10 +745,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		
 		const opened = window.open(url, '_blank');
 		if (!opened) {
-			if (navigator.clipboard) {
-				await navigator.clipboard.writeText(url).catch(() => {});
-			}
-			new Notice('Login page could not open automatically. The login URL was copied if clipboard access is available.');
+			showSelectableText(this.app, 'Google sign-in', 'If the login page did not open, copy this link into your browser.', url, 5);
 		}
 	}
 
@@ -813,23 +902,12 @@ class GoogleDriveSyncSettingTab extends PluginSettingTab {
 						.setValue(this.plugin.settings.clientSecret)
 						.setDisabled(true));
 				new Setting(step1)
-					.setName('Copy credentials')
-					.setDesc('Copy both values to paste into another vault\'s Tether settings.')
+					.setName('Use credentials on another device')
 					.addButton(btn => btn
-						.setButtonText('Copy')
-						.onClick(async () => {
-							const text = [
-								`Client ID: ${this.plugin.settings.clientId}`,
-								`Client Secret: ${this.plugin.settings.clientSecret}`,
-							].join('\n');
-							try {
-								await navigator.clipboard.writeText(text);
-								new Notice('Credentials copied to clipboard.');
-							} catch (e) {
-								console.error('Failed to copy credentials', e);
-								new Notice('Failed to copy credentials.');
-							}
-						}));
+						.setButtonText('Select credentials')
+						.onClick(() => showSelectableText(this.app, 'Google credentials',
+							'Copy these values only to your own devices.',
+							`Client ID: ${this.plugin.settings.clientId}\nClient Secret: ${this.plugin.settings.clientSecret}`, 4)));
 			}
 		} else {
 			new Setting(step1)

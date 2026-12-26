@@ -4,7 +4,8 @@ import { openConflictFile } from './conflict-file-view';
 
 export const VIEW_TYPE_CONFLICTS = 'tether-conflicts-view';
 type Conflict = SyncStats['conflicts'][number];
-type Review = { path: string; conflict: Conflict } | { path: string; driveId: string; revisions: string[] };
+export type ReviewChoice = 'local' | 'remote' | 'merged';
+export type Review = { path: string; conflict: Conflict } | { path: string; driveId: string; revisions: string[] };
 
 // Keep separate changed sections instead of colouring unchanged text between two edits.
 // Comparison is display-only: neither note is modified.
@@ -176,6 +177,7 @@ export class ConflictView extends ItemView {
 	private actions: HTMLButtonElement[] = [];
 	private busy = false;
 	private saving = false;
+	private feedback = '';
 	private waiting = new Map<string, string>();
 
 	constructor(leaf: WorkspaceLeaf) { super(leaf); }
@@ -213,11 +215,12 @@ export class ConflictView extends ItemView {
 		this.busy = !!plugin?.isSyncing || stats.status === 'Syncing';
 		// A new pass starts with empty engine arrays. Keep the last review
 		// available until the pass confirms which files are still unresolved.
-		const incomplete = this.busy || stats.failed || stats.status === 'Offline' || stats.status === 'Stopped';
+		const incomplete = this.busy || stats.failed || stats.status === 'Offline' || stats.status === 'Stopped' || stats.status === 'Session expired';
 		const incoming = incomplete ? new Map(this.reviews) : new Map<string, Review>();
-		this.waiting.clear();
+		if (!incomplete) this.waiting.clear();
 		for (const conflict of stats.conflicts ?? []) {
 			incoming.set(conflict.originalPath, { path: conflict.originalPath, conflict });
+			this.waiting.delete(conflict.originalPath);
 		}
 		for (const item of stats.deferred ?? []) {
 			const entry = plugin?.stateManager?.get(item.path);
@@ -225,15 +228,20 @@ export class ConflictView extends ItemView {
 				incoming.set(item.path, { path: item.path, driveId: entry.driveId, revisions: entry.preserved });
 			} else {
 				const review = this.reviews.get(item.path);
-				if (review && 'conflict' in review && !incoming.has(item.path)) {
+				if (review && 'conflict' in review) {
 					incoming.set(item.path, review);
 					this.waiting.set(item.path, item.reason);
 				}
 			}
 		}
 		const changed = incoming.size !== this.reviews.size || [...incoming.keys()].some(path => !this.reviews.has(path));
+		const previousIndex = [...this.reviews.keys()].indexOf(this.selected);
 		this.reviews = incoming;
-		if (!incoming.has(this.selected)) this.selected = incoming.keys().next().value || '';
+		if (!incoming.has(this.selected)) {
+			const remaining = [...incoming.keys()];
+			this.selected = remaining[Math.min(Math.max(0, previousIndex), remaining.length - 1)] || '';
+			(this.containerEl.children[1] as HTMLElement).scrollTop = 0;
+		}
 		if (changed || !this.currentKey) this.renderNavigation();
 		this.showSelected();
 	}
@@ -253,8 +261,10 @@ export class ConflictView extends ItemView {
 		const select = label.createEl('select', { attr: { 'aria-label': 'Choose a conflict' } });
 		for (const path of paths) select.createEl('option', { text: path, value: path });
 		select.value = this.selected;
+		select.disabled = this.saving;
 		select.addEventListener('change', () => {
-			if (!this.reviews.has(select.value)) return;
+			if (this.saving || !this.reviews.has(select.value)) return;
+			this.feedback = '';
 			this.selected = select.value;
 			this.renderNavigation();
 			this.showSelected();
@@ -265,12 +275,13 @@ export class ConflictView extends ItemView {
 	private showSelected() {
 		const panel = this.panel!;
 		const review = this.reviews.get(this.selected);
-		const key = review ? JSON.stringify(review) : this.busy ? 'checking' : 'empty';
+		const checking = this.busy && this.currentKey !== 'empty' && !this.feedback;
+		const key = review ? JSON.stringify(review) : checking ? 'checking' : 'empty';
 		const message = this.message!;
-		const hint = this.busy ? 'You can compare now. Save when sync finishes.' : this.waiting.get(this.selected);
-		message.hidden = !review || !hint;
-		if (review && hint && message.textContent !== hint) message.setText(hint);
-		for (const button of this.actions) button.disabled = this.busy || this.saving;
+		const hint = this.feedback || (review && (this.waiting.get(this.selected) || 'Choose a copy to keep. If sync is running, Tether will wait for it to finish.'));
+		message.hidden = !hint;
+		if (hint && message.textContent !== hint) message.setText(hint);
+		for (const button of this.actions) button.disabled = this.saving;
 		// A transfer update or a newly discovered conflict must never replace
 		// the editor the user is typing in, or restart a pending preview read.
 		if (key === this.currentKey) return;
@@ -279,10 +290,10 @@ export class ConflictView extends ItemView {
 		panel.empty();
 		this.actions = [];
 		if (!review) {
-			panel.createEl('h3', { text: this.busy ? 'Checking for conflicts…' : 'No conflicts to review' });
-			panel.createEl('p', { cls: 'tether-muted', text: this.busy
+			panel.createEl('h3', { text: checking ? 'Checking for conflicts…' : 'No conflicts to review' });
+			panel.createEl('p', { cls: 'tether-muted', text: checking
 				? 'Files will appear here as Tether finds them.' : 'New conflicts will appear here automatically.' });
-			if (!this.busy) panel.createEl('button', { text: 'Sync now' }).onClickEvent(() => this.plugin?.manualSync());
+			if (!checking) panel.createEl('button', { text: 'Sync now' }).onClickEvent(() => this.plugin?.manualSync());
 		} else if ('driveId' in review) {
 			panel.createEl('p', { text: 'Two uploads overlapped. In Drive, open Manage versions and save any copies you need.' });
 			panel.createEl('a', { text: 'Open in Drive', href: 'https://drive.google.com/open?id=' + encodeURIComponent(review.driveId), cls: 'external-link' });
@@ -294,31 +305,44 @@ export class ConflictView extends ItemView {
 
 	private action(parent: HTMLElement, label: string, run: () => Promise<void>) {
 		const button = parent.createEl('button', { text: label, cls: 'tether-review-action' });
-		button.disabled = this.busy || this.saving;
-		button.onClickEvent(run);
+		button.disabled = this.saving;
+		button.onClickEvent(async () => {
+			if (this.saving || button.disabled) return;
+			button.setText(this.busy || this.plugin?.isSyncing ? 'Waiting for sync…' : 'Applying…');
+			try { await run(); }
+			finally { button.setText(label); }
+		});
 		this.actions.push(button);
 	}
 
-	private async save(review: Review, key: string, choice?: 'local' | 'remote' | 'merged', draft?: string) {
+	private async save(review: Review, key: string, choice?: ReviewChoice, draft?: string) {
 		const plugin = this.plugin;
-		if (!plugin || this.saving || plugin.isSyncing || this.busy || this.currentKey !== key) return;
+		if (!plugin || this.saving || this.currentKey !== key) return;
+		if ('driveId' in review && !window.confirm('Have you saved the versions you want to keep from Google Drive?')) return;
 		this.saving = true;
-		for (const button of this.actions) button.disabled = true;
+		const name = review.path.split('/').pop() || review.path;
+		this.feedback = this.busy || plugin.isSyncing ? 'Choice queued. Waiting for the current sync to finish…' : 'Applying your choice…';
+		this.renderNavigation();
+		this.showSelected();
+		new Notice(this.feedback);
 		try {
-			if ('driveId' in review) {
-				if (!window.confirm('Have you saved the versions you want to keep from Google Drive?')) return;
-				await plugin.syncEngine.reviewedVersions(review.path);
-			} else await plugin.syncEngine.resolveConflict(review.conflict, choice, draft);
-			await plugin.manualSync({ revealStatus: false });
-			const stats: SyncStats = plugin.syncEngine.stats;
-			const pending = stats.deferred?.find(item => item.path === review.path);
-			if (pending) new Notice(pending.reason);
-			else if (!stats.failed && !stats.conflicts.some(item => item.originalPath === review.path)) this.drafts.delete(key);
+			const result = await plugin.applyConflictReview(review, choice, draft, () => {
+				this.feedback = 'Applying your choice…';
+				if (this.panel) this.showSelected();
+			});
+			this.drafts.delete(key);
+			this.feedback = name + ': ' + result;
+			new Notice(this.feedback);
 		} catch (error) {
-			new Notice(String(error));
+			this.feedback = error instanceof Error ? error.message : String(error);
+			new Notice(this.feedback);
 		} finally {
 			this.saving = false;
-			for (const button of this.actions) button.disabled = this.busy;
+			if (this.panel) {
+				this.updateStats(plugin.syncEngine?.stats || {});
+				this.renderNavigation();
+				this.showSelected();
+			}
 		}
 	}
 

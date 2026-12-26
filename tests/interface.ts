@@ -61,7 +61,7 @@ test('sync dashboard has one sync action and opens separate conflicts workspace'
 test('conflict workspace displays both copies and connects keep/merge actions to the real sync interface', async () => {
  const conflict = { originalPath: 'Note.md', path: 'Note (Tether recovery abc).md', timestamp: '', revision: 'r2', hash: 'abc' };
  const calls: any[] = [];
- const plugin = { isSyncing: false, settings: {}, syncEngine: { stats: {...stats, status: 'Conflict', conflicts: [conflict]}, resolveConflict: async (...args: any[]) => calls.push(args) }, stateManager: { get: () => undefined }, manualSync: async () => calls.push('sync') };
+ const plugin = { isSyncing: false, settings: {}, syncEngine: { stats: {...stats, status: 'Conflict', conflicts: [conflict]} }, stateManager: { get: () => undefined }, applyConflictReview: async (review: any, choice: string, draft: string, applying: () => void) => { calls.push([review.conflict, choice, draft]); applying(); calls.push('sync'); return 'Conflict resolved.'; } };
  const ui = new ConflictView({} as any);
  const main = view(ui, plugin);
  await ui.onOpen();
@@ -90,7 +90,7 @@ test('conflicts open during a pull, update live, and keep the selected editor an
  const opening = ui.onOpen();
  assert.match(main.allText, /Welcome.md/);
  assert.match(main.allText, /This device/);
- assert.equal(main.button('Keep Drive copy').disabled, true);
+ assert.equal(main.button('Keep Drive copy').disabled, false);
  await opening;
  await new Promise(resolve => setTimeout(resolve, 0));
  main.button('Merge').callback!();
@@ -504,4 +504,56 @@ test('open-note warning remains visible and the sidebar stays stable across repe
  assert.match(main.allText,/Up to date/);
  assert.doesNotMatch(main.allText,/Close Welcome.md|A newer Drive copy/);
  assert.equal(main.querySelector('.tether-pending-value')!.text,'0');
+});
+
+
+test('a mobile review accepts a tap during sync, shows steady feedback, and advances only when confirmed', async () => {
+ const first={originalPath:'Note.md',path:'recovery.md',timestamp:'',revision:'r1',hash:'one'};
+ const second={...first,originalPath:'Next.md',hash:'two'};
+ let finish!:()=>void, applying!:()=>void, calls=0;
+ const gate=new Promise<void>(resolve=>finish=resolve);
+ const plugin={isSyncing:true,syncEngine:{stats:{...stats,status:'Syncing',conflicts:[first,second]}},
+  applyConflictReview: async (_review:any,_choice:any,_draft:any,begin:()=>void)=>{
+   calls++; applying=begin; await gate; return 'Conflict resolved.';
+  }};
+ const ui=new ConflictView({} as any), main=view(ui,plugin);
+ await ui.onOpen(); await new Promise(resolve=>setTimeout(resolve,0));
+ const button=main.button('Keep Drive copy');
+ assert.equal(button.disabled,false);
+ const saving=button.callback!();
+ assert.match(main.allText,/Choice queued/);
+ assert.equal(button.disabled,true);
+ await button.callback!(); assert.equal(calls,1);
+ ui.updateStats({status:'Syncing',conflicts:[]});
+ assert.match(main.allText,/Choice queued/);
+ assert.match(main.allText,/Note.md/);
+ applying(); assert.match(main.allText,/Applying your choice/);
+ plugin.isSyncing=false;
+ plugin.syncEngine.stats={...stats,status:'Conflict',conflicts:[second]};
+ finish(); await saving;
+ assert.match(main.allText,/Conflict resolved/);
+ assert.match(main.allText,/Next.md/);
+ assert.equal(main.button('Keep Drive copy').disabled,false);
+ ui.updateStats({status:'Synced',conflicts:[]});
+ assert.match(main.allText,/No conflicts to review/);
+ plugin.isSyncing=true;
+ ui.updateStats({status:'Syncing',conflicts:[]});
+ assert.match(main.allText,/No conflicts to review/);
+ assert.doesNotMatch(main.allText,/Checking for conflicts/);
+});
+
+test('a blocked choice retains its conflict and a persistent retry instruction', async()=>{
+ const conflict={originalPath:'Note.md',path:'recovery.md',timestamp:'',revision:'r1',hash:'one'};
+ const plugin={isSyncing:false,syncEngine:{stats:{...stats,status:'Conflict',conflicts:[conflict]} as any},
+  applyConflictReview: async()=>{
+   plugin.syncEngine.stats={...stats,status:'Pending',deferred:[{path:'Note.md',reason:'Close the note',action:'close-note'}]};
+   throw new Error('Close the original note tab, then choose the copy again.');
+  }};
+ const ui=new ConflictView({} as any),main=view(ui,plugin);
+ await ui.onOpen();await main.button('Keep Drive copy').callback!();
+ assert.match(main.allText,/Close the original note tab/);
+ assert.equal(main.button('Keep Drive copy').disabled,false);
+ ui.updateStats({status:'Syncing',conflicts:[],deferred:[]});
+ assert.match(main.allText,/Close the original note tab/);
+ assert.match(main.allText,/Note.md/);
 });

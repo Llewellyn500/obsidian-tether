@@ -223,9 +223,10 @@ export class SyncEngine {
 		} catch { return; }
 	}
 
-	resolveConflict(conflict: SyncStats['conflicts'][number], choice: 'local' | 'remote' | 'merged', draft?: string) {
+	async resolveConflict(conflict: SyncStats['conflicts'][number], choice: 'local' | 'remote' | 'merged', draft?: string) {
+		if (this.running) throw new Error('Wait for the current sync before applying a conflict choice.');
+		await this.queueChange(conflict.originalPath, { kind: 'write' });
 		this.decisions.set(conflict.originalPath, { choice, revision: conflict.revision, hash: conflict.hash, draft });
-		return this.queueChange(conflict.originalPath, { kind: 'write' });
 	}
 
 	async reviewedVersions(path: string) {

@@ -313,6 +313,404 @@ var StateManager = class {
   }
 };
 
+// node_modules/@noble/hashes/esm/utils.js
+function isBytes(a) {
+  return a instanceof Uint8Array || ArrayBuffer.isView(a) && a.constructor.name === "Uint8Array";
+}
+function abytes(b, ...lengths) {
+  if (!isBytes(b))
+    throw new Error("Uint8Array expected");
+  if (lengths.length > 0 && !lengths.includes(b.length))
+    throw new Error("Uint8Array expected of length " + lengths + ", got length=" + b.length);
+}
+function aexists(instance, checkFinished = true) {
+  if (instance.destroyed)
+    throw new Error("Hash instance has been destroyed");
+  if (checkFinished && instance.finished)
+    throw new Error("Hash#digest() has already been called");
+}
+function aoutput(out, instance) {
+  abytes(out);
+  const min = instance.outputLen;
+  if (out.length < min) {
+    throw new Error("digestInto() expects output buffer of length at least " + min);
+  }
+}
+function clean(...arrays) {
+  for (let i = 0; i < arrays.length; i++) {
+    arrays[i].fill(0);
+  }
+}
+function createView(arr) {
+  return new DataView(arr.buffer, arr.byteOffset, arr.byteLength);
+}
+function rotr(word, shift) {
+  return word << 32 - shift | word >>> shift;
+}
+var hasHexBuiltin = /* @__PURE__ */ (() => typeof Uint8Array.from([]).toHex === "function" && typeof Uint8Array.fromHex === "function")();
+var hexes = /* @__PURE__ */ Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+function bytesToHex(bytes) {
+  abytes(bytes);
+  if (hasHexBuiltin)
+    return bytes.toHex();
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) {
+    hex += hexes[bytes[i]];
+  }
+  return hex;
+}
+function utf8ToBytes(str) {
+  if (typeof str !== "string")
+    throw new Error("string expected");
+  return new Uint8Array(new TextEncoder().encode(str));
+}
+function toBytes(data) {
+  if (typeof data === "string")
+    data = utf8ToBytes(data);
+  abytes(data);
+  return data;
+}
+var Hash = class {
+};
+function createHasher(hashCons) {
+  const hashC = (msg) => hashCons().update(toBytes(msg)).digest();
+  const tmp = hashCons();
+  hashC.outputLen = tmp.outputLen;
+  hashC.blockLen = tmp.blockLen;
+  hashC.create = () => hashCons();
+  return hashC;
+}
+
+// node_modules/@noble/hashes/esm/_md.js
+function setBigUint64(view, byteOffset, value, isLE) {
+  if (typeof view.setBigUint64 === "function")
+    return view.setBigUint64(byteOffset, value, isLE);
+  const _32n = BigInt(32);
+  const _u32_max = BigInt(4294967295);
+  const wh = Number(value >> _32n & _u32_max);
+  const wl = Number(value & _u32_max);
+  const h = isLE ? 4 : 0;
+  const l = isLE ? 0 : 4;
+  view.setUint32(byteOffset + h, wh, isLE);
+  view.setUint32(byteOffset + l, wl, isLE);
+}
+function Chi(a, b, c) {
+  return a & b ^ ~a & c;
+}
+function Maj(a, b, c) {
+  return a & b ^ a & c ^ b & c;
+}
+var HashMD = class extends Hash {
+  constructor(blockLen, outputLen, padOffset, isLE) {
+    super();
+    this.finished = false;
+    this.length = 0;
+    this.pos = 0;
+    this.destroyed = false;
+    this.blockLen = blockLen;
+    this.outputLen = outputLen;
+    this.padOffset = padOffset;
+    this.isLE = isLE;
+    this.buffer = new Uint8Array(blockLen);
+    this.view = createView(this.buffer);
+  }
+  update(data) {
+    aexists(this);
+    data = toBytes(data);
+    abytes(data);
+    const { view, buffer, blockLen } = this;
+    const len = data.length;
+    for (let pos = 0; pos < len; ) {
+      const take = Math.min(blockLen - this.pos, len - pos);
+      if (take === blockLen) {
+        const dataView = createView(data);
+        for (; blockLen <= len - pos; pos += blockLen)
+          this.process(dataView, pos);
+        continue;
+      }
+      buffer.set(data.subarray(pos, pos + take), this.pos);
+      this.pos += take;
+      pos += take;
+      if (this.pos === blockLen) {
+        this.process(view, 0);
+        this.pos = 0;
+      }
+    }
+    this.length += data.length;
+    this.roundClean();
+    return this;
+  }
+  digestInto(out) {
+    aexists(this);
+    aoutput(out, this);
+    this.finished = true;
+    const { buffer, view, blockLen, isLE } = this;
+    let { pos } = this;
+    buffer[pos++] = 128;
+    clean(this.buffer.subarray(pos));
+    if (this.padOffset > blockLen - pos) {
+      this.process(view, 0);
+      pos = 0;
+    }
+    for (let i = pos; i < blockLen; i++)
+      buffer[i] = 0;
+    setBigUint64(view, blockLen - 8, BigInt(this.length * 8), isLE);
+    this.process(view, 0);
+    const oview = createView(out);
+    const len = this.outputLen;
+    if (len % 4)
+      throw new Error("_sha2: outputLen should be aligned to 32bit");
+    const outLen = len / 4;
+    const state = this.get();
+    if (outLen > state.length)
+      throw new Error("_sha2: outputLen bigger than state");
+    for (let i = 0; i < outLen; i++)
+      oview.setUint32(4 * i, state[i], isLE);
+  }
+  digest() {
+    const { buffer, outputLen } = this;
+    this.digestInto(buffer);
+    const res = buffer.slice(0, outputLen);
+    this.destroy();
+    return res;
+  }
+  _cloneInto(to) {
+    to || (to = new this.constructor());
+    to.set(...this.get());
+    const { blockLen, buffer, length, finished, destroyed, pos } = this;
+    to.destroyed = destroyed;
+    to.finished = finished;
+    to.length = length;
+    to.pos = pos;
+    if (length % blockLen)
+      to.buffer.set(buffer);
+    return to;
+  }
+  clone() {
+    return this._cloneInto();
+  }
+};
+var SHA256_IV = /* @__PURE__ */ Uint32Array.from([
+  1779033703,
+  3144134277,
+  1013904242,
+  2773480762,
+  1359893119,
+  2600822924,
+  528734635,
+  1541459225
+]);
+
+// node_modules/@noble/hashes/esm/sha2.js
+var SHA256_K = /* @__PURE__ */ Uint32Array.from([
+  1116352408,
+  1899447441,
+  3049323471,
+  3921009573,
+  961987163,
+  1508970993,
+  2453635748,
+  2870763221,
+  3624381080,
+  310598401,
+  607225278,
+  1426881987,
+  1925078388,
+  2162078206,
+  2614888103,
+  3248222580,
+  3835390401,
+  4022224774,
+  264347078,
+  604807628,
+  770255983,
+  1249150122,
+  1555081692,
+  1996064986,
+  2554220882,
+  2821834349,
+  2952996808,
+  3210313671,
+  3336571891,
+  3584528711,
+  113926993,
+  338241895,
+  666307205,
+  773529912,
+  1294757372,
+  1396182291,
+  1695183700,
+  1986661051,
+  2177026350,
+  2456956037,
+  2730485921,
+  2820302411,
+  3259730800,
+  3345764771,
+  3516065817,
+  3600352804,
+  4094571909,
+  275423344,
+  430227734,
+  506948616,
+  659060556,
+  883997877,
+  958139571,
+  1322822218,
+  1537002063,
+  1747873779,
+  1955562222,
+  2024104815,
+  2227730452,
+  2361852424,
+  2428436474,
+  2756734187,
+  3204031479,
+  3329325298
+]);
+var SHA256_W = /* @__PURE__ */ new Uint32Array(64);
+var SHA256 = class extends HashMD {
+  constructor(outputLen = 32) {
+    super(64, outputLen, 8, false);
+    this.A = SHA256_IV[0] | 0;
+    this.B = SHA256_IV[1] | 0;
+    this.C = SHA256_IV[2] | 0;
+    this.D = SHA256_IV[3] | 0;
+    this.E = SHA256_IV[4] | 0;
+    this.F = SHA256_IV[5] | 0;
+    this.G = SHA256_IV[6] | 0;
+    this.H = SHA256_IV[7] | 0;
+  }
+  get() {
+    const { A, B, C, D, E, F, G, H } = this;
+    return [A, B, C, D, E, F, G, H];
+  }
+  set(A, B, C, D, E, F, G, H) {
+    this.A = A | 0;
+    this.B = B | 0;
+    this.C = C | 0;
+    this.D = D | 0;
+    this.E = E | 0;
+    this.F = F | 0;
+    this.G = G | 0;
+    this.H = H | 0;
+  }
+  process(view, offset) {
+    for (let i = 0; i < 16; i++, offset += 4)
+      SHA256_W[i] = view.getUint32(offset, false);
+    for (let i = 16; i < 64; i++) {
+      const W15 = SHA256_W[i - 15];
+      const W2 = SHA256_W[i - 2];
+      const s0 = rotr(W15, 7) ^ rotr(W15, 18) ^ W15 >>> 3;
+      const s1 = rotr(W2, 17) ^ rotr(W2, 19) ^ W2 >>> 10;
+      SHA256_W[i] = s1 + SHA256_W[i - 7] + s0 + SHA256_W[i - 16] | 0;
+    }
+    let { A, B, C, D, E, F, G, H } = this;
+    for (let i = 0; i < 64; i++) {
+      const sigma1 = rotr(E, 6) ^ rotr(E, 11) ^ rotr(E, 25);
+      const T1 = H + sigma1 + Chi(E, F, G) + SHA256_K[i] + SHA256_W[i] | 0;
+      const sigma0 = rotr(A, 2) ^ rotr(A, 13) ^ rotr(A, 22);
+      const T2 = sigma0 + Maj(A, B, C) | 0;
+      H = G;
+      G = F;
+      F = E;
+      E = D + T1 | 0;
+      D = C;
+      C = B;
+      B = A;
+      A = T1 + T2 | 0;
+    }
+    A = A + this.A | 0;
+    B = B + this.B | 0;
+    C = C + this.C | 0;
+    D = D + this.D | 0;
+    E = E + this.E | 0;
+    F = F + this.F | 0;
+    G = G + this.G | 0;
+    H = H + this.H | 0;
+    this.set(A, B, C, D, E, F, G, H);
+  }
+  roundClean() {
+    clean(SHA256_W);
+  }
+  destroy() {
+    this.set(0, 0, 0, 0, 0, 0, 0, 0);
+    clean(this.buffer);
+  }
+};
+var sha256 = /* @__PURE__ */ createHasher(() => new SHA256());
+
+// node_modules/@noble/hashes/esm/sha256.js
+var sha2562 = sha256;
+
+// sync/content.ts
+function digest(bytes) {
+  return bytesToHex(sha2562(new Uint8Array(bytes)));
+}
+async function localContent(adapter, path, stat, check) {
+  var _a;
+  const source = (_a = await openRangeSource(adapter, path, stat.size)) != null ? _a : await adapter.readBinary(path);
+  if (source instanceof ArrayBuffer) {
+    if (source.byteLength !== stat.size)
+      throw new Error("File changed while reading. Retry sync.");
+    if (source.byteLength <= 1024 * 1024)
+      return { checksum: digest(source), content: source };
+  }
+  const hash = sha2562.create();
+  for (let start = 0; start < stat.size; start += 1024 * 1024) {
+    check();
+    const end = Math.min(start + 1024 * 1024, stat.size);
+    hash.update(source instanceof ArrayBuffer ? new Uint8Array(source, start, end - start) : new Uint8Array(await source.read(start, end)));
+    await new Promise((resolve) => window.setTimeout(resolve, 0));
+  }
+  const checksum = bytesToHex(hash.digest());
+  if (source instanceof ArrayBuffer)
+    return { checksum, content: source };
+  const upload = sha2562.create();
+  let position = 0;
+  const content = {
+    byteLength: stat.size,
+    async read(start, end) {
+      check();
+      if (start !== position)
+        throw new Error("Upload position changed. Retry sync.");
+      const part = await source.read(start, end);
+      upload.update(new Uint8Array(part));
+      position = end;
+      if (end === stat.size && bytesToHex(upload.digest()) !== checksum)
+        throw new Error("File changed during upload.");
+      return part;
+    }
+  };
+  return { checksum, content };
+}
+async function openRangeSource(adapter, path, size) {
+  if (size <= 1024 * 1024)
+    return;
+  if (adapter.getResourcePath) {
+    let url;
+    const read = async (start, end) => {
+      var _a;
+      const response = await fetch(url, { cache: "no-store", headers: { Range: `bytes=${start}-${end - 1}` } });
+      if (response.status !== 206 || response.headers.get("Content-Range") !== `bytes ${start}-${end - 1}/${size}`) {
+        await ((_a = response.body) == null ? void 0 : _a.cancel());
+        throw new Error("Local resource does not support range reads.");
+      }
+      const bytes = await response.arrayBuffer();
+      if (bytes.byteLength !== end - start)
+        throw new Error("Short local read.");
+      return bytes;
+    };
+    try {
+      url = adapter.getResourcePath(path);
+      await read(0, 1);
+      return { byteLength: size, read };
+    } catch (e) {
+      return;
+    }
+  }
+}
+
 // sync/gdrive.ts
 var import_obsidian3 = require("obsidian");
 
@@ -1240,423 +1638,6 @@ var GoogleDriveClient = class {
 // sync/engine.ts
 var import_obsidian8 = require("obsidian");
 
-// node_modules/@noble/hashes/esm/utils.js
-function isBytes(a) {
-  return a instanceof Uint8Array || ArrayBuffer.isView(a) && a.constructor.name === "Uint8Array";
-}
-function abytes(b, ...lengths) {
-  if (!isBytes(b))
-    throw new Error("Uint8Array expected");
-  if (lengths.length > 0 && !lengths.includes(b.length))
-    throw new Error("Uint8Array expected of length " + lengths + ", got length=" + b.length);
-}
-function aexists(instance, checkFinished = true) {
-  if (instance.destroyed)
-    throw new Error("Hash instance has been destroyed");
-  if (checkFinished && instance.finished)
-    throw new Error("Hash#digest() has already been called");
-}
-function aoutput(out, instance) {
-  abytes(out);
-  const min = instance.outputLen;
-  if (out.length < min) {
-    throw new Error("digestInto() expects output buffer of length at least " + min);
-  }
-}
-function clean(...arrays) {
-  for (let i = 0; i < arrays.length; i++) {
-    arrays[i].fill(0);
-  }
-}
-function createView(arr) {
-  return new DataView(arr.buffer, arr.byteOffset, arr.byteLength);
-}
-function rotr(word, shift) {
-  return word << 32 - shift | word >>> shift;
-}
-var hasHexBuiltin = /* @__PURE__ */ (() => typeof Uint8Array.from([]).toHex === "function" && typeof Uint8Array.fromHex === "function")();
-var hexes = /* @__PURE__ */ Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
-function bytesToHex(bytes) {
-  abytes(bytes);
-  if (hasHexBuiltin)
-    return bytes.toHex();
-  let hex = "";
-  for (let i = 0; i < bytes.length; i++) {
-    hex += hexes[bytes[i]];
-  }
-  return hex;
-}
-function utf8ToBytes(str) {
-  if (typeof str !== "string")
-    throw new Error("string expected");
-  return new Uint8Array(new TextEncoder().encode(str));
-}
-function toBytes(data) {
-  if (typeof data === "string")
-    data = utf8ToBytes(data);
-  abytes(data);
-  return data;
-}
-var Hash = class {
-};
-function createHasher(hashCons) {
-  const hashC = (msg) => hashCons().update(toBytes(msg)).digest();
-  const tmp = hashCons();
-  hashC.outputLen = tmp.outputLen;
-  hashC.blockLen = tmp.blockLen;
-  hashC.create = () => hashCons();
-  return hashC;
-}
-
-// node_modules/@noble/hashes/esm/_md.js
-function setBigUint64(view, byteOffset, value, isLE) {
-  if (typeof view.setBigUint64 === "function")
-    return view.setBigUint64(byteOffset, value, isLE);
-  const _32n = BigInt(32);
-  const _u32_max = BigInt(4294967295);
-  const wh = Number(value >> _32n & _u32_max);
-  const wl = Number(value & _u32_max);
-  const h = isLE ? 4 : 0;
-  const l = isLE ? 0 : 4;
-  view.setUint32(byteOffset + h, wh, isLE);
-  view.setUint32(byteOffset + l, wl, isLE);
-}
-function Chi(a, b, c) {
-  return a & b ^ ~a & c;
-}
-function Maj(a, b, c) {
-  return a & b ^ a & c ^ b & c;
-}
-var HashMD = class extends Hash {
-  constructor(blockLen, outputLen, padOffset, isLE) {
-    super();
-    this.finished = false;
-    this.length = 0;
-    this.pos = 0;
-    this.destroyed = false;
-    this.blockLen = blockLen;
-    this.outputLen = outputLen;
-    this.padOffset = padOffset;
-    this.isLE = isLE;
-    this.buffer = new Uint8Array(blockLen);
-    this.view = createView(this.buffer);
-  }
-  update(data) {
-    aexists(this);
-    data = toBytes(data);
-    abytes(data);
-    const { view, buffer, blockLen } = this;
-    const len = data.length;
-    for (let pos = 0; pos < len; ) {
-      const take = Math.min(blockLen - this.pos, len - pos);
-      if (take === blockLen) {
-        const dataView = createView(data);
-        for (; blockLen <= len - pos; pos += blockLen)
-          this.process(dataView, pos);
-        continue;
-      }
-      buffer.set(data.subarray(pos, pos + take), this.pos);
-      this.pos += take;
-      pos += take;
-      if (this.pos === blockLen) {
-        this.process(view, 0);
-        this.pos = 0;
-      }
-    }
-    this.length += data.length;
-    this.roundClean();
-    return this;
-  }
-  digestInto(out) {
-    aexists(this);
-    aoutput(out, this);
-    this.finished = true;
-    const { buffer, view, blockLen, isLE } = this;
-    let { pos } = this;
-    buffer[pos++] = 128;
-    clean(this.buffer.subarray(pos));
-    if (this.padOffset > blockLen - pos) {
-      this.process(view, 0);
-      pos = 0;
-    }
-    for (let i = pos; i < blockLen; i++)
-      buffer[i] = 0;
-    setBigUint64(view, blockLen - 8, BigInt(this.length * 8), isLE);
-    this.process(view, 0);
-    const oview = createView(out);
-    const len = this.outputLen;
-    if (len % 4)
-      throw new Error("_sha2: outputLen should be aligned to 32bit");
-    const outLen = len / 4;
-    const state = this.get();
-    if (outLen > state.length)
-      throw new Error("_sha2: outputLen bigger than state");
-    for (let i = 0; i < outLen; i++)
-      oview.setUint32(4 * i, state[i], isLE);
-  }
-  digest() {
-    const { buffer, outputLen } = this;
-    this.digestInto(buffer);
-    const res = buffer.slice(0, outputLen);
-    this.destroy();
-    return res;
-  }
-  _cloneInto(to) {
-    to || (to = new this.constructor());
-    to.set(...this.get());
-    const { blockLen, buffer, length, finished, destroyed, pos } = this;
-    to.destroyed = destroyed;
-    to.finished = finished;
-    to.length = length;
-    to.pos = pos;
-    if (length % blockLen)
-      to.buffer.set(buffer);
-    return to;
-  }
-  clone() {
-    return this._cloneInto();
-  }
-};
-var SHA256_IV = /* @__PURE__ */ Uint32Array.from([
-  1779033703,
-  3144134277,
-  1013904242,
-  2773480762,
-  1359893119,
-  2600822924,
-  528734635,
-  1541459225
-]);
-
-// node_modules/@noble/hashes/esm/sha2.js
-var SHA256_K = /* @__PURE__ */ Uint32Array.from([
-  1116352408,
-  1899447441,
-  3049323471,
-  3921009573,
-  961987163,
-  1508970993,
-  2453635748,
-  2870763221,
-  3624381080,
-  310598401,
-  607225278,
-  1426881987,
-  1925078388,
-  2162078206,
-  2614888103,
-  3248222580,
-  3835390401,
-  4022224774,
-  264347078,
-  604807628,
-  770255983,
-  1249150122,
-  1555081692,
-  1996064986,
-  2554220882,
-  2821834349,
-  2952996808,
-  3210313671,
-  3336571891,
-  3584528711,
-  113926993,
-  338241895,
-  666307205,
-  773529912,
-  1294757372,
-  1396182291,
-  1695183700,
-  1986661051,
-  2177026350,
-  2456956037,
-  2730485921,
-  2820302411,
-  3259730800,
-  3345764771,
-  3516065817,
-  3600352804,
-  4094571909,
-  275423344,
-  430227734,
-  506948616,
-  659060556,
-  883997877,
-  958139571,
-  1322822218,
-  1537002063,
-  1747873779,
-  1955562222,
-  2024104815,
-  2227730452,
-  2361852424,
-  2428436474,
-  2756734187,
-  3204031479,
-  3329325298
-]);
-var SHA256_W = /* @__PURE__ */ new Uint32Array(64);
-var SHA256 = class extends HashMD {
-  constructor(outputLen = 32) {
-    super(64, outputLen, 8, false);
-    this.A = SHA256_IV[0] | 0;
-    this.B = SHA256_IV[1] | 0;
-    this.C = SHA256_IV[2] | 0;
-    this.D = SHA256_IV[3] | 0;
-    this.E = SHA256_IV[4] | 0;
-    this.F = SHA256_IV[5] | 0;
-    this.G = SHA256_IV[6] | 0;
-    this.H = SHA256_IV[7] | 0;
-  }
-  get() {
-    const { A, B, C, D, E, F, G, H } = this;
-    return [A, B, C, D, E, F, G, H];
-  }
-  set(A, B, C, D, E, F, G, H) {
-    this.A = A | 0;
-    this.B = B | 0;
-    this.C = C | 0;
-    this.D = D | 0;
-    this.E = E | 0;
-    this.F = F | 0;
-    this.G = G | 0;
-    this.H = H | 0;
-  }
-  process(view, offset) {
-    for (let i = 0; i < 16; i++, offset += 4)
-      SHA256_W[i] = view.getUint32(offset, false);
-    for (let i = 16; i < 64; i++) {
-      const W15 = SHA256_W[i - 15];
-      const W2 = SHA256_W[i - 2];
-      const s0 = rotr(W15, 7) ^ rotr(W15, 18) ^ W15 >>> 3;
-      const s1 = rotr(W2, 17) ^ rotr(W2, 19) ^ W2 >>> 10;
-      SHA256_W[i] = s1 + SHA256_W[i - 7] + s0 + SHA256_W[i - 16] | 0;
-    }
-    let { A, B, C, D, E, F, G, H } = this;
-    for (let i = 0; i < 64; i++) {
-      const sigma1 = rotr(E, 6) ^ rotr(E, 11) ^ rotr(E, 25);
-      const T1 = H + sigma1 + Chi(E, F, G) + SHA256_K[i] + SHA256_W[i] | 0;
-      const sigma0 = rotr(A, 2) ^ rotr(A, 13) ^ rotr(A, 22);
-      const T2 = sigma0 + Maj(A, B, C) | 0;
-      H = G;
-      G = F;
-      F = E;
-      E = D + T1 | 0;
-      D = C;
-      C = B;
-      B = A;
-      A = T1 + T2 | 0;
-    }
-    A = A + this.A | 0;
-    B = B + this.B | 0;
-    C = C + this.C | 0;
-    D = D + this.D | 0;
-    E = E + this.E | 0;
-    F = F + this.F | 0;
-    G = G + this.G | 0;
-    H = H + this.H | 0;
-    this.set(A, B, C, D, E, F, G, H);
-  }
-  roundClean() {
-    clean(SHA256_W);
-  }
-  destroy() {
-    this.set(0, 0, 0, 0, 0, 0, 0, 0);
-    clean(this.buffer);
-  }
-};
-var sha256 = /* @__PURE__ */ createHasher(() => new SHA256());
-
-// node_modules/@noble/hashes/esm/sha256.js
-var sha2562 = sha256;
-
-// sync/content.ts
-var import_obsidian4 = require("obsidian");
-function digest(bytes) {
-  return bytesToHex(sha2562(new Uint8Array(bytes)));
-}
-async function localContent(adapter, path, stat, check) {
-  var _a;
-  const source = (_a = await openRangeSource(adapter, path, stat.size)) != null ? _a : await adapter.readBinary(path);
-  if (source instanceof ArrayBuffer) {
-    if (source.byteLength !== stat.size)
-      throw new Error("File changed while reading. Retry sync.");
-    if (source.byteLength <= 1024 * 1024)
-      return { checksum: digest(source), content: source };
-  }
-  const hash = sha2562.create();
-  for (let start = 0; start < stat.size; start += 1024 * 1024) {
-    check();
-    const end = Math.min(start + 1024 * 1024, stat.size);
-    hash.update(source instanceof ArrayBuffer ? new Uint8Array(source, start, end - start) : new Uint8Array(await source.read(start, end)));
-    await new Promise((resolve) => window.setTimeout(resolve, 0));
-  }
-  const checksum = bytesToHex(hash.digest());
-  if (source instanceof ArrayBuffer)
-    return { checksum, content: source };
-  const upload = sha2562.create();
-  let position = 0;
-  const content = {
-    byteLength: stat.size,
-    async read(start, end) {
-      check();
-      if (start !== position)
-        throw new Error("Upload position changed. Retry sync.");
-      const part = await source.read(start, end);
-      upload.update(new Uint8Array(part));
-      position = end;
-      if (end === stat.size && bytesToHex(upload.digest()) !== checksum)
-        throw new Error("File changed during upload.");
-      return part;
-    }
-  };
-  return { checksum, content };
-}
-async function openRangeSource(adapter, path, size) {
-  if (size <= 1024 * 1024)
-    return;
-  if (import_obsidian4.Platform.isDesktopApp && !import_obsidian4.Platform.isMobileApp && "getFullPath" in adapter) {
-    const absolute = adapter.getFullPath(path);
-    return {
-      byteLength: size,
-      async read(start, end) {
-        const handle = await require("fs").promises.open(absolute, "r");
-        try {
-          const buffer = new Uint8Array(end - start);
-          const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
-          if (bytesRead !== buffer.length)
-            throw new Error("Short local read. Retry sync.");
-          return buffer.buffer;
-        } finally {
-          await handle.close();
-        }
-      }
-    };
-  }
-  if (adapter.getResourcePath) {
-    let url;
-    const read = async (start, end) => {
-      var _a;
-      const response = await fetch(url, { cache: "no-store", headers: { Range: `bytes=${start}-${end - 1}` } });
-      if (response.status !== 206 || response.headers.get("Content-Range") !== `bytes ${start}-${end - 1}/${size}`) {
-        await ((_a = response.body) == null ? void 0 : _a.cancel());
-        throw new Error("Local resource does not support range reads.");
-      }
-      const bytes = await response.arrayBuffer();
-      if (bytes.byteLength !== end - start)
-        throw new Error("Short local read.");
-      return bytes;
-    };
-    try {
-      url = adapter.getResourcePath(path);
-      await read(0, 1);
-      return { byteLength: size, read };
-    } catch (e) {
-      return;
-    }
-  }
-}
-
 // sync/merge.ts
 var lineKey = (line) => line.replace(/\r?\n$/, "");
 function unique(lines2) {
@@ -1730,6 +1711,27 @@ function mergeMarkdown(base, local, remote) {
 
 // ui/sync-view.ts
 var import_obsidian7 = require("obsidian");
+
+// ui/selectable-text.ts
+var import_obsidian4 = require("obsidian");
+function showSelectableText(app, title, hint, value, rows) {
+  const modal = new import_obsidian4.Modal(app);
+  modal.titleEl.setText(title);
+  modal.contentEl.createEl("p", { text: hint });
+  const field = modal.contentEl.createEl("textarea", {
+    cls: "tether-selectable-text",
+    attr: { "aria-label": title }
+  });
+  field.readOnly = true;
+  field.rows = rows;
+  field.value = value;
+  modal.onClose = () => {
+    field.value = "";
+  };
+  modal.open();
+  field.focus();
+  field.select();
+}
 
 // ui/conflict-view.ts
 var import_obsidian6 = require("obsidian");
@@ -2028,6 +2030,7 @@ var ConflictView = class extends import_obsidian6.ItemView {
     this.actions = [];
     this.busy = false;
     this.saving = false;
+    this.feedback = "";
     this.waiting = /* @__PURE__ */ new Map();
   }
   getViewType() {
@@ -2070,11 +2073,13 @@ var ConflictView = class extends import_obsidian6.ItemView {
       return;
     const plugin = this.plugin;
     this.busy = !!(plugin == null ? void 0 : plugin.isSyncing) || stats.status === "Syncing";
-    const incomplete = this.busy || stats.failed || stats.status === "Offline" || stats.status === "Stopped";
+    const incomplete = this.busy || stats.failed || stats.status === "Offline" || stats.status === "Stopped" || stats.status === "Session expired";
     const incoming = incomplete ? new Map(this.reviews) : /* @__PURE__ */ new Map();
-    this.waiting.clear();
+    if (!incomplete)
+      this.waiting.clear();
     for (const conflict of (_a = stats.conflicts) != null ? _a : []) {
       incoming.set(conflict.originalPath, { path: conflict.originalPath, conflict });
+      this.waiting.delete(conflict.originalPath);
     }
     for (const item of (_b = stats.deferred) != null ? _b : []) {
       const entry = (_c = plugin == null ? void 0 : plugin.stateManager) == null ? void 0 : _c.get(item.path);
@@ -2082,16 +2087,20 @@ var ConflictView = class extends import_obsidian6.ItemView {
         incoming.set(item.path, { path: item.path, driveId: entry.driveId, revisions: entry.preserved });
       } else {
         const review = this.reviews.get(item.path);
-        if (review && "conflict" in review && !incoming.has(item.path)) {
+        if (review && "conflict" in review) {
           incoming.set(item.path, review);
           this.waiting.set(item.path, item.reason);
         }
       }
     }
     const changed = incoming.size !== this.reviews.size || [...incoming.keys()].some((path) => !this.reviews.has(path));
+    const previousIndex = [...this.reviews.keys()].indexOf(this.selected);
     this.reviews = incoming;
-    if (!incoming.has(this.selected))
-      this.selected = incoming.keys().next().value || "";
+    if (!incoming.has(this.selected)) {
+      const remaining = [...incoming.keys()];
+      this.selected = remaining[Math.min(Math.max(0, previousIndex), remaining.length - 1)] || "";
+      this.containerEl.children[1].scrollTop = 0;
+    }
     if (changed || !this.currentKey)
       this.renderNavigation();
     this.showSelected();
@@ -2115,9 +2124,11 @@ var ConflictView = class extends import_obsidian6.ItemView {
     for (const path of paths)
       select.createEl("option", { text: path, value: path });
     select.value = this.selected;
+    select.disabled = this.saving;
     select.addEventListener("change", () => {
-      if (!this.reviews.has(select.value))
+      if (this.saving || !this.reviews.has(select.value))
         return;
+      this.feedback = "";
       this.selected = select.value;
       this.renderNavigation();
       this.showSelected();
@@ -2127,14 +2138,15 @@ var ConflictView = class extends import_obsidian6.ItemView {
   showSelected() {
     const panel = this.panel;
     const review = this.reviews.get(this.selected);
-    const key = review ? JSON.stringify(review) : this.busy ? "checking" : "empty";
+    const checking = this.busy && this.currentKey !== "empty" && !this.feedback;
+    const key = review ? JSON.stringify(review) : checking ? "checking" : "empty";
     const message = this.message;
-    const hint = this.busy ? "You can compare now. Save when sync finishes." : this.waiting.get(this.selected);
-    message.hidden = !review || !hint;
-    if (review && hint && message.textContent !== hint)
+    const hint = this.feedback || review && (this.waiting.get(this.selected) || "Choose a copy to keep. If sync is running, Tether will wait for it to finish.");
+    message.hidden = !hint;
+    if (hint && message.textContent !== hint)
       message.setText(hint);
     for (const button of this.actions)
-      button.disabled = this.busy || this.saving;
+      button.disabled = this.saving;
     if (key === this.currentKey)
       return;
     this.currentKey = key;
@@ -2142,9 +2154,9 @@ var ConflictView = class extends import_obsidian6.ItemView {
     panel.empty();
     this.actions = [];
     if (!review) {
-      panel.createEl("h3", { text: this.busy ? "Checking for conflicts\u2026" : "No conflicts to review" });
-      panel.createEl("p", { cls: "tether-muted", text: this.busy ? "Files will appear here as Tether finds them." : "New conflicts will appear here automatically." });
-      if (!this.busy)
+      panel.createEl("h3", { text: checking ? "Checking for conflicts\u2026" : "No conflicts to review" });
+      panel.createEl("p", { cls: "tether-muted", text: checking ? "Files will appear here as Tether finds them." : "New conflicts will appear here automatically." });
+      if (!checking)
         panel.createEl("button", { text: "Sync now" }).onClickEvent(() => {
           var _a;
           return (_a = this.plugin) == null ? void 0 : _a.manualSync();
@@ -2159,38 +2171,52 @@ var ConflictView = class extends import_obsidian6.ItemView {
   }
   action(parent, label, run) {
     const button = parent.createEl("button", { text: label, cls: "tether-review-action" });
-    button.disabled = this.busy || this.saving;
-    button.onClickEvent(run);
+    button.disabled = this.saving;
+    button.onClickEvent(async () => {
+      var _a;
+      if (this.saving || button.disabled)
+        return;
+      button.setText(this.busy || ((_a = this.plugin) == null ? void 0 : _a.isSyncing) ? "Waiting for sync\u2026" : "Applying\u2026");
+      try {
+        await run();
+      } finally {
+        button.setText(label);
+      }
+    });
     this.actions.push(button);
   }
   async save(review, key, choice, draft) {
     var _a;
     const plugin = this.plugin;
-    if (!plugin || this.saving || plugin.isSyncing || this.busy || this.currentKey !== key)
+    if (!plugin || this.saving || this.currentKey !== key)
+      return;
+    if ("driveId" in review && !window.confirm("Have you saved the versions you want to keep from Google Drive?"))
       return;
     this.saving = true;
-    for (const button of this.actions)
-      button.disabled = true;
+    const name = review.path.split("/").pop() || review.path;
+    this.feedback = this.busy || plugin.isSyncing ? "Choice queued. Waiting for the current sync to finish\u2026" : "Applying your choice\u2026";
+    this.renderNavigation();
+    this.showSelected();
+    new import_obsidian6.Notice(this.feedback);
     try {
-      if ("driveId" in review) {
-        if (!window.confirm("Have you saved the versions you want to keep from Google Drive?"))
-          return;
-        await plugin.syncEngine.reviewedVersions(review.path);
-      } else
-        await plugin.syncEngine.resolveConflict(review.conflict, choice, draft);
-      await plugin.manualSync({ revealStatus: false });
-      const stats = plugin.syncEngine.stats;
-      const pending = (_a = stats.deferred) == null ? void 0 : _a.find((item) => item.path === review.path);
-      if (pending)
-        new import_obsidian6.Notice(pending.reason);
-      else if (!stats.failed && !stats.conflicts.some((item) => item.originalPath === review.path))
-        this.drafts.delete(key);
+      const result = await plugin.applyConflictReview(review, choice, draft, () => {
+        this.feedback = "Applying your choice\u2026";
+        if (this.panel)
+          this.showSelected();
+      });
+      this.drafts.delete(key);
+      this.feedback = name + ": " + result;
+      new import_obsidian6.Notice(this.feedback);
     } catch (error) {
-      new import_obsidian6.Notice(String(error));
+      this.feedback = error instanceof Error ? error.message : String(error);
+      new import_obsidian6.Notice(this.feedback);
     } finally {
       this.saving = false;
-      for (const button of this.actions)
-        button.disabled = this.busy;
+      if (this.panel) {
+        this.updateStats(((_a = plugin.syncEngine) == null ? void 0 : _a.stats) || {});
+        this.renderNavigation();
+        this.showSelected();
+      }
     }
   }
   async openFile(path, source, name) {
@@ -2526,17 +2552,16 @@ var SyncStatusView = class extends import_obsidian7.ItemView {
       row.createEl("p", { text: item.message });
     }
     const diag = details.createDiv({ cls: "sync-diag-row" });
-    for (const method of ["Copy", "Save"]) {
+    for (const method of ["View", "Save"]) {
       const button = diag.createEl("button", { text: method + " diagnostics" });
       button.onClickEvent(async () => {
         var _a2, _b2;
         try {
           const report = syncDiagnostics.formatReport(((_a2 = plugin == null ? void 0 : plugin.manifest) == null ? void 0 : _a2.version) || "unknown", ((_b2 = plugin == null ? void 0 : plugin.syncEngine) == null ? void 0 : _b2.stats) || this.stats);
-          if (method === "Copy")
-            await navigator.clipboard.writeText(report);
-          else
-            await this.app.vault.adapter.write((0, import_obsidian7.normalizePath)((this.app.vault.configDir || ".obsidian") + "/tether-diagnostics.txt"), report);
-          new import_obsidian7.Notice(method === "Copy" ? "Diagnostics copied." : "Diagnostics saved to the vault configuration folder.");
+          if (method === "View")
+            return showSelectableText(this.app, "Sync diagnostics", "Check for private file names before copying this report.", report, 14);
+          await this.app.vault.adapter.write((0, import_obsidian7.normalizePath)((this.app.vault.configDir || ".obsidian") + "/tether-diagnostics.txt"), report);
+          new import_obsidian7.Notice("Diagnostics saved to the vault configuration folder.");
         } catch (e) {
           new import_obsidian7.Notice("Could not export diagnostics.");
         }
@@ -2754,9 +2779,11 @@ var SyncEngine = class {
       return;
     }
   }
-  resolveConflict(conflict, choice, draft) {
+  async resolveConflict(conflict, choice, draft) {
+    if (this.running)
+      throw new Error("Wait for the current sync before applying a conflict choice.");
+    await this.queueChange(conflict.originalPath, { kind: "write" });
     this.decisions.set(conflict.originalPath, { choice, revision: conflict.revision, hash: conflict.hash, draft });
-    return this.queueChange(conflict.originalPath, { kind: "write" });
   }
   async reviewedVersions(path) {
     const entry = this.stateManager.get(path);
@@ -5043,6 +5070,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
   constructor() {
     super(...arguments);
     this.isSyncing = false;
+    this.reviewingConflict = false;
     this.lastLocalChangeAt = 0;
     this.startupPullTimeoutId = null;
     this.backgroundSyncIntervalId = null;
@@ -5399,20 +5427,103 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
     this.refreshStatusViews();
     new import_obsidian13.Notice("Tether auto sync resumed.");
   }
-  async runSync(mode, options = {}) {
-    var _a, _b, _c, _d;
+  runSync(mode, options = {}) {
+    if (this.activeSync || this.isSyncing) {
+      if (!options.silent)
+        new import_obsidian13.Notice("Tether is already checking or syncing your changes.");
+      return Promise.resolve(false);
+    }
+    const pass = this.runSyncPass(mode, options).finally(() => {
+      if (this.activeSync === pass)
+        this.activeSync = void 0;
+    });
+    this.activeSync = pass;
+    return pass;
+  }
+  async applyConflictReview(review, choice, draft, applying) {
+    var _a, _b, _c;
+    if (this.reviewingConflict)
+      throw new Error("Another conflict is already being applied.");
+    this.reviewingConflict = true;
+    const root = this.settings.vaultRootId;
+    const folder = this.settings.folderId;
+    try {
+      while (this.activeSync)
+        await this.activeSync;
+      if (this.disposed || !this.settings.accessToken || !folder || this.settings.folderId !== folder || this.settings.vaultRootId !== root || !this.syncEngine) {
+        throw new Error("Reconnect to the same vault and try again.");
+      }
+      const engine = this.syncEngine;
+      const entry = this.stateManager.get(review.path);
+      const current = engine.stats.conflicts.find((item) => item.originalPath === review.path);
+      const deferred = engine.stats.deferred.find((item) => item.path === review.path);
+      if ("conflict" in review) {
+        if (current && (current.hash !== review.conflict.hash || current.revision !== review.conflict.revision)) {
+          throw new Error("This file changed during review. Compare the latest copies before choosing again.");
+        }
+        if (!current && !deferred && !engine.stats.failed && ["Synced", "Conflict", "Pending"].includes(engine.stats.status) && (entry == null ? void 0 : entry.etag) && !entry.deletedAt && !((_a = entry.preserved) == null ? void 0 : _a.length) && !this.stateManager.pending.has(review.path)) {
+          return "Already resolved.";
+        }
+        if (!choice)
+          throw new Error("Choose a copy to keep.");
+        const pending = this.stateManager.pending.get(review.path);
+        if (pending && pending.kind !== "write")
+          throw new Error("The file moved or was deleted. Sync and review again.");
+      } else if (!(entry == null ? void 0 : entry.preserved) || entry.driveId !== review.driveId || JSON.stringify(entry.preserved) !== JSON.stringify(review.revisions)) {
+        throw new Error("The Drive versions changed. Review the latest versions.");
+      }
+      applying == null ? void 0 : applying();
+      const completed = await this.runSync("sync", {
+        revealStatus: false,
+        showStartNotice: false,
+        prepare: async () => {
+          if (this.disposed || this.syncEngine !== engine || this.settings.folderId !== folder || this.settings.vaultRootId !== root)
+            throw new Error("The linked vault changed. Review again.");
+          if ("conflict" in review)
+            await engine.resolveConflict(review.conflict, choice, draft);
+          else
+            await engine.reviewedVersions(review.path);
+        }
+      });
+      const stats = engine.stats;
+      const waiting = stats.deferred.find((item) => item.path === review.path);
+      if (waiting) {
+        if (waiting.action === "close-note")
+          throw new Error("Close the original note tab, then choose the copy again. Both copies are safe.");
+        throw new Error(waiting.reason);
+      }
+      if (!completed || stats.failed || this.syncEngine !== engine || !["Synced", "Conflict", "Pending"].includes(stats.status)) {
+        throw new Error("Could not confirm the resolution. Check your connection and try again.");
+      }
+      if (stats.conflicts.some((item) => item.originalPath === review.path) || this.stateManager.pending.has(review.path) || ((_c = (_b = this.stateManager.get(review.path)) == null ? void 0 : _b.preserved) == null ? void 0 : _c.length)) {
+        throw new Error("This conflict is still unresolved. Compare the copies and try again.");
+      }
+      if ("conflict" in review) {
+        const agreed = this.stateManager.get(review.path);
+        const expected = choice === "local" ? review.conflict.hash : choice === "merged" && draft !== void 0 ? digest(new TextEncoder().encode(draft).buffer) : void 0;
+        if (!(agreed == null ? void 0 : agreed.etag) || agreed.deletedAt || (expected ? agreed.etag !== expected : agreed.revision !== review.conflict.revision)) {
+          throw new Error("The selected copy could not be confirmed. Check both versions before trying again.");
+        }
+      }
+      return "Conflict resolved.";
+    } finally {
+      this.reviewingConflict = false;
+    }
+  }
+  async runSyncPass(mode, options) {
+    var _a, _b, _c, _d, _e;
     if (this.isSyncing) {
       if (!options.silent)
         new import_obsidian13.Notice("Tether is already checking or syncing your changes.");
-      return;
+      return false;
     }
     if (!this.settings.accessToken) {
       new import_obsidian13.Notice("Please log in to Google Drive first in settings.");
-      return;
+      return false;
     }
     if (!this.settings.folderId) {
       new import_obsidian13.Notice("Please select a Google Drive folder in settings.");
-      return;
+      return false;
     }
     this.isSyncing = true;
     (_a = this.settingTab) == null ? void 0 : _a.refreshVaultSection();
@@ -5421,12 +5532,13 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
       if (!await this.ensureValidSession(!options.silent)) {
         if (this.settings.accessToken)
           (_b = this.syncEngine) == null ? void 0 : _b.updateStatus("Failed", { failed: 1, errors: [{ path: "Google Drive", message: "Check your connection and retry sign-in." }] }, true);
-        return;
+        return false;
       }
       if ((_c = options.revealStatus) != null ? _c : true)
         await this.activateView();
       this.setupSyncEngine();
-      if (!options.silent && ((_d = options.showStartNotice) != null ? _d : true)) {
+      await ((_d = options.prepare) == null ? void 0 : _d.call(options));
+      if (!options.silent && ((_e = options.showStartNotice) != null ? _e : true)) {
         new import_obsidian13.Notice("Syncing vault\u2026");
       }
       await this.syncEngine.sync({ mode, silent: options.silent, selectedVault: options.selectedVault });
@@ -5443,6 +5555,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
       if (settingsChanged) {
         await this.saveSettings();
       }
+      return true;
     } catch (error) {
       if (error instanceof SyncStoppedError) {
         this.syncEngine.updateStatus("Stopped", { currentFile: "" }, true);
@@ -5457,6 +5570,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
       } else {
         console.error(`${mode} failed`, error);
       }
+      return false;
     } finally {
       this.isSyncing = false;
       this.refreshStatusViews();
@@ -5590,11 +5704,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
     const url = await OAuthManager.getAuthUrl(this.settings.clientId, challenge, authState);
     const opened = window.open(url, "_blank");
     if (!opened) {
-      if (navigator.clipboard) {
-        await navigator.clipboard.writeText(url).catch(() => {
-        });
-      }
-      new import_obsidian13.Notice("Login page could not open automatically. The login URL was copied if clipboard access is available.");
+      showSelectableText(this.app, "Google sign-in", "If the login page did not open, copy this link into your browser.", url, 5);
     }
   }
   async finalizeLogin(input) {
@@ -5712,19 +5822,8 @@ var GoogleDriveSyncSettingTab = class extends import_obsidian13.PluginSettingTab
       if (this.showCredentials) {
         new import_obsidian13.Setting(step1).setName("Client ID").addText((text) => text.setValue(this.plugin.settings.clientId).setDisabled(true));
         new import_obsidian13.Setting(step1).setName("Client Secret").addText((text) => text.setValue(this.plugin.settings.clientSecret).setDisabled(true));
-        new import_obsidian13.Setting(step1).setName("Copy credentials").setDesc("Copy both values to paste into another vault's Tether settings.").addButton((btn) => btn.setButtonText("Copy").onClick(async () => {
-          const text = [
-            `Client ID: ${this.plugin.settings.clientId}`,
-            `Client Secret: ${this.plugin.settings.clientSecret}`
-          ].join("\n");
-          try {
-            await navigator.clipboard.writeText(text);
-            new import_obsidian13.Notice("Credentials copied to clipboard.");
-          } catch (e) {
-            console.error("Failed to copy credentials", e);
-            new import_obsidian13.Notice("Failed to copy credentials.");
-          }
-        }));
+        new import_obsidian13.Setting(step1).setName("Use credentials on another device").addButton((btn) => btn.setButtonText("Select credentials").onClick(() => showSelectableText(this.app, "Google credentials", "Copy these values only to your own devices.", `Client ID: ${this.plugin.settings.clientId}
+Client Secret: ${this.plugin.settings.clientSecret}`, 4)));
       }
     } else {
       new import_obsidian13.Setting(step1).setName("Setup Guide").setDesc("First, follow this guide to get your keys.").addButton((button) => button.setButtonText("Open Guide").onClick(() => new SetupGuideModal(this.app).open()));
