@@ -9,7 +9,6 @@ Sync your notes, folders and attachments without an additional Tether subscripti
 
 [![Latest release](https://img.shields.io/github/v/release/Llewellyn500/obsidian-tether?label=release&color=7c3aed)](https://github.com/Llewellyn500/obsidian-tether/releases/latest)
 [![Release workflow](https://github.com/Llewellyn500/obsidian-tether/actions/workflows/release.yml/badge.svg)](https://github.com/Llewellyn500/obsidian-tether/actions/workflows/release.yml)
-[![Downloads](https://img.shields.io/github/downloads/Llewellyn500/obsidian-tether/total?color=7c3aed)](https://github.com/Llewellyn500/obsidian-tether/releases)
 [![MIT License](https://img.shields.io/badge/license-MIT-7c3aed)](LICENSE)
 [![Obsidian](https://img.shields.io/badge/Obsidian-desktop%20%26%20mobile-7c3aed)](#compatibility)
 
