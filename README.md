@@ -30,10 +30,18 @@ Sync your notes, folders and attachments without an additional Tether subscripti
 - **Clear progress.** See what is syncing, what is pending and what needs your attention in the Tether sidebar.
 
 <p align="center">
-  <img src="images/tether-desktop.png" alt="Tether desktop dashboard showing simultaneous file transfers" width="68%">
-  <img src="images/tether-mobile.png" alt="Tether mobile conflict review showing both note versions" width="25%">
+  <img src="images/tether-desktop.png" alt="Tether sidebar in Obsidian on desktop, showing an up-to-date vault" width="72%">
+  <img src="images/tether-mobile.png" alt="Tether sidebar on Android, showing an up-to-date vault" width="23%">
 </p>
-<p align="center"><em>Plugin interface shown with a sample vault on desktop and mobile.</em></p>
+<p align="center"><em>Tether running in Obsidian on desktop and Android.</em></p>
+
+<details>
+<summary>See the settings on desktop and mobile</summary>
+<p align="center">
+  <img src="images/tether-desktop-settings.png" alt="Tether desktop settings with automatic sync enabled" width="65%">
+  <img src="images/tether-mobile-settings.png" alt="Tether mobile settings with automatic sync enabled" width="29%">
+</p>
+</details>
 
 ## Get started
 
