@@ -3,12 +3,13 @@ import { GoogleDriveApiError, GoogleDriveClient, DriveFile } from '../sync/gdriv
 
 export class FolderSuggestModal extends Modal {
 	client: GoogleDriveClient;
-	onSelect: (folder: DriveFile) => void;
+	onSelect: (folder: DriveFile) => Promise<void> | void;
+	private selecting = false;
 	currentFolderId: string = 'root';
 	currentFolderName: string = 'My Drive';
 	pathStack: { id: string, name: string }[] = [];
 
-	constructor(app: App, client: GoogleDriveClient, onSelect: (folder: DriveFile) => void) {
+	constructor(app: App, client: GoogleDriveClient, onSelect: (folder: DriveFile) => Promise<void> | void, private mode: 'new' | 'existing' = 'new') {
 		super(app);
 		this.client = client;
 		this.onSelect = onSelect;
@@ -21,85 +22,77 @@ export class FolderSuggestModal extends Modal {
 	async render() {
 		const { contentEl } = this;
 		contentEl.empty();
-		contentEl.createEl('h2', { text: 'Select Google Drive Folder' });
-
-		// Breadcrumbs / Navigation Path
-		const navPath = this.pathStack.map(f => f.name).join(' > ');
-		contentEl.createEl('div', { text: `Path: My Drive ${navPath ? '> ' + navPath : ''}`, cls: 'gdrive-folder-path' });
-
-		const listEl = contentEl.createDiv({ cls: 'gdrive-folder-list' });
-		listEl.createEl('p', { text: 'Loading folders...' });
-
-		try {
-			const folders = await this.client.listFolders(this.currentFolderId);
-			listEl.empty();
-
-			// "Select THIS Folder" button
-			new Setting(listEl)
-				.setName(`🎯 Select "${this.currentFolderName}"`)
-				.setDesc('Click to use this folder for syncing.')
-				.addButton(btn => btn
-					.setButtonText('Select This Folder')
-					.setCta()
-					.onClick(() => {
-						this.onSelect({ id: this.currentFolderId, name: this.currentFolderName, mimeType: '', modifiedTime: '' });
-						this.close();
-					}));
-
-			// Navigation: "Back" Button
-			if (this.pathStack.length > 0) {
-				new Setting(listEl)
-					.setName('⬅ Back')
-					.addButton(btn => btn
-						.setButtonText('Go Up')
-						.onClick(async () => {
-							const parent = this.pathStack.pop();
-							if (this.pathStack.length === 0) {
-								this.currentFolderId = 'root';
-								this.currentFolderName = 'My Drive';
-							} else {
-								const prev = this.pathStack[this.pathStack.length - 1];
-								this.currentFolderId = prev.id;
-								this.currentFolderName = prev.name;
-							}
-							await this.render();
-						}));
-			}
-
-			// "Create New" Button (in current folder)
-			new Setting(listEl)
-				.setName('++ Create New Sub-Folder ++')
-				.addButton(btn => btn
-					.setButtonText('Create')
-					.onClick(() => {
-						new CreateFolderModal(this.app, this.client, this.currentFolderId, async (newFolder) => {
-							await this.render();
-						}).open();
-					}));
-
-			// List Existing Sub-Folders
-			if (folders.length === 0) {
-				listEl.createEl('p', { text: 'No sub-folders found here.', style: 'opacity: 0.6; text-align: center; margin: 20px 0;' });
-			}
-
-			folders.forEach(folder => {
-				new Setting(listEl)
-					.setName(`📁 ${folder.name}`)
-					.addButton(btn => btn
-						.setButtonText('Open')
-						.onClick(async () => {
-							this.pathStack.push({ id: folder.id, name: folder.name });
-							this.currentFolderId = folder.id;
-							this.currentFolderName = folder.name;
-							await this.render();
-						}));
+		contentEl.createEl('h2', { text: this.mode === 'existing' ? 'Choose your Drive vault' : 'Choose where to store your vault' });
+		contentEl.createEl('p', { text: this.mode === 'existing' ? 'Open the folder that contains your notes, then select it. Tether will use this exact folder, not create another one.' : 'Choose a parent folder. Tether will create a new subfolder named after your local vault.' });
+		const navPath = this.pathStack.map(f => f.name).join(' / ');
+		contentEl.createEl('div', { text: 'My Drive' + (navPath ? ' / ' + navPath : ''), cls: 'gdrive-folder-path' });
+		const actions = contentEl.createDiv({ cls: 'tether-picker-actions' });
+		if (this.pathStack.length > 0) {
+			actions.createEl('button', { text: 'Back' }).onClickEvent(async () => {
+				if (this.selecting) return;
+				this.pathStack.pop();
+				const prev = this.pathStack[this.pathStack.length - 1];
+				this.currentFolderId = prev?.id || 'root';
+				this.currentFolderName = prev?.name || 'My Drive';
+				await this.render();
 			});
-
-		} catch (error) {
+		}
+		const select = actions.createEl('button', { text: this.mode === 'existing' ? 'Use this vault' : 'Create vault here', cls: 'mod-cta' });
+		select.disabled = this.mode === 'existing' && this.currentFolderId === 'root';
+		select.onClickEvent(async () => {
+			if (this.selecting) return;
+			this.selecting = true; select.disabled = true; select.setText('Connecting…');
+			try {
+				await this.onSelect({ id: this.currentFolderId, name: this.currentFolderName, mimeType: '', modifiedTime: '' });
+				this.close();
+			} catch (error) {
+				new Notice(error instanceof Error ? error.message : String(error), 7000);
+				select.disabled = false;
+				select.setText(this.mode === 'existing' ? 'Use this vault' : 'Create vault here');
+			} finally { this.selecting = false; }
+		});
+		const searchBar = contentEl.createDiv({ cls: 'tether-folder-search-bar' });
+		const search = searchBar.createEl('input', { cls: 'tether-folder-search', attr: {
+			type: 'search', placeholder: 'Search folders in this location…', 'aria-label': 'Search folders in this location'
+		} });
+		const count = searchBar.createEl('small', { cls: 'tether-folder-search-count', attr: { 'aria-live': 'polite' } });
+		const rows: { name: string; element: HTMLElement }[] = [];
+		const filter = () => {
+			const query = search.value.trim().toLocaleLowerCase();
+			let matches = 0;
+			for (const row of rows) {
+				row.element.hidden = !row.name.includes(query);
+				if (!row.element.hidden) matches++;
+			}
+			count.setText(query ? (matches ? `${matches} matching ${matches === 1 ? 'folder' : 'folders'}` : 'No matching folders in this location') : '');
+		};
+		search.addEventListener('input', filter);
+		const listEl = contentEl.createDiv({ cls: 'gdrive-folder-list' });
+		listEl.createEl('p', { text: 'Loading folders…' });
+		const folderId = this.currentFolderId;
+		try {
+			const folders = await this.client.listFolders(folderId);
+			if (folderId !== this.currentFolderId || !listEl.isConnected) return;
 			listEl.empty();
-			this.renderFolderFetchError(listEl, error);
-			new Notice('Failed to fetch Google Drive folders. Check the folder picker for setup steps.');
-			console.error('Folder fetch failed', error);
+			if (this.mode === 'new') new Setting(listEl)
+				.setName('New folder').addButton(b => b.setButtonText('Create').onClick(() => {
+					new CreateFolderModal(this.app, this.client, folderId, () => { void this.render(); }).open();
+				}));
+			if (!folders.length) listEl.createEl('p', { text: 'No subfolders in this folder.' });
+			for (const folder of [...folders].sort((a,b) => Number(!!b.properties?.tetherSync) - Number(!!a.properties?.tetherSync) || a.name.localeCompare(b.name))) {
+				const row = new Setting(listEl).setName(folder.name);
+				rows.push({ name: folder.name.toLocaleLowerCase(), element: row.settingEl });
+				if (folder.properties?.tetherSync) row.setDesc('Tether vault');
+				row.addButton(b => b.setButtonText('Open').onClick(async () => {
+					if (this.selecting) return;
+					this.pathStack.push({ id: folder.id, name: folder.name });
+					this.currentFolderId = folder.id; this.currentFolderName = folder.name; await this.render();
+				}));
+			}
+			filter();
+		} catch (error) {
+			if (folderId !== this.currentFolderId || !listEl.isConnected) return;
+			listEl.empty(); this.renderFolderFetchError(listEl, error);
 		}
 	}
 

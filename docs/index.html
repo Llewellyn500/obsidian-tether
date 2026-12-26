@@ -5,9 +5,9 @@
 	<meta name="viewport" content="width=device-width, initial-scale=1">
 	<meta name="color-scheme" content="light dark">
 	<title>Tether - Google Drive sync for Obsidian</title>
-	<meta name="description" content="Tether is an Obsidian plugin that syncs a vault with Google Drive using the user's own Google Cloud OAuth project.">
+	<meta name="description" content="Sync your Obsidian vault with Google Drive using your own Google Cloud project.">
 	<link rel="icon" href="assets/tether-google-cloud-logo.png">
-	<link rel="stylesheet" href="assets/site.css?v=1.0.19">
+	<link rel="stylesheet" href="assets/site.css?v=2">
 </head>
 <body>
 	<header class="site-header">
@@ -29,12 +29,11 @@
 		<section class="hero">
 			<div class="hero-inner">
 				<div>
-					<p class="eyebrow">Obsidian plugin for self-managed sync</p>
 					<h1>Tether</h1>
-					<p class="lead">Tether keeps an Obsidian vault in sync with Google Drive using the user's own Google Cloud OAuth project and local Obsidian plugin settings.</p>
+					<p class="lead">Sync your Obsidian vault with Google Drive using your own Google account.</p>
 					<div class="hero-actions">
-						<a class="button" href="setup.html">Set up Google Drive</a>
-						<a class="button secondary" href="privacy.html">Read Privacy Policy</a>
+						<a class="button" href="setup.html">Set up Tether</a>
+						<a class="button secondary" href="https://github.com/Llewellyn500/obsidian-tether/releases/tag/2.0.0">Download v2.0.0</a>
 					</div>
 				</div>
 				<div class="hero-art" aria-hidden="true">
@@ -45,29 +44,13 @@
 
 		<section class="section">
 			<div class="section-header">
-				<h2>What Tether Does</h2>
-				<p>Tether connects Obsidian to Google Drive so setup can push the local vault, startup can pull Drive changes, and the interval timer can push local changes back as Drive revisions. It does not run a hosted sync backend.</p>
+				<h2>How sync works</h2>
+				<p>Tether syncs edits, moves and deletions while Obsidian is open. Work offline and your changes will sync when you reconnect. Wait for <strong>Up to date</strong> before switching devices.</p>
+				<p>If you edit a note on two devices, Tether combines separate edits. If they overlap, open <strong>Review conflicts</strong> to compare both copies.</p>
 			</div>
-			<div class="grid">
-				<article class="card accent">
-					<h3>Local-first storage</h3>
-					<p>Tokens, folder choices, sync state, and plugin settings stay in the user's local Obsidian vault/plugin data.</p>
-				</article>
-				<article class="card teal">
-					<h3>Google Drive access</h3>
-					<p>The plugin requests Drive permissions so it can list folders, read synced files, upload revisions, and mirror deletions chosen by the user.</p>
-				</article>
-				<article class="card gold">
-					<h3>No analytics backend</h3>
-					<p>The current plugin code does not include ads, telemetry, or a third-party analytics service.</p>
-				</article>
-			</div>
-		</section>
-
-		<section class="section">
 			<div class="section-header">
-				<h2>Google Cloud setup</h2>
-				<p>Create a Personal mode OAuth client with the Google account you use for Drive. Follow the <a href="setup.html">setup guide</a> for the redirect URI and steps to connect Tether.</p>
+				<h2>Where your files go</h2>
+				<p>Your files go straight to the folder you choose in Drive. You connect each device with your own Google Cloud project. Read the <a href="privacy.html">privacy policy</a>.</p>
 			</div>
 		</section>
 	</main>

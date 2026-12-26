@@ -20,6 +20,10 @@ const obsidianStub = {
 			loader: 'ts',
 			contents: `
 				export class Notice { constructor(_message?: string) {} }
+				export class Plugin {}
+				export class PluginSettingTab {}
+				export const addIcon = () => {};
+
 				export const Platform = {
 					isDesktop: true,
 					isMobile: false,
@@ -35,7 +39,29 @@ const obsidianStub = {
 					constructor(_leaf?: any) {}
 				}
 				export class TFile {}
-					export class MarkdownView {}
+				export class Modal {
+					contentEl: any;
+					app: any;
+					constructor(app: any) { this.app = app; }
+					close() {}
+				}
+				export class Setting {
+					row: any;
+					settingEl: any;
+					constructor(parent: any) { this.row = parent.createDiv(); this.settingEl = this.row; }
+					setName(text: string) { this.row.createEl('span', {text}); return this; }
+					setDesc(text: string) { this.row.createEl('span', {text}); return this; }
+					addButton(fn: any) {
+						const el = this.row.createEl('button');
+						const button = {
+							setButtonText: (text: string) => { el.setText(text); return button; },
+							setCta: () => button,
+							onClick: (callback: any) => { el.onClickEvent(callback); return button; }
+						};
+						fn(button); return this;
+					}
+				}
+				export class MarkdownView {}
 				export const normalizePath = (path: string) => path.replace(/\\\\/g, '/');
 				export const requestUrl = async () => { throw new Error('Unexpected live request in test.'); };
 			`

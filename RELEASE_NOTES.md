@@ -1,4 +1,30 @@
-## What changed
+## Tether v2 (2.0.0)
+
+Back up your vault and pause sync on all devices before upgrading. Install the same v2 build on every device before resuming. Keep the same Google account and linked Drive folder, then select **Sync now** to confirm the upgrade. Older clients can still overwrite files. Test with a disposable vault first.
+
+- Simple Sync now dashboard, automatic sync settings and a dedicated conflict review tab.
+- A fresh device starts downloading notes while Tether checks the remaining Drive folders.
+- New conflicts appear in the file picker as Tether finds them. You can compare copies and draft a merge during sync. Save your choice when sync finishes.
+- Compare the changed section, read both notes or edit a merged copy. On phones, the actions scroll clear of the bottom toolbar.
+- Near-live foreground updates with short edit debounce, adaptive cloud checks and slower polling in constrained or idle conditions. Empty background checks no longer flash the dashboard or change the last-sync time. A single small note edit uses a compact status and the Sync now button stays available; attachments, multiple files, manual transfers and issues remain visible.
+- A stale index from an unlinked vault is archived locally instead of blocking a new connection.
+- Create a new vault or connect an existing Drive vault without copying it or matching its local name. The folder picker filters by name as you type.
+- Automatic two-way sync with a durable offline queue. Tether checks both sides and retrieves incremental changes rather than scanning the entire vault every time.
+- Open-note safety warnings explicitly explain which tab to close and stay visible across background checks until the issue clears.
+- Open either conflict copy in its own Obsidian tab; hidden configuration and other text files have a read-only preview.
+- Conflict review separates device and Drive copies using subtle theme-aware backgrounds. Merge uses the checksum-verified last agreed version to combine independent edits in place; only genuinely overlapping edits retain both variants. Without a verified common version, both differing copies are retained for manual review.
+- Separate Markdown edits can merge automatically. Review overlapping edits in the sidebar; competing revisions remain recoverable.
+- Renames and moves preserve Drive file IDs. Deletions go to trash; large batches require confirmation.
+- Interrupted large uploads retain their Drive session locally and resume at the confirmed byte offset. Expired sessions restart safely with the reserved file ID.
+- Partial downloads are retained and checksum-verified on restart. A changed remote revision starts a fresh download.
+- Independent file transfers overlap with up to three desktop or two mobile workers; actual Drive rate limits or data saver reduce concurrency to one. The worker limit is visible in the sidebar. The sidebar displays each active file separately, and folder changes remain ordered.
+- Tether no longer caps mobile file sizes. Phones without chunk support need enough memory to read or write the whole file.
+- If you rename a note and its folder offline, Tether moves the folder first to keep both Drive IDs.
+- Tether asks you to review ambiguous edits to repeated lines. An unresolved note no longer triggers a full local scan on every check.
+- Added regression tests for three-device edits, interrupted uploads, expired sessions and interrupted or stale downloads.
+- Physical Android/iOS memory and battery testing remains to be done.
+
+## Tether 1.0.19
 
 - The system dark theme now uses charcoal backgrounds, neutral borders, and underlined links across the Tether website. It updates when you change your system appearance.
 - This release includes the Personal mode setup guide from 1.0.18, with steps for keeping an existing External project or connecting to a separate Personal mode project.

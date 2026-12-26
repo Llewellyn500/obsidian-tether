@@ -110,6 +110,7 @@ a {
 	font-size: 18px;
 	color: var(--ink);
 	text-decoration: none;
+	min-height: 44px;
 }
 
 .brand img {
@@ -126,6 +127,12 @@ a {
 	font-size: 14px;
 }
 
+.nav-links a {
+	display: inline-flex;
+	align-items: center;
+	min-height: 44px;
+}
+
 .button {
 	display: inline-flex;
 	align-items: center;
@@ -133,11 +140,15 @@ a {
 	border: 1px solid var(--button-border);
 	background: var(--button-bg);
 	color: var(--button-ink);
-	min-height: 42px;
+	min-height: 44px;
 	padding: 0 16px;
 	border-radius: 6px;
 	font-weight: 700;
 	text-decoration: none;
+}
+
+.button[hidden] {
+	display: none;
 }
 
 .button.secondary {
@@ -260,6 +271,11 @@ h3 {
 	border-radius: var(--radius);
 	padding: 22px;
 	box-shadow: var(--card-shadow);
+}
+
+.card h2 {
+	font-size: 20px;
+	margin: 0 0 10px;
 }
 
 .card.accent {

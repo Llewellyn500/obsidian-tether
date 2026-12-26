@@ -1,6 +1,7 @@
 import { requestUrl, RequestUrlParam } from 'obsidian';
 import { OAuthManager, OAuthTokenResponse } from '../auth/oauth';
 import { syncDiagnostics } from './diagnostics';
+import type { Content } from './content';
 
 export interface DriveFile {
 	id: string;
@@ -9,6 +10,11 @@ export interface DriveFile {
 	createdTime?: string;
 	modifiedTime: string;
 	md5Checksum?: string;
+	sha256Checksum?: string;
+	version?: string;
+	headRevisionId?: string;
+	appProperties?: Record<string, string>;
+	properties?: Record<string, string>;
 	size?: string;
 	parents?: string[];
 	trashed?: boolean;
@@ -32,7 +38,7 @@ const UPLOAD_REQUEST_TIMEOUT_MS = 120_000;
 const MAX_RETRIES = 6;
 const CHUNK_SIZE = 512 * 1024;
 const CHUNK_THRESHOLD = 256 * 1024;
-const DRIVE_FILE_FIELDS = 'id,name,mimeType,createdTime,modifiedTime,md5Checksum,size,parents,trashed';
+const DRIVE_FILE_FIELDS = 'id,name,mimeType,createdTime,modifiedTime,md5Checksum,sha256Checksum,version,headRevisionId,appProperties,properties,size,parents,trashed';
 
 export class SessionExpiredError extends Error {
 	constructor(message = 'Session expired. Please log in again.') {
@@ -72,6 +78,8 @@ class RequestQueue {
 	private pending: Array<() => void> = [];
 	private lastRequestAt = 0;
 	private spacingMs = REQUEST_MIN_SPACING_MS;
+	private rateLimitedUntil = 0;
+	get rateLimited() { return Date.now() < this.rateLimitedUntil; }
 	private paceTail: Promise<void> = Promise.resolve();
 
 	schedule<T>(fn: () => Promise<T>): Promise<T> {
@@ -90,7 +98,7 @@ class RequestQueue {
 	}
 
 	private pump() {
-		while (this.active < REQUEST_MAX_CONCURRENT && this.pending.length > 0) {
+		while (this.active < (this.rateLimited ? 1 : REQUEST_MAX_CONCURRENT) && this.pending.length > 0) {
 			const next = this.pending.shift();
 			if (next) next();
 		}
@@ -119,6 +127,7 @@ class RequestQueue {
 	}
 
 	adaptAfterRateLimit() {
+		this.rateLimitedUntil = Date.now() + 15_000;
 		this.spacingMs = Math.min(REQUEST_MAX_SPACING_MS, Math.ceil(this.spacingMs * 1.75) + 20);
 	}
 }
@@ -129,12 +138,20 @@ function sleep(ms: number): Promise<void> {
 
 export type UploadProgressCallback = (uploadedBytes: number, totalBytes: number) => void;
 
+// Session URLs are sensitive and stay in the device-local sync journal.
+export interface UploadCheckpoint {
+	url?: string;
+	save(url?: string): Promise<void>;
+}
+
+
 export class GoogleDriveClient {
 	accessToken: string;
 	onTokenRefresh?: (tokens: any) => Promise<void>;
 	refreshParams?: { refreshToken: string, clientId: string, clientSecret: string };
 	private refreshPromise?: Promise<void>;
 	private requestQueue = new RequestQueue();
+	get recentRateLimit() { return this.requestQueue.rateLimited; }
 	private folderIdReservations: Map<string, Promise<string>>;
 
 	constructor(
@@ -149,8 +166,20 @@ export class GoogleDriveClient {
 		this.folderIdReservations = folderIdReservations;
 	}
 
-	private async request(options: RequestUrlParam, retryAuth = true): Promise<any> {
-		return this.requestQueue.schedule(() => this.requestWithRetries(options, retryAuth));
+	private async request(options: RequestUrlParam, retryAuth = true, retryNetwork = true): Promise<any> {
+		return this.requestQueue.schedule(async () => {
+			if (retryNetwork) return this.requestWithRetries(options, retryAuth);
+			// Resumable chunks may probe rather than blindly retry, but still contribute
+			// to server-pressure feedback just like other Drive requests.
+			try {
+				const result = await this.executeRequest(options, retryAuth);
+				this.requestQueue.adaptAfterSuccess();
+				return result;
+			} catch (error) {
+				if (error instanceof GoogleDriveApiError && this.isRateLimitError(error.status, error.reason, error.message)) this.requestQueue.adaptAfterRateLimit();
+				throw error;
+			}
+		});
 	}
 
 	private async requestWithRetries(options: RequestUrlParam, retryAuth: boolean): Promise<any> {
@@ -255,7 +284,7 @@ export class GoogleDriveClient {
 
 	private async handleRefresh(options: RequestUrlParam): Promise<any> {
 		await this.refreshAccessToken();
-		return this.request(options, false);
+		return this.executeRequest(options, false);
 	}
 
 	async refreshAccessToken(): Promise<void> {
@@ -311,7 +340,7 @@ export class GoogleDriveClient {
 			: {};
 		const status = typeof input.status === 'number' ? input.status : 0;
 		const text = typeof input.text === 'string' ? input.text : '';
-		const json = input.json || this.parseJson(text);
+		const json = this.parseJson(text) || (text ? undefined : input.json);
 		const googleError = json?.error;
 		const detail = Array.isArray(googleError?.errors) ? googleError.errors[0] : undefined;
 		const reason = detail?.reason || googleError?.status || googleError?.code;
@@ -322,7 +351,8 @@ export class GoogleDriveClient {
 			`Request failed, status ${status || 'unknown'}`;
 		const hint = this.getApiErrorHint(status, reason, message);
 
-		return new GoogleDriveApiError(status, `Google Drive API Error: ${message}`, reason, hint);
+		const safeMessage = String(message).replace(/([?&]upload_id=)[^\s&"']+/gi, '$1[redacted]');
+		return new GoogleDriveApiError(status, `Google Drive API Error: ${safeMessage}`, reason, hint);
 	}
 
 	private parseJson(text: string): any {
@@ -338,6 +368,9 @@ export class GoogleDriveClient {
 		const normalizedReason = (reason || '').toLowerCase();
 		const normalizedMessage = message.toLowerCase();
 
+		if (normalizedReason === 'storagequotaexceeded' || status === 507) {
+			return 'Free up space in Drive, then retry sync.';
+		}
 		if (status === 429 || this.isRateLimitError(status, reason, message)) {
 			return 'Google Drive rate limit reached. Tether will retry automatically; large vaults may take longer to finish.';
 		}
@@ -383,6 +416,7 @@ export class GoogleDriveClient {
 	}
 
 	private isRetryable(status: number, reason?: string, message?: string): boolean {
+		if (reason === 'storageQuotaExceeded' || status === 507) return false;
 		return this.isRateLimitError(status, reason, message) || status >= 500;
 	}
 
@@ -401,7 +435,7 @@ export class GoogleDriveClient {
 		return DEFAULT_REQUEST_TIMEOUT_MS;
 	}
 
-	private getContentLength(content: ArrayBuffer | string | Uint8Array): number {
+	private getContentLength(content: Content): number {
 		if (typeof content === 'string') {
 			return new TextEncoder().encode(content).byteLength;
 		}
@@ -462,6 +496,32 @@ export class GoogleDriveClient {
 		return response.json;
 	}
 
+	async getStartPageToken(): Promise<string> {
+		const response = await this.request({
+			url: 'https://www.googleapis.com/drive/v3/changes/startPageToken',
+			method: 'GET'
+		});
+		if (!response.json.startPageToken) throw new Error('Drive returned no starting change token.');
+		return response.json.startPageToken;
+	}
+
+	async listChangesPage(pageToken: string): Promise<{
+		changes: { fileId: string; removed?: boolean; file?: DriveFile }[];
+		nextPageToken?: string;
+		newStartPageToken?: string;
+	}> {
+		const params = new URLSearchParams({
+			pageToken, spaces: 'drive', pageSize: '100',
+			fields: `nextPageToken,newStartPageToken,changes(fileId,removed,file(${DRIVE_FILE_FIELDS}))`
+		});
+		const response = await this.request({
+			url: `https://www.googleapis.com/drive/v3/changes?${params}`,
+			method: 'GET'
+		});
+		if (!Array.isArray(response.json.changes)) throw new Error('Drive returned an incomplete change page.');
+		return response.json;
+	}
+
 	async downloadFileRange(fileId: string, start: number, end: number): Promise<DriveDownloadChunk> {
 		const url = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
 		const response = await this.request({
@@ -496,8 +556,8 @@ export class GoogleDriveClient {
 
 		const params = new URLSearchParams({
 			q: qParts.join(' and '),
-			fields: `nextPageToken,files(${DRIVE_FILE_FIELDS})`,
-			pageSize: '100',
+			fields: `nextPageToken,incompleteSearch,files(${DRIVE_FILE_FIELDS})`,
+			pageSize: foldersOnly ? '100' : '1000',
 			corpora: 'user',
 			spaces: 'drive'
 		});
@@ -511,15 +571,18 @@ export class GoogleDriveClient {
 			method: 'GET'
 		});
 
+		if (response.json.incompleteSearch || !Array.isArray(response.json.files)) {
+			throw new Error('Drive returned an incomplete folder listing.');
+		}
 		return {
-			files: response.json.files || [],
+			files: response.json.files,
 			nextPageToken: response.json.nextPageToken
 		};
 	}
 
-	async createFolder(name: string, parentId?: string): Promise<DriveFile> {
+	async createFolder(name: string, parentId?: string, reservedId?: string): Promise<DriveFile> {
 		const reservationKey = JSON.stringify([parentId || '', name.toLowerCase()]);
-		const reservation = this.reserveFolderId(reservationKey);
+		const reservation = reservedId ? Promise.resolve(reservedId) : this.reserveFolderId(reservationKey);
 		const id = await reservation;
 		const metadata = {
 			id,
@@ -580,7 +643,7 @@ export class GoogleDriveClient {
 		}
 	}
 
-	private async generateFileId(): Promise<string> {
+	async generateFileId(): Promise<string> {
 		const params = new URLSearchParams({ count: '1', space: 'drive', type: 'files' });
 		const response = await this.request({
 			url: `https://www.googleapis.com/drive/v3/files/generateIds?${params.toString()}`,
@@ -617,15 +680,19 @@ export class GoogleDriveClient {
 		return response.json;
 	}
 
-	async uploadFile(name: string, folderId: string, content: ArrayBuffer | string, mimeType = 'text/markdown', onProgress?: UploadProgressCallback): Promise<DriveFile> {
+	async uploadFile(name: string, folderId: string, content: Content, mimeType = 'text/markdown', onProgress?: UploadProgressCallback, reservedId?: string, checkpoint?: UploadCheckpoint): Promise<DriveFile> {
+		const resumed = await this.resumeSavedUpload(checkpoint, content, mimeType, onProgress);
+		if (resumed) return resumed;
 		const metadata = {
+			id: reservedId ?? await this.generateFileId(),
 			name,
 			parents: [folderId],
 			mimeType
 		};
 		const contentLength = this.getContentLength(content);
 
-		const initUrl = 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,mimeType,modifiedTime,md5Checksum,size';
+		const fields = encodeURIComponent(DRIVE_FILE_FIELDS);
+		const initUrl = `https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=${fields}`;
 		const initResponse = await this.request({
 			url: initUrl,
 			method: 'POST',
@@ -640,12 +707,16 @@ export class GoogleDriveClient {
 		const uploadUrl = initResponse.headers['location'] || initResponse.headers['Location'];
 		if (!uploadUrl) throw new Error('Failed to get resumable upload URL');
 
-		return this.uploadResumableContent(uploadUrl, content, mimeType, onProgress);
+		if (checkpoint) await checkpoint.save(this.validSessionUrl(uploadUrl));
+		return this.uploadResumableContent(uploadUrl, content, mimeType, onProgress, 0, checkpoint);
 	}
 
-	async updateFile(fileId: string, content: ArrayBuffer | string, mimeType = 'text/markdown', onProgress?: UploadProgressCallback): Promise<DriveFile> {
+	async updateFile(fileId: string, content: Content, mimeType = 'text/markdown', onProgress?: UploadProgressCallback, baseRevision?: string, checkpoint?: UploadCheckpoint): Promise<DriveFile> {
+		const resumed = await this.resumeSavedUpload(checkpoint, content, mimeType, onProgress);
+		if (resumed) return resumed;
 		const contentLength = this.getContentLength(content);
-		const initUrl = `https://www.googleapis.com/upload/drive/v3/files/${fileId}?uploadType=resumable&fields=id,name,mimeType,modifiedTime,md5Checksum,size`;
+		const fields = encodeURIComponent(DRIVE_FILE_FIELDS);
+		const initUrl = `https://www.googleapis.com/upload/drive/v3/files/${fileId}?uploadType=resumable&fields=${fields}`;
 		const initResponse = await this.request({
 			url: initUrl,
 			method: 'PATCH',
@@ -654,21 +725,91 @@ export class GoogleDriveClient {
 				'X-Upload-Content-Type': mimeType,
 				'X-Upload-Content-Length': String(contentLength),
 			},
-			body: JSON.stringify({})
+			body: JSON.stringify(baseRevision ? { properties: { tetherBaseRevision: baseRevision } } : {})
 		});
 
 		const uploadUrl = initResponse.headers['location'] || initResponse.headers['Location'];
 		if (!uploadUrl) throw new Error('Failed to get resumable update URL');
 
-		return this.uploadResumableContent(uploadUrl, content, mimeType, onProgress);
+		if (checkpoint) await checkpoint.save(this.validSessionUrl(uploadUrl));
+		return this.uploadResumableContent(uploadUrl, content, mimeType, onProgress, 0, checkpoint);
 	}
 
-	private async uploadResumableContent(uploadUrl: string, content: ArrayBuffer | string, mimeType: string, onProgress?: UploadProgressCallback): Promise<DriveFile> {
+	// Drive accepts stale If-Match values on resumable updates. Check the
+	// history on commit and when a sibling write appears in the change feed.
+	// A Drive keepForever flag cannot be reversed. Pin only the edits at risk.
+	async preserveIntervening(fileId: string, base: string, head: string) {
+		if (base === head) return [];
+		const url = `https://www.googleapis.com/drive/v3/files/${fileId}/revisions`;
+		const entries: { id: string; keepForever?: boolean }[] = [];
+		const params = new URLSearchParams({ fields: 'nextPageToken,revisions(id,keepForever)', pageSize: '1000' });
+		do {
+			const page = (await this.request({ method: 'GET', url: `${url}?${params}` })).json;
+			entries.push(...page.revisions);
+			if (!page.nextPageToken) break;
+			params.set('pageToken', page.nextPageToken);
+		} while (true);
+		const start = entries.findIndex(item => item.id === base);
+		const end = entries.findIndex(item => item.id === head);
+		if (start < 0 || end <= start) throw new Error('Drive has not confirmed the revision history. Retry sync or check Manage versions.');
+		const intervening = entries.slice(start + 1, end);
+		for (const item of intervening) {
+			if (item.keepForever) continue;
+			const saved = await this.request({
+				method: 'PATCH', url: `${url}/${item.id}?fields=id,keepForever`,
+				headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keepForever: true })
+			});
+			if (!saved.json.keepForever) throw new Error('Could not preserve an intervening edit. Check Drive version history.');
+		}
+		return intervening.map(item => item.id);
+	}
+
+	private validSessionUrl(value: string) {
+		const url = new URL(value);
+		if (url.protocol !== 'https:' || !['www.googleapis.com', 'content.googleapis.com'].includes(url.hostname) ||
+			url.username || url.password || url.port || !url.pathname.startsWith('/upload/drive/v3/files')) {
+			throw new Error('Drive returned an invalid upload session.');
+		}
+		return url.toString();
+	}
+
+	private async resumeSavedUpload(checkpoint: UploadCheckpoint | undefined, content: Content, mimeType: string, progress?: UploadProgressCallback): Promise<DriveFile | undefined> {
+		if (!checkpoint?.url) return;
+		const url = this.validSessionUrl(checkpoint.url);
 		const total = this.getContentLength(content);
-		onProgress?.(0, total);
+		let response;
+		try {
+			response = await this.request({ url, method: 'PUT', headers: { 'Content-Range': 'bytes */' + total }, body: new ArrayBuffer(0) });
+		} catch (error) {
+			if (error instanceof GoogleDriveApiError && [404, 410].includes(error.status)) {
+				await checkpoint.save(undefined);
+				return;
+			}
+			throw error;
+		}
+		if (response.status === 200 || response.status === 201) return response.json;
+		if (response.status !== 308) throw new Error('Drive did not confirm the upload position.');
+		const range = response.headers.range || response.headers.Range;
+		const match = range && /^bytes=0-(\d+)$/.exec(range);
+		const offset = match ? Number(match[1]) + 1 : range ? NaN : 0;
+		if (!Number.isSafeInteger(offset) || offset < 0 || offset >= total) throw new Error('Drive returned an invalid upload position.');
+		// A ranged source verifies the complete second-pass hash. Re-read the
+		// acknowledged prefix locally, without transmitting it again.
+		if (typeof content !== 'string' && !(content instanceof ArrayBuffer)) {
+			for (let start = 0; start < offset; start += CHUNK_SIZE) {
+				await content.read(start, Math.min(start + CHUNK_SIZE, offset));
+				await sleep(0);
+			}
+		}
+		return this.uploadResumableContent(url, content, mimeType, progress, offset, checkpoint);
+	}
+
+	private async uploadResumableContent(uploadUrl: string, content: Content, mimeType: string, onProgress?: UploadProgressCallback, initialOffset = 0, checkpoint?: UploadCheckpoint): Promise<DriveFile> {
+		const total = this.getContentLength(content);
+		onProgress?.(initialOffset, total);
 
 		// Do not set Content-Length: Obsidian/Chromium requestUrl rejects it with net::ERR_INVALID_ARGUMENT.
-		if (total <= CHUNK_THRESHOLD) {
+		if (initialOffset === 0 && total <= CHUNK_THRESHOLD && (typeof content === 'string' || content instanceof ArrayBuffer)) {
 			const body = typeof content === 'string'
 				? this.toRequestBody(this.toByteArray(content))
 				: content;
@@ -685,11 +826,11 @@ export class GoogleDriveClient {
 		}
 
 		// Large files: keep one Uint8Array view (no full copy), copy only each chunk for the request.
-		const bytes = this.toByteArray(content);
-		let offset = 0;
+		const bytes = typeof content === 'string' || content instanceof ArrayBuffer ? this.toByteArray(content) : content;
+		let offset = initialOffset;
 		while (offset < total) {
 			const end = Math.min(offset + CHUNK_SIZE, total);
-			const chunk = bytes.subarray(offset, end);
+			const chunk = bytes instanceof Uint8Array ? this.toRequestBody(bytes.subarray(offset, end)) : await bytes.read(offset, end);
 			const isLast = end === total;
 			const headers: Record<string, string> = {
 				'Content-Range': `bytes ${offset}-${end - 1}/${total}`,
@@ -701,22 +842,26 @@ export class GoogleDriveClient {
 
 			onProgress?.(offset, total);
 
-			const uploadResponse = await this.request({
-				url: uploadUrl,
-				method: 'PUT',
-				headers,
-				body: this.toRequestBody(chunk)
-			});
+			let uploadResponse;
+			try {
+				// An uncertain PUT may already have advanced the server offset.
+				// For saved sessions, return to reconciliation and probe before retransmitting.
+				uploadResponse = await this.request({ url: uploadUrl, method: 'PUT', headers, body: chunk }, true, !checkpoint);
+			} catch (error) {
+				if (checkpoint && error instanceof GoogleDriveApiError && [404, 410].includes(error.status)) await checkpoint.save(undefined);
+				throw error;
+			}
 
 			offset = end;
 			onProgress?.(offset, total);
 
-			if (isLast) {
+			if (isLast && uploadResponse.status !== 308) {
 				return uploadResponse.json;
 			}
 
-			if (uploadResponse.status !== 308) {
-				throw new Error(`Unexpected resumable upload response: ${uploadResponse.status}`);
+			const range = uploadResponse.headers.range || uploadResponse.headers.Range;
+			if (uploadResponse.status !== 308 || range !== `bytes=0-${end - 1}`) {
+				throw new Error('Drive did not acknowledge the complete chunk. Retry sync.');
 			}
 		}
 
@@ -731,9 +876,12 @@ export class GoogleDriveClient {
 		return response.json;
 	}
 
-	async deleteFile(fileId: string): Promise<void> {
-		const url = `https://www.googleapis.com/drive/v3/files/${fileId}`;
-		await this.request({ url, method: 'DELETE' });
+	async patchFile(id: string, metadata: Partial<DriveFile>): Promise<DriveFile> {
+		const response = await this.request({
+			url: `https://www.googleapis.com/drive/v3/files/${id}?fields=${encodeURIComponent(DRIVE_FILE_FIELDS)}`,
+			method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(metadata)
+		});
+		return response.json;
 	}
 
 	async trashFile(fileId: string): Promise<void> {

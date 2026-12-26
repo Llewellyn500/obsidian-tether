@@ -1,9 +1,16 @@
 import assert from 'node:assert/strict';
+import './reconciliation';
+import './interface';
 import test from 'node:test';
+import { createHash } from 'node:crypto';
+import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { SyncEngine } from '../sync/engine';
 import { DriveFile, GoogleDriveApiError, GoogleDriveClient } from '../sync/gdrive';
 import { StateManager } from '../sync/state';
 import { handwritingLayout } from '../sync/handwriting-layout';
+import { performance } from 'node:perf_hooks';
 
 const FOLDER = 'application/vnd.google-apps.folder';
 (globalThis as any).window = { confirm: () => true, setTimeout };
@@ -44,6 +51,7 @@ class FakeState {
 }
 
 class FakeDrive {
+	async preserveIntervening() { return []; }
 	items = new Map<string, StoredItem>();
 	createFolderCalls = 0;
 	moveCalls: Array<{ id: string, from: string, to: string, name?: string }> = [];
@@ -63,6 +71,14 @@ class FakeDrive {
 			.map(item => this.driveFile(item));
 		await Promise.resolve();
 		return snapshot;
+	}
+
+	async getFile(id: string): Promise<DriveFile> {
+		return this.driveFile(this.required(id));
+	}
+
+	async downloadFile(id: string): Promise<ArrayBuffer> {
+		return new TextEncoder().encode(this.required(id).content || '').buffer;
 	}
 
 	async createFolder(name: string, parentId: string): Promise<DriveFile> {
@@ -142,7 +158,13 @@ class FakeDrive {
 			createdTime: item.createdTime,
 			modifiedTime: item.modifiedTime,
 			md5Checksum: item.md5Checksum,
-			size: item.size
+			sha256Checksum: item.content === undefined ? undefined : createHash('sha256').update(item.content).digest('hex'),
+			version: item.version,
+			headRevisionId: item.headRevisionId,
+			appProperties: item.appProperties,
+			size: item.size,
+			trashed: item.trashed,
+			parents: [item.parentId]
 		};
 	}
 }
@@ -174,6 +196,7 @@ function folder(id: string, name: string, parentId: string, second: number): Sto
 
 function makeEngine(drive: FakeDrive, state = new FakeState()) {
 	const app = {
+		vault: { configDir: '.obsidian' },
 		workspace: {
 			getLeavesOfType: () => [],
 			getActiveFile: () => null,
@@ -186,9 +209,6 @@ function makeEngine(drive: FakeDrive, state = new FakeState()) {
 		engine: engine as unknown as {
 			ensureRemotePathByPath(path: string, rootId: string): Promise<string>;
 			listCanonicalRemoteItems(folderId: string, parentPath: string): Promise<DriveFile[]>;
-			collectRemoteMirrorItems(folderId: string): Promise<Array<{ path: string, file: DriveFile }>>;
-			prepareRemoteMirrorDeletions(localPaths: Set<string>, remoteItems: Array<{ path: string, file: DriveFile }>): Array<{ path: string, file: DriveFile }>;
-			deleteRemoteMirrorItems(deletionRoots: Array<{ path: string, file: DriveFile }>, remoteItems: Array<{ path: string, file: DriveFile }>): Promise<void>;
 		},
 		state
 	};
@@ -267,32 +287,180 @@ test('differing same-name files survive folder merge and later rediscovery', asy
 	assert.equal(drive.deleteCalls.length, 0);
 });
 
-test('push mirror deletes stale Drive folders even when they were never tracked in local state', async () => {
+test('push preserves Drive-only files and folders', async () => {
 	const drive = new FakeDrive();
 	drive.add(file('keep', 'keep.md', 'root', 'keep'));
 	drive.add(folder('old-folder', 'Old Structure', 'root', 1));
 	drive.add(file('old-file', 'forgotten.md', 'old-folder', 'old'));
 
 	const { engine } = makeEngine(drive);
-	const remoteItems = await engine.collectRemoteMirrorItems('root');
-	const deletionRoots = engine.prepareRemoteMirrorDeletions(new Set(['keep.md']), remoteItems);
-	await engine.deleteRemoteMirrorItems(deletionRoots, remoteItems);
+	const subject = engine as any;
+	subject.app.vault = { adapter: {
+		list: async () => ({ files: ['keep.md'], folders: [] }),
+		stat: async () => ({ type: 'file', mtime: 100, ctime: 100, size: 4 }),
+		readBinary: async () => new TextEncoder().encode('keep').buffer,
+	} };
+	await subject.pushToRemote('root');
 
-	assert.deepEqual(deletionRoots.map(item => item.path), ['Old Structure']);
-	assert.deepEqual(drive.deleteCalls, ['old-folder']);
-	assert.deepEqual(drive.activeChildren('root').map(item => item.name), ['keep.md']);
+	assert.deepEqual(drive.deleteCalls, []);
+	assert.deepEqual(drive.trashCalls, []);
+	assert.deepEqual(drive.activeChildren('root').map(item => item.name), ['keep.md', 'Old Structure']);
+	assert.equal(drive.activeChildren('old-folder').length, 1);
 });
 
-test('manual push can confirm a completely restructured local vault', async () => {
+test('pull preserves a divergent note and saves a separate verified copy', async () => {
 	const drive = new FakeDrive();
-	drive.add(folder('old-folder', 'Old', 'root', 1));
-	drive.add(file('old-file', 'old.md', 'old-folder', 'old'));
+	drive.add(file('note', 'note.md', 'root', 'remote'));
 
 	const { engine } = makeEngine(drive);
-	const remoteItems = await engine.collectRemoteMirrorItems('root');
-	const deletionRoots = engine.prepareRemoteMirrorDeletions(new Set(['New', 'New/new.md']), remoteItems);
+	const subject = engine as any;
+	const bytes = new Map([['note.md', new TextEncoder().encode('local').buffer]]);
+	subject.app.vault = { adapter: {
+		exists: async (path: string) => bytes.has(path),
+		stat: async (path: string) => bytes.has(path) ? { type: 'file', mtime: 100, ctime: 100, size: bytes.get(path)!.byteLength } : null,
+		readBinary: async (path: string) => bytes.get(path),
+		writeBinary: async (path: string, buffer: ArrayBuffer) => { bytes.set(path, buffer); },
+		rename: async (from: string, to: string) => { bytes.set(to, bytes.get(from)!); bytes.delete(from); }
+	} };
+	const remote = await drive.getFile('note');
+	await subject.processRemoteFile('note.md', remote);
+	assert.equal(subject.stats.conflicts.length, 1);
+	assert.equal(new TextDecoder().decode(bytes.get('note.md')), 'local');
+	assert.equal(new TextDecoder().decode(bytes.get(subject.stats.conflicts[0].path)), 'remote');
+	assert.equal(subject.stateManager.get('note.md'), undefined);
 
-	assert.deepEqual(deletionRoots.map(item => item.path), ['Old']);
+	drive.add(file('bad', 'bad.md', 'root', 'expected'));
+	const bad = await drive.getFile('bad');
+	subject.client.downloadFile = async () => new TextEncoder().encode('tampered').buffer;
+	await assert.rejects(subject.processRemoteFile('bad.md', bad), /checksum verification/);
+	assert.equal(bytes.has('bad.md'), false);
+});
+
+test('a failed change page keeps the original cursor, and idle polling transfers no content', async () => {
+	const drive = new FakeDrive();
+	const { engine, state } = makeEngine(drive);
+	const subject = engine as any;
+	const cursor = () => (state.get('__VAULT_ROOT__') as any).changeToken;
+	state.set('__VAULT_ROOT__', { driveId: 'root', etag: '', remoteMtime: '', lastSyncedMtime: 0, changeToken: 'start' } as any);
+	const tokens: string[] = [];
+	let interrupted = true;
+	subject.client.listChangesPage = async (token: string) => {
+		tokens.push(token);
+		if (token === 'start') return { changes: [], nextPageToken: 'page-2' };
+		if (interrupted) throw new Error('Connection lost');
+		return { changes: [], newStartPageToken: 'current' };
+	};
+	for (const method of ['getStartPageToken', 'listFiles', 'downloadFile']) {
+		subject.client[method] = async () => assert.fail(`Unexpected call to ${method}`);
+	}
+
+	await assert.rejects(subject.pullFromRemote('root'), /Connection lost/);
+	assert.equal(cursor(), 'start');
+	interrupted = false;
+	await subject.pullFromRemote('root');
+	assert.equal(cursor(), 'current');
+	await subject.pullFromRemote('root');
+	assert.deepEqual(tokens, ['start', 'page-2', 'start', 'page-2', 'current']);
+});
+
+test('two clients that upload against one Drive revision surface a recovery copy', async () => {
+	const drive = new FakeDrive();
+	drive.add({ ...file('note', 'note.md', 'root', 'original'), version: '1', headRevisionId: 'initial' });
+	const initial = await drive.getFile('note');
+	const revisions: string[] = [];
+	let releaseFirst!: () => void;
+	let releaseSecond!: () => void;
+	const firstMayCommit = new Promise<void>(resolve => { releaseFirst = resolve; });
+	const firstVerified = new Promise<void>(resolve => { releaseSecond = resolve; });
+
+	function client(local: string) {
+		const { engine, state } = makeEngine(drive);
+		const subject = engine as any;
+		const files = new Map([['note.md', new TextEncoder().encode(local).buffer]]);
+		state.set('note.md', {
+			driveId: 'note', etag: initial.sha256Checksum!, remoteMtime: initial.modifiedTime,
+			lastSyncedMtime: 10, localCtime: 10, localSize: 8,
+		} as any);
+		subject.app.vault = { adapter: {
+			exists: async (path: string) => files.has(path),
+			stat: async (path: string) => files.has(path) ? { type: 'file', ctime: 100, mtime: 100, size: files.get(path)!.byteLength } : null,
+			readBinary: async (path: string) => files.get(path),
+			writeBinary: async (path: string, bytes: ArrayBuffer) => { files.set(path, bytes); },
+			rename: async (from: string, to: string) => { files.set(to, files.get(from)!); files.delete(from); },
+		} };
+		return { subject, files };
+	}
+
+	(drive as any).updateFile = async (id: string, bytes: ArrayBuffer, _mime: string, _progress: unknown, base: string) => {
+		assert.equal(base, 'initial');
+		const content = new TextDecoder().decode(bytes);
+		if (content === 'first') {
+			await firstMayCommit;
+		} else {
+			releaseFirst();
+			await firstVerified;
+		}
+		revisions.push(content);
+		const revision = String(revisions.length + 1);
+		drive.add({
+			...file(id, 'note.md', 'root', content), version: revision, headRevisionId: revision,
+			appProperties: { tetherBaseRevision: base },
+		});
+		return drive.getFile(id);
+	};
+
+	const first = client('first');
+	const second = client('second');
+	const left = first.subject.processLocalPath('note.md', 'root').finally(releaseSecond);
+	const right = second.subject.processLocalPath('note.md', 'root');
+	await Promise.all([left, right]);
+	await first.subject.processRemoteFile('note.md', await drive.getFile('note'));
+	assert.deepEqual(revisions, ['first', 'second']);
+	assert.equal(new TextDecoder().decode(first.files.get('note.md')), 'first');
+	const conflict = first.subject.stats.conflicts[0];
+	assert.equal(new TextDecoder().decode(first.files.get(conflict.path)), 'second');
+});
+
+const inventoryTestCount = Number(process.env.TETHER_STRESS_FILES || 3000);
+test(`initial verification and second poll on ${inventoryTestCount.toLocaleString()} matching mock notes`, async (t) => {
+	const drive = new FakeDrive();
+	const { engine, state } = makeEngine(drive);
+	const subject = engine as any;
+	const count = inventoryTestCount;
+	const bytes = new TextEncoder().encode('unchanged').buffer;
+	for (let number = 0; number < count; number++) {
+		drive.add(file(`id-${number}`, `note-${number}.md`, 'root', 'unchanged'));
+	}
+	state.set('__VAULT_ROOT__', { driveId: 'root', etag: '', remoteMtime: '', lastSyncedMtime: 0 });
+	let readCount = 0;
+	let listCount = 0;
+	let contentRequests = 0;
+	const listFiles = drive.listFiles.bind(drive);
+	subject.client.listFiles = async (id: string) => {
+		listCount++;
+		return listFiles(id);
+	};
+	subject.client.getStartPageToken = async () => 'start';
+	subject.client.listChangesPage = async () => ({ changes: [], newStartPageToken: 'start' });
+	subject.client.downloadFile = async () => { contentRequests++; return bytes; };
+	subject.app.vault = { adapter: {
+		stat: async () => ({ type: 'file', mtime: 100, ctime: 100, size: bytes.byteLength }),
+		readBinary: async () => { readCount++; return bytes; },
+	} };
+
+	const started = performance.now();
+	await subject.pullFromRemote('root');
+	const initialMs = performance.now() - started;
+	assert.equal(readCount, count);
+	assert.equal(listCount, 1);
+	assert.equal(subject.stats.processed, count);
+	const steady = performance.now();
+	await subject.pullFromRemote('root');
+	const steadyMs = performance.now() - steady;
+	assert.equal(readCount, count);
+	assert.equal(listCount, 1);
+	assert.equal(contentRequests, 0);
+	t.diagnostic(`Mock: ${initialMs.toFixed(1)} ms initial, ${steadyMs.toFixed(2)} ms idle. Idle used one change page, zero vault reads and zero content requests.`);
 });
 
 test('folder creation retries reuse one pre-generated Drive ID', async () => {
@@ -397,6 +565,8 @@ test('state saves serialize and finish with the newest snapshot on disk', async 
 				configDir: '.obsidian',
 				adapter: {
 					read: async () => '{}',
+					exists: async () => false,
+					rename: async () => {},
 					write: async (_path: string, data: string) => {
 						writeCalls++;
 						if (writeCalls === 1) {
@@ -430,6 +600,38 @@ test('state saves serialize and finish with the newest snapshot on disk', async 
 	assert.equal(JSON.parse(committedWrites[1])['second.md'].driveId, 'second');
 	assert.equal(state.hasUnsavedChanges(), false);
 });
+
+test('a disposable vault recovers its previous state after an interrupted promotion', async () => {
+	const vault = await mkdtemp(join(tmpdir(), 'tether-vault-'));
+	try {
+		await mkdir(join(vault, '.obsidian'));
+		let interrupt = false;
+		const adapter = {
+			exists: (path: string) => access(join(vault, path)).then(() => true, () => false),
+			read: (path: string) => readFile(join(vault, path), 'utf8'),
+			write: (path: string, text: string) => writeFile(join(vault, path), text),
+			remove: (path: string) => rm(join(vault, path)),
+			rename: (from: string, to: string) => {
+				if (interrupt && from.endsWith('.tether-part')) throw new Error('Simulated interruption');
+				return rename(join(vault, from), join(vault, to));
+			}
+		};
+		const plugin = { app: { vault: { adapter } } };
+		const before = new StateManager(plugin);
+		const root = { driveId: 'root', etag: '', remoteMtime: '', lastSyncedMtime: 0 };
+		before.set('__VAULT_ROOT__', { ...root, changeToken: 'old' });
+		await before.save();
+		interrupt = true;
+		before.set('__VAULT_ROOT__', { ...root, changeToken: 'uncommitted' });
+		await assert.rejects(before.save(), /Simulated interruption/);
+
+		const restarted = new StateManager(plugin);
+		await restarted.load();
+		assert.equal(restarted.get('__VAULT_ROOT__')?.changeToken, 'old');
+	} finally {
+		await rm(vault, { recursive: true, force: true });
+	}
+});
 test('handwriting keeps the dominant writing layout and rejects invalid sidecars', () => {
 	const anchor = (width: number, fontPx: number) => ({ lineAnchor: { width, fontPx } });
 	assert.deepEqual(handwritingLayout({ surface: 'inline', strokes: [anchor(355, 13.6), anchor(700, 16), anchor(355, 13.6)] }), { width: 355, fontPx: 13.6 });
@@ -447,14 +649,19 @@ test('hidden handwriting files are inventoried and transferred without changing 
 	const writes = new Map<string, ArrayBuffer>();
 	subject.app.vault = { adapter: {
 		list: async (folder: string) => folder === '' ? { files: [], folders: ['.handwriting'] } : { files: [path], folders: [] },
-		stat: async () => stat,
+		exists: async (name: string) => name === path || writes.has(name),
+		stat: async (name: string) => name === path ? stat : null,
 		readBinary: async () => bytes,
-		writeBinary: async (name: string, data: ArrayBuffer) => { writes.set(name, data); }
+		writeBinary: async (name: string, data: ArrayBuffer) => { writes.set(name, data); },
+		rename: async (from: string, to: string) => { writes.set(to, writes.get(from)!); writes.delete(from); },
+		remove: async (name: string) => { writes.delete(name); }
 	} };
 	const paths = await subject.collectLocalPathSet('');
 	assert.ok(paths.has(path));
 	const upload = await subject.readStableLocalFile(path, stat);
 	subject.client.downloadFile = async () => upload.content;
-	await subject.downloadAndWrite(path, { id: 'ink', size: String(bytes.byteLength) });
+	const remote = { id: 'ink', size: String(bytes.byteLength), sha256Checksum: createHash('sha256').update(new Uint8Array(bytes)).digest('hex') };
+	subject.client.getFile = async () => remote;
+	await subject.downloadAndWrite(path, remote, stat);
 	assert.deepEqual(new Uint8Array(writes.get(path)!), new Uint8Array(bytes));
 });

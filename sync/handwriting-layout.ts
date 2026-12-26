@@ -1,4 +1,4 @@
-import { MarkdownView, Plugin, normalizePath } from 'obsidian';
+import { MarkdownView, Plugin, Stat, normalizePath } from 'obsidian';
 
 export interface HandwritingLayout { width: number; fontPx: number }
 
@@ -26,7 +26,8 @@ export class HandwritingLayoutSupport {
 	private disposed = false;
 	private styles = new Map<HTMLElement, { style: HTMLStyleElement; key: string }>();
 	private nextId = 0;
-	constructor(private plugin: Plugin) {}
+	private pages = new WeakMap<HTMLElement, { signature: string; layout: HandwritingLayout | null }>();
+	constructor(private plugin: Plugin, private onChange?: (path: string, stat: Stat) => void) {}
 
 	start() {
 		this.plugin.app.workspace.onLayoutReady(() => { void this.refresh(); });
@@ -45,15 +46,16 @@ export class HandwritingLayoutSupport {
 	}
 
 	async refresh() {
-		if (this.running || this.disposed) return;
+		if (this.running || this.disposed || document.visibilityState === 'hidden') return;
 		this.running = true;
 		try {
 			const { app } = this.plugin;
 			const live = new Set<HTMLElement>();
 			for (const leaf of app.workspace.getLeavesOfType('markdown')) {
-				if (!(leaf.view instanceof MarkdownView) || !leaf.view.file) continue;
 				const view = leaf.view;
+				if (!(view instanceof MarkdownView)) continue;
 				const file = view.file;
+				if (!file) continue;
 				const el = view.contentEl;
 				live.add(el);
 				const pageId = app.metadataCache.getFileCache(file)?.frontmatter?.['handwriting-page-id'];
@@ -66,8 +68,18 @@ export class HandwritingLayoutSupport {
 					const settings = JSON.parse(await app.vault.adapter.read(normalizePath(`${app.vault.configDir || '.obsidian'}/plugins/handwriting/data.json`)).catch(() => '{}'));
 					const folder = typeof settings.inkFolder === 'string' ? settings.inkFolder : '.handwriting';
 					if (folder.split(/[\\/]/).includes('..') || folder.startsWith('/') || folder.includes(':')) continue;
-					const page = JSON.parse(await app.vault.adapter.read(normalizePath(`${folder}/${pageId}.json`)));
-					layout = handwritingLayout(page);
+					const path = normalizePath(`${folder}/${pageId}.json`);
+					const stat = await app.vault.adapter.stat(path);
+					if (!stat) continue;
+					const signature = `${path}:${stat.mtime}:${stat.size}`;
+					const previous = this.pages.get(el);
+					if (previous?.signature === signature) {
+						layout = previous.layout;
+					} else {
+						layout = handwritingLayout(JSON.parse(await app.vault.adapter.read(path)));
+						this.pages.set(el, { signature, layout });
+						this.onChange?.(path, stat);
+					}
 				} catch {
 					// A sidecar can be temporarily absent during a pull or an atomic ink save.
 					continue;

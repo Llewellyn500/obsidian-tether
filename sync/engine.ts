@@ -1,29 +1,33 @@
 import { App, Notice, Platform } from 'obsidian';
 import type { Stat } from 'obsidian';
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
 import { GoogleDriveClient, DriveFile, GoogleDriveApiError, isSessionExpiredError } from './gdrive';
-import { StateManager } from './state';
+import { StateManager, Operation, ROOT } from './state';
+import { localContent, digest, ChunkSource, openRangeSource } from './content';
+import { mergeMarkdown } from './merge';
 import type { SyncEntry } from './state';
 import { syncDiagnostics } from './diagnostics';
-import { SyncStatusView, SyncStats, VIEW_TYPE_SYNC_STATUS } from '../ui/sync-view';
+import { SyncStatusView, SyncStats, VIEW_TYPE_SYNC_STATUS, ConflictView, VIEW_TYPE_CONFLICTS, statusBarLabel, visibleDeferred, isWaitingForClose } from '../ui/sync-view';
+import { fileWorkerPolicy } from './scheduling';
 
-const RECENT_LOCAL_EDIT_GRACE_MS = 30000;
-const DRAWING_LOCAL_EDIT_GRACE_MS = 30000;
+const LOCAL_INVENTORY_INTERVAL_MS = 60 * 60 * 1000;
 const STATE_SAVE_CHANGE_LIMIT = 40;
 const STATE_SAVE_INTERVAL_MS = 10000;
 const MOBILE_STATE_SAVE_CHANGE_LIMIT = 120;
 const MOBILE_STATE_SAVE_INTERVAL_MS = 20000;
 const MANUAL_STATUS_UPDATE_MS = 500;
 const MOBILE_STATUS_UPDATE_MS = 1000;
-const BACKGROUND_STATUS_UPDATE_MS = 3000;
 const WORK_YIELD_ITEM_LIMIT = 15;
 const MOBILE_WORK_YIELD_ITEM_LIMIT = 4;
 const MOBILE_WORK_YIELD_MS = 16;
 const CATASTROPHIC_DELETE_RATIO = 0.8;
 const UPLOAD_PROGRESS_DETAIL_BYTES = 256 * 1024;
-const PUSH_PARALLELISM = 3;
-const LARGE_UPLOAD_BYTES = 2 * 1024 * 1024;
 const MOBILE_CHUNKED_DOWNLOAD_BYTES = 4 * 1024 * 1024;
 const MOBILE_DOWNLOAD_CHUNK_BYTES = 2 * 1024 * 1024;
+// Automatic merging holds three decoded notes at once. Larger conflicts
+// keep both copies for review. File transfers have no size cutoff.
+const AUTO_MERGE_BYTES = 8 * 1024 * 1024;
 const PARTIAL_DOWNLOAD_SUFFIX = '.tether-part';
 const EXCLUDED_PATH_SEGMENTS = new Set([
 	'.git',
@@ -48,7 +52,7 @@ const EXCLUDED_PATH_SEGMENTS = new Set([
 	'.vscode',
 ]);
 
-export type SyncMode = 'pull' | 'push';
+export type SyncMode = 'pull' | 'push' | 'sync';
 const GOOGLE_FOLDER_MIME_TYPE = 'application/vnd.google-apps.folder';
 
 export class SyncStoppedError extends Error {
@@ -61,25 +65,24 @@ export class SyncStoppedError extends Error {
 interface SyncOptions {
 	mode?: SyncMode;
 	silent?: boolean;
+	selectedVault?: DriveFile;
 	statusUpdateIntervalMs?: number;
+	localPaths?: ReadonlySet<string>;
+	scan?: boolean;
 }
 
-interface RemoteScanTracker {
-	seenCount: number;
-	trackedCount: number;
-	pendingDeletionPaths: Set<string>;
-}
-
-interface RemoteMirrorItem {
-	path: string;
-	file: DriveFile;
-}
+type LocalFile = { stat: Stat; checksum: string; content: ArrayBuffer | ChunkSource };
+const parentOf = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf('/')));
+const nameOf = (path: string) => path.slice(path.lastIndexOf('/') + 1);
 
 export class SyncEngine {
 	app: App;
 	client: GoogleDriveClient;
 	stateManager: StateManager;
 	folderId: string;
+	selectedRootId = '';
+	createNewVault = false;
+	private actualDriveRoot = '';
 	statusBarItem: HTMLElement;
 	private folderCache: Map<string, string> = new Map();
 	private folderEnsurePromises: Map<string, Promise<string>> = new Map();
@@ -88,10 +91,11 @@ export class SyncEngine {
 	private silent = false;
 	private statusUpdateIntervalMs = MANUAL_STATUS_UPDATE_MS;
 	private lastStatusUpdateAt = 0;
+	private lastStatusBarLabel = '';
 	private processedSinceYield = 0;
 	private stopRequested = false;
-	private largeUploadTail: Promise<void> = Promise.resolve();
-	private completedPushItems = 0;
+	private applyingRemotePaths = new Set<string>();
+	private activeFiles = new Map<string, NonNullable<SyncStats['activeFiles']>[number]>();
 	
 	public stats: SyncStats = {
 		totalFiles: 0,
@@ -106,12 +110,16 @@ export class SyncEngine {
 		deferred: []
 	};
 
-	constructor(app: App, client: GoogleDriveClient, stateManager: StateManager, folderId: string, statusBarItem: HTMLElement) {
+	constructor(app: App, client: GoogleDriveClient, stateManager: StateManager, folderId: string, statusBarItem: HTMLElement,
+		private confirmAction = async (message: string) => window.confirm(message)) {
 		this.app = app;
 		this.client = client;
 		this.stateManager = stateManager;
 		this.folderId = folderId;
 		this.statusBarItem = statusBarItem;
+		const previous = stateManager.get(ROOT)?.lastSuccess;
+		if (previous) this.stats.lastSync = new Date(previous).toLocaleString();
+		if (stateManager.pending?.size) this.stats.status = 'Pending';
 	}
 
 	requestStop() {
@@ -119,11 +127,23 @@ export class SyncEngine {
 		this.updateStatus('Stopping...', undefined, true);
 	}
 
+	shouldScheduleLocalChange(path: string, stat?: Stat): boolean {
+		if (this.isExcluded(path) || this.applyingRemotePaths.has(path)) return false;
+		const previous = this.stateManager.get(path);
+		return !stat || !previous || !previous.etag ||
+			previous.lastSyncedMtime !== stat.mtime || previous.localCtime !== stat.ctime ||
+			previous.localSize !== stat.size;
+	}
+
 	updateStatus(text: string, partialStats?: Partial<SyncStats>, force = false) {
 		// This runs for every item in a large sync. Mutating the stable stats object avoids
 		// producing thousands of short-lived copies that put pressure on mobile garbage collection.
 		this.stats.status = text;
 		if (partialStats) Object.assign(this.stats, partialStats);
+		if (partialStats?.transfer && this.activeFiles.has(partialStats.transfer.path)) {
+			this.activeFiles.set(partialStats.transfer.path, { path: partialStats.transfer.path, transfer: partialStats.transfer });
+			this.stats.activeFiles = Array.from(this.activeFiles.values());
+		}
 
 		const now = Date.now();
 		const shouldRender = force ||
@@ -134,7 +154,11 @@ export class SyncEngine {
 		if (!shouldRender) return;
 		this.lastStatusUpdateAt = now;
 
-		this.statusBarItem.setText(`GDrive: ${text}`);
+		const label = statusBarLabel(this.stats, this.stateManager.pending?.size ?? 0);
+		if (label !== this.lastStatusBarLabel) {
+			this.lastStatusBarLabel = label;
+			this.statusBarItem.setText(`Tether: ${label}`);
+		}
 
 		const visibleLeaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_SYNC_STATUS);
 		if (visibleLeaves.length > 0) {
@@ -143,227 +167,758 @@ export class SyncEngine {
 				view.updateStats(this.stats);
 			}
 		}
+		this.refreshConflicts();
+	}
+
+	private refreshConflicts() {
+		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_CONFLICTS)) {
+			const view = leaf.view as ConflictView;
+			if (typeof view.updateStats === 'function') view.updateStats(this.stats);
+		}
 	}
 
 	async sync(options: SyncOptions = {}) {
-		if (!this.folderId) {
-			new Notice('Google Drive folder ID not set.');
-			return;
+		if (this.running) return this.running;
+		this.running = this.reconcile(options).finally(() => { this.running = undefined; });
+		return this.running;
+	}
+
+	private running?: Promise<void>;
+	private lastLocalScanAt = 0;
+	private blocked = new Set<string>();
+	private checked = new Set<string>();
+	private forceRead = new Set<string>();
+	private cachedConflicts = new Map<string, { stat: Stat; conflict: SyncStats['conflicts'][number] }>();
+	private decisions = new Map<string, { choice: 'local' | 'remote' | 'merged', revision: string, hash: string, draft?: string }>();
+
+	async queueChange(path: string, op: Operation) {
+		if (this.isExcluded(path) || this.applyingRemotePaths.has(path)) return;
+		if (op.from?.endsWith(PARTIAL_DOWNLOAD_SUFFIX) || op.from?.endsWith('.tether-backup')) return;
+		if (op.from && (this.applyingRemotePaths.has(op.from) || this.isExcluded(op.from))) {
+			if (this.applyingRemotePaths.has(op.from)) return;
+			op = { kind: 'write', folder: op.folder };
 		}
+		this.cachedConflicts.delete(path);
+		if (op.from) this.cachedConflicts.delete(op.from);
+		const saved = this.stateManager.queue(path, op);
+		if (!this.running) this.updateStatus(typeof navigator !== 'undefined' && !navigator.onLine ? 'Offline' : 'Pending',
+			undefined, this.stats.status !== 'Pending' && this.stats.status !== 'Offline');
+		await saved;
+	}
 
-		const previousSilent = this.silent;
-		const previousStatusUpdateIntervalMs = this.statusUpdateIntervalMs;
-		this.silent = options.silent ?? false;
-		this.statusUpdateIntervalMs = options.statusUpdateIntervalMs ?? (
-			this.silent
-				? BACKGROUND_STATUS_UPDATE_MS
-				: (Platform.isMobileApp ? MOBILE_STATUS_UPDATE_MS : MANUAL_STATUS_UPDATE_MS)
-		);
-		this.lastStatusUpdateAt = 0;
-		this.processedSinceYield = 0;
-		this.stopRequested = false;
-
+	// The draft may only treat edits as conflicting when their last agreed
+	// content is available and its checksum still matches this conflict.
+	async readConflictBase(conflict: SyncStats['conflicts'][number]): Promise<string | undefined> {
+		const entry = this.stateManager.get(conflict.originalPath);
+		if (!conflict.baseHash || !entry?.etag || entry.etag !== conflict.baseHash || !/^[A-Za-z0-9_-]+$/.test(entry.driveId)) return;
+		const adapter = this.app.vault.adapter;
+		const path = `${this.stateManager.localDir}/${entry.driveId}.base`;
 		try {
-			this.stats.processed = 0;
-			this.stats.failed = 0;
-			this.stats.errors = [];
-			this.stats.conflicts = [];
-			this.stats.deferred = [];
-			this.stats.detail = '';
-			this.folderCache.clear();
-			this.folderEnsurePromises.clear();
-			this.remoteFolderCache.clear();
-			this.remoteFolderLoadPromises.clear();
-			const mode = options.mode ?? 'push';
-			const modeLabel = mode === 'pull' ? 'Pull' : 'Push';
-			syncDiagnostics.startSession(mode);
-			
-			this.updateStatus('Loading state...', undefined, true);
-			await this.stateManager.load();
-			
-			const vaultName = this.app.vault.getName();
-			this.updateStatus(`Locating vault root...`);
-			
-			const vaultRootDriveId = await this.ensureVaultRoot(vaultName, mode === 'push');
-			this.folderCache.set('', vaultRootDriveId);
+			const stat = await adapter.stat(path);
+			if (!stat || stat.size > 512 * 1024) return;
+			const bytes = await adapter.readBinary(path);
+			const latest = this.stateManager.get(conflict.originalPath);
+			if (bytes.byteLength > 512 * 1024 || digest(bytes) !== conflict.baseHash || latest?.driveId !== entry.driveId || latest?.etag !== entry.etag) return;
+			return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+		} catch { return; }
+	}
+
+	resolveConflict(conflict: SyncStats['conflicts'][number], choice: 'local' | 'remote' | 'merged', draft?: string) {
+		this.decisions.set(conflict.originalPath, { choice, revision: conflict.revision, hash: conflict.hash, draft });
+		return this.queueChange(conflict.originalPath, { kind: 'write' });
+	}
+
+	async reviewedVersions(path: string) {
+		const entry = this.stateManager.get(path);
+		if (!entry?.preserved) return;
+		this.stateManager.set(path, { ...entry, preserved: undefined });
+		await this.stateManager.save();
+	}
+
+	private async reconcile(options: SyncOptions) {
+		if (!this.folderId) throw new Error('Select a Drive folder in Tether settings.');
+		this.silent = !!options.silent;
+		this.statusUpdateIntervalMs = options.statusUpdateIntervalMs ?? (Platform.isMobileApp ? MOBILE_STATUS_UPDATE_MS : MANUAL_STATUS_UPDATE_MS);
+		this.stopRequested = false;
+		this.activeFiles.clear();
+		this.stats.activeFiles = [];
+		this.refreshWorkerPolicy();
+		this.folderCache.clear();
+		this.remoteFolderCache.clear();
+		this.blocked.clear();
+		this.checked.clear();
+		this.forceRead.clear();
+		syncDiagnostics.startSession('sync');
+		this.updateStatus('Syncing', {
+			automatic: !!options.silent,
+			previousWaiting: visibleDeferred(this.stats).filter(isWaitingForClose),
+			backgroundCheck: !!options.silent && this.stats.status === 'Synced' && !this.stateManager.pending.size,
+			processed: 0, totalFiles: 0, failed: 0, errors: [], conflicts: [], deferred: [], detail: '', currentFile: '', transfer: undefined,
+			discovery: this.selectedRootId && this.stateManager.paths.size <= 1 && !this.stateManager.get(ROOT)?.changeToken
+				? { folders: 0, items: 0 } : undefined
+		}, true);
+		const state = this.stateManager;
+		try {
+			await state.save();
+			const root = await this.ensureVaultRoot(this.app.vault.getName(), options.selectedVault);
+			this.folderCache.set('', root);
+			const operations = new Map(state.pending);
+			const writes = new Set<string>(options.localPaths);
+			for (const [path, op] of operations) {
+				this.forceRead.add(path);
+				if (op.kind === 'write') writes.add(path);
+			}
+			await this.applyMoves(operations, root, writes);
+			await this.applyDeletes(operations);
+			await state.save();
 			this.throwIfStopped();
-
-			if (mode === 'pull') {
-				await this.pullFromRemote(vaultRootDriveId);
-			} else {
-				await this.pushToRemote(vaultRootDriveId);
+			await this.pullFromRemote(root);
+			for (const [path, op] of operations) {
+				if (!op.id || op.kind === 'delete') continue;
+				const moved = state.paths.get(op.id);
+				if (moved && moved !== path) {
+					this.forceRead.add(moved);
+					writes.add(moved);
+				}
 			}
-
-			this.stats.lastSync = new Date().toLocaleTimeString();
-			this.stats.currentFile = '';
-			this.stats.detail = '';
-			await this.flushStateIfNeeded(true);
-			this.updateStatus('Idle', undefined, true);
-			syncDiagnostics.endSession('completed', this.stats);
-			
-			if (!this.silent && this.stats.failed > 0) {
-				new Notice(`${modeLabel} complete with ${this.stats.failed} errors. Check sidebar.`);
-			} else if (!this.silent && this.stats.deferred.length > 0) {
-				new Notice(`${modeLabel} complete. Deferred ${this.stats.deferred.length} active file${this.stats.deferred.length === 1 ? '' : 's'} until editing stops.`);
-			} else if (!this.silent) {
-				new Notice(`${modeLabel} complete successfully!`);
+			if (!this.stats.failed) {
+				const scan = !this.lastLocalScanAt || Date.now() - this.lastLocalScanAt >= LOCAL_INVENTORY_INTERVAL_MS ||
+					options.scan || Array.from(operations.values()).some(op => op.folder && op.kind !== 'delete');
+				await this.pushToRemote(root, scan ? undefined : writes);
+				// A completed inventory is still valid while a note waits for review.
+				if (scan && !this.stats.failed) this.lastLocalScanAt = Date.now();
 			}
+			this.throwIfStopped();
+			if (!this.stats.failed) {
+				for (const [path, op] of operations) {
+					if (!this.blocked.has(path) && !this.blocked.has(op.from || path)) state.ack(path, op);
+				}
+			}
+			// Unacknowledged remote changes stay behind the cursor. Only local
+			// work needs an explicit retry if we found it during an inventory.
+			for (const { path } of this.stats.deferred) {
+				if (!state.pending.has(path) && state.get(path)?.preserved) await state.queue(path, { kind: 'write', retry: true });
+			}
+			const success = !this.stats.failed && !this.stats.conflicts.length && !this.stats.deferred.length && !state.pending.size;
+			if (success) {
+				const lastSuccess = new Date().toISOString();
+				if (this.stats.processed || !state.get(ROOT)?.lastSuccess) state.set(ROOT, { ...state.get(ROOT)!, lastSuccess });
+			}
+			await state.save();
+			const status = this.stats.failed ? 'Failed' : this.stats.conflicts.length ? 'Conflict'
+				: this.stats.deferred.length || state.pending.size ? 'Pending' : 'Synced';
+			if (status === 'Synced') {
+				const lastSuccess = state.get(ROOT)?.lastSuccess;
+				if (lastSuccess) this.stats.lastSync = new Date(lastSuccess).toLocaleString();
+			}
+			this.updateStatus(status, { currentFile: '', detail: '', transfer: undefined, previousWaiting: this.stats.failed ? this.stats.previousWaiting : undefined }, true);
+			syncDiagnostics.endSession(status, this.stats);
+			if (!this.silent) new Notice(status === 'Synced' ? 'Vault synced.' : 'Check the Tether sidebar for files that need attention.');
 		} catch (error) {
-			if (error instanceof SyncStoppedError) {
-				this.updateStatus('Stopped', { currentFile: '' }, true);
-				syncDiagnostics.endSession('stopped', this.stats);
-				throw error;
+			const stopped = error instanceof SyncStoppedError;
+			const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+			const message = error instanceof GoogleDriveApiError && error.hint ? error.hint : this.getErrorMessage(error);
+			if (!stopped) {
+				this.stats.failed++;
+				this.stats.errors.push({ path: this.stats.currentFile || 'Sync', message });
+				syncDiagnostics.error(message, this.stats.currentFile);
 			}
-
-			this.updateStatus('Failed', undefined, true);
-			syncDiagnostics.error(
-				error instanceof Error ? error.message : String(error),
-				this.stats.currentFile || undefined,
-				error instanceof GoogleDriveApiError ? error.status : undefined,
-				error instanceof GoogleDriveApiError ? error.reason : undefined
-			);
-			syncDiagnostics.endSession('failed', this.stats);
-			console.error('Critical sync failure', error);
+			this.updateStatus(stopped ? 'Pending' : offline ? 'Offline' : 'Failed', { discovery: undefined }, true);
 			throw error;
 		} finally {
-			this.silent = previousSilent;
-			this.statusUpdateIntervalMs = previousStatusUpdateIntervalMs;
+			this.activeFiles.clear();
+			this.stats.activeFiles = [];
+			this.decisions.clear();
+			this.remoteFolderCache.clear();
+			this.checked.clear();
+			this.forceRead.clear();
 		}
 	}
 
-	private async pullFromRemote(vaultRootDriveId: string) {
-		this.stats.processed = 0;
-		this.stats.totalFiles = 0;
-		this.updateStatus('Pulling changes...');
-
-		// Track only previously-known paths that have not been seen. A first pull no longer
-		// retains a second copy of every remote path while the state map is being populated.
-		const pendingDeletionPaths = new Set<string>();
-		for (const path of Object.keys(this.stateManager.state)) {
-			if (path !== '__VAULT_ROOT__' && !this.isExcluded(path)) {
-				pendingDeletionPaths.add(path);
+	private async pullFromRemote(root: string) {
+		const token = this.stateManager.get(ROOT)?.changeToken;
+		if (token) {
+			try {
+				const next = await this.pullChanges(root, token);
+				if (next) {
+					await this.saveChangeToken(root, next);
+					return;
+				}
+			} catch (error) {
+				if (!(error instanceof GoogleDriveApiError) || (error.status !== 410 &&
+					error.reason !== 'invalidPageToken' && error.reason !== 'pageTokenExpired')) throw error;
 			}
 		}
-		const tracker: RemoteScanTracker = {
-			seenCount: 0,
-			trackedCount: pendingDeletionPaths.size,
-			pendingDeletionPaths
-		};
-
-		await this.processRemoteTree(vaultRootDriveId, tracker);
-		if (tracker.seenCount === 0) {
-			const msg = 'Pull found an empty Drive vault root. No local files were changed. Check the selected Google Drive folder/account, or use Push if this is a new empty Drive setup.';
-			console.error(msg);
-			new Notice(msg);
-			this.stats.failed++;
-			this.stats.errors.push({ path: 'Google Drive vault root', message: msg });
+		const start = await this.client.getStartPageToken();
+		// A new device has no tracked IDs to move or delete. Start with the
+		// first complete folder. Rebuilding an existing index still needs the
+		// complete tree before interpreting paths, moves or trash.
+		if (!token && root === this.selectedRootId && this.stateManager.paths.size === 1) {
+			await this.restoreVault(root);
+			await this.saveChangeToken(root, start);
 			return;
 		}
-
-		await this.handleRemoteDeletions(tracker);
+		this.stats.discovery = undefined;
+		const missing = new Set<string>();
+		for (const key in this.stateManager.state) {
+			const entry = this.stateManager.get(key)!;
+			if (key !== ROOT && !entry.deletedAt && !entry.pendingCreate && !this.isExcluded(key)) missing.add(entry.driveId);
+		}
+		const items = new Map<string, DriveFile>();
+		await this.collectTree(root, '', items);
+		for (const id of items.keys()) missing.delete(id);
+		for (const id of missing) {
+			const current = await this.lookup(id);
+			if (current?.trashed) items.set(id, current);
+			else this.addDeferredFile(this.stateManager.paths?.get(id) || 'Drive', 'Missing from the Drive listing. Check access and the folder.');
+		}
+		if (!items.size && missing.size) throw new Error('Drive returned an empty inventory. Check the linked folder.');
+		await this.applyRemote(root, items);
+		await this.saveChangeToken(root, start);
 	}
 
-	private async pushToRemote(vaultRootDriveId: string) {
-		this.updateStatus('Scanning local items...');
-		const localPathSet = await this.collectLocalPathSet('');
-		this.stats.totalFiles = localPathSet.size;
-		this.throwIfStopped();
-
-		this.updateStatus('Scanning Drive items...');
-		const remoteItems = await this.collectRemoteMirrorItems(vaultRootDriveId);
-		const deletionCandidates = this.prepareRemoteMirrorDeletions(localPathSet, remoteItems);
-		this.throwIfStopped();
-
-		this.updateStatus('Pushing changes...', undefined, true);
-		this.completedPushItems = 0;
-		const paths = Array.from(localPathSet);
-		let nextIndex = 0;
-
-		const worker = async () => {
-			while (true) {
-				this.throwIfStopped();
-				const index = nextIndex++;
-				if (index >= paths.length) return;
-
-				const path = paths[index];
-				this.stats.currentFile = path;
-				this.reportPushProgress('Checking');
-
-				try {
-					await this.processLocalPath(path, vaultRootDriveId);
-				} catch (e) {
-					if (isSessionExpiredError(e) || e instanceof SyncStoppedError) throw e;
-					console.error(`Failed to push ${path}`, e);
-					const message = this.getErrorMessage(e);
-					syncDiagnostics.error(
-						message,
-						path,
-						e instanceof GoogleDriveApiError ? e.status : undefined,
-						e instanceof GoogleDriveApiError ? e.reason : undefined
-					);
-					if (this.isNotFound(e)) {
-						this.stateManager.remove(path);
-					} else {
-						this.stats.failed++;
-						this.stats.errors.push({ path, message });
-					}
-				}
-
-				this.completedPushItems++;
-				this.stats.processed = this.completedPushItems;
-				this.stats.detail = '';
-				this.reportPushProgress();
-				await this.afterWorkItem();
+	private async restoreVault(root: string) {
+		const folders: { id: string; path: string; file?: DriveFile }[] = [{ id: root, path: '' }];
+		const seen = new Set([root]);
+		const attachments = new Map<string, DriveFile>();
+		const listings = new Map<string, Promise<{ files: DriveFile[] } | { error: unknown }>>();
+		let next = 0;
+		let found = 0;
+		// Prefetch metadata only. Canonical names, folders and file writes still
+		// go through the same ordered checks as every other reconciliation.
+		const prefetch = () => {
+			const limit = this.refreshWorkerPolicy();
+			while (next < folders.length && listings.size < limit) {
+				const { id } = folders[next++];
+				const cached = this.remoteFolderCache.get(id);
+				const request = cached ? Promise.resolve(cached) : this.client.listFiles(id);
+				listings.set(id, request.then(files => ({ files }), error => ({ error })));
 			}
 		};
+		try {
+			prefetch();
+			for (let i = 0; i < folders.length; i++) {
+				this.throwIfStopped();
+				const { id, path, file } = folders[i];
+				const result = await listings.get(id)!;
+				listings.delete(id);
+				if ('error' in result) throw result.error;
+				this.throwIfStopped();
+				const children = await this.listCanonicalRemoteItems(id, path, result.files);
+				const notes = new Map<string, DriveFile>();
+				if (file) notes.set(id, file);
+				for (const child of children) {
+					if (seen.has(child.id) || !child.parents?.includes(id)) throw new Error('The Drive folder changed during setup. Retry sync.');
+					seen.add(child.id);
+					if (child.mimeType === GOOGLE_FOLDER_MIME_TYPE) {
+						folders.push({ id: child.id, path: this.remotePath(path, child.name), file: child });
+					} else if (this.markdown(child.name)) notes.set(child.id, child);
+					else attachments.set(child.id, child);
+				}
+				found += children.length;
+				this.updateStatus('Syncing', { discovery: { folders: i + 1, items: found } }, i === 0);
+				prefetch();
+				if (notes.size) await this.applyRemote(root, notes);
+			}
+			this.stats.discovery = undefined;
+			await this.applyRemote(root, attachments);
+		} finally {
+			await Promise.all(listings.values());
+			this.stats.discovery = undefined;
+		}
+	}
 
-		const workers = Array.from(
-			{ length: Math.min(PUSH_PARALLELISM, Math.max(1, paths.length)) },
-			() => worker()
-		);
+	private async saveChangeToken(rootId: string, token: string) {
+		if (this.stats.failed || this.stats.deferred.length ||
+			this.stats.conflicts.some(item => !this.stateManager.pending?.has(item.originalPath))) return;
+		const root = this.stateManager.get(ROOT);
+		if (root?.driveId !== rootId) throw new Error('Drive vault folder changed during sync.');
+		if (root.changeToken === token) return;
+		this.stateManager.set(ROOT, { ...root, changeToken: token });
+		try {
+			await this.stateManager.save();
+		} catch (error) {
+			this.stateManager.set(ROOT, root);
+			throw error;
+		}
+	}
 
-		const results = await Promise.allSettled(workers);
-		for (const result of results) {
-			if (result.status === 'rejected') {
-				throw result.reason;
+	private async pullChanges(root: string, pageToken: string): Promise<string | undefined> {
+		const items = new Map<string, DriveFile>();
+		const paths = this.stateManager.paths;
+		const seen = new Set<string>();
+		for (;;) {
+			this.throwIfStopped();
+			if (seen.has(pageToken)) throw new Error('Drive repeated a change page.');
+			seen.add(pageToken);
+			const page = await this.client.listChangesPage(pageToken);
+			for (const change of page.changes) {
+				const file = change.file;
+				const tracked = paths?.has(change.fileId);
+				if (change.fileId === root) {
+					if (!file || file.trashed || change.removed) throw new Error('The linked vault folder is unavailable.');
+					continue;
+				}
+				if (!file || change.removed) {
+					if (tracked && !this.stateManager.get(paths.get(change.fileId)!)?.deletedAt) return undefined;
+					continue;
+				}
+				const parent = file.parents?.[0];
+				if (!tracked && parent !== root && (!parent || !paths?.has(parent))) continue;
+				if (file.mimeType === GOOGLE_FOLDER_MIME_TYPE && !tracked && !file.trashed) {
+					const folder = this.remotePath(parent === root ? '' : paths.get(parent!)!, file.name);
+					if (this.isExcluded(folder)) continue;
+					await this.collectTree(file.id, folder, items);
+				}
+				items.set(file.id, file);
+			}
+			if (!page.nextPageToken) {
+				if (!page.newStartPageToken) throw new Error('Drive did not finish the change listing.');
+				await this.applyRemote(root, items);
+				return page.newStartPageToken;
+			}
+			pageToken = page.nextPageToken;
+		}
+	}
+
+	private async collectTree(folder: string, path: string, items: Map<string, DriveFile>) {
+		const children = await this.listCanonicalRemoteItems(folder, path);
+		for (const file of children) {
+			this.throwIfStopped();
+			items.set(file.id, file);
+			if (file.mimeType === GOOGLE_FOLDER_MIME_TYPE) {
+				await this.collectTree(file.id, this.remotePath(path, file.name), items);
 			}
 		}
+	}
 
-		if (this.stats.failed === 0 && deletionCandidates.length > 0) {
-			await this.deleteRemoteMirrorItems(deletionCandidates, remoteItems);
-		} else if (this.stats.failed > 0 && deletionCandidates.length > 0) {
-			const msg = `Push skipped ${deletionCandidates.length} remote deletion${deletionCandidates.length === 1 ? '' : 's'} because one or more local items failed to upload.`;
-			console.error(msg);
-			this.stats.errors.push({ path: 'Remote deletions', message: msg });
+	private async applyRemote(root: string, items: Map<string, DriveFile>) {
+		const tombstones = new Set<string>();
+		const paths = this.stateManager.paths;
+		const order = (file: DriveFile) => file.mimeType === GOOGLE_FOLDER_MIME_TYPE ? 0 : /\.md$/i.test(file.name) ? 1 : 2;
+		const changes = Array.from(items.values()).sort((a, b) => order(a) - order(b));
+		this.stats.totalFiles += changes.length;
+		const visiting = new Set<string>();
+		const apply = async (file: DriveFile) => {
+			if (!items.has(file.id)) return;
+			if (visiting.has(file.id)) throw new Error('Drive returned a circular folder path.');
+			visiting.add(file.id);
+			const parent = file.parents?.[0];
+			if (parent && items.has(parent)) await apply(items.get(parent)!);
+			items.delete(file.id);
+			const applyItem = async () => {
+				const old = paths?.get(file.id);
+				const previous = old ? this.stateManager.get(old) : undefined;
+				if (file.trashed) {
+					if (old && !previous?.deletedAt) tombstones.add(old);
+					return;
+				}
+				if (previous?.deletedAt) {
+					file = await this.client.getFile(file.id);
+					if (file.trashed) return;
+				}
+				const folder = parent === root ? '' : parent && paths?.get(parent);
+				if (folder === undefined || !parent || (folder && !this.stateManager.get(folder)?.folder)) {
+					if (old) this.addDeferredFile(old, 'Drive moved this item outside the synced folder.');
+					return;
+				}
+				const path = this.remotePath(folder, file.name);
+				if (this.isExcluded(path) || this.blocked.has(path) || (old && this.blocked.has(old))) return;
+				const target = this.stateManager.get(path);
+				if (target && target.driveId !== file.id && !target.deletedAt) {
+					this.addDeferredFile(path, 'Two Drive items have the same path. Rename one in Drive.');
+					return;
+				}
+				if (old && old !== path && !previous?.deletedAt) await this.moveLocal(old, path);
+				this.stats.currentFile = path;
+				await this.processRemoteFile(path, file);
+				this.checked.add(path);
+			};
+			await applyItem();
+			this.stats.processed++;
+			await this.afterWorkItem();
+		};
+		// Resolve every folder, rename, and tombstone serially before independent content work.
+		for (const file of changes) if (file.mimeType === GOOGLE_FOLDER_MIME_TYPE || file.trashed) await apply(file);
+		const leafPath = (file: DriveFile) => {
+			const parent = file.parents?.[0];
+			const folder = parent === root ? '' : parent ? paths?.get(parent) : undefined;
+			return folder === undefined || !parent ? undefined : this.remotePath(folder, file.name);
+		};
+		const counts = new Map<string, number>();
+		for (const file of changes) {
+			if (!items.has(file.id)) continue;
+			const path = leafPath(file)?.toLowerCase();
+			if (path !== undefined) counts.set(path, (counts.get(path) ?? 0) + 1);
+		}
+		const independent: DriveFile[] = [];
+		for (const file of changes) {
+			if (!items.has(file.id)) continue;
+			const path = leafPath(file);
+			const old = paths?.get(file.id);
+			const previous = old ? this.stateManager.get(old) : undefined;
+			const target = path === undefined ? undefined : this.stateManager.get(path);
+			if (path === undefined || counts.get(path.toLowerCase()) !== 1 || (old && old !== path) ||
+				previous?.deletedAt || (target && target.driveId !== file.id) || items.has(file.parents?.[0] || '')) {
+				await apply(file);
+			} else independent.push(file);
+		}
+		// Reassess actual Drive backoff between bounded windows, including a long first download.
+		for (let offset = 0; offset < independent.length; offset += 64) {
+			await this.runFileWorkers(independent.slice(offset, offset + 64), file => leafPath(file) || file.name, apply);
+		}
+		if (tombstones.size) await this.applyTrash(tombstones);
+	}
+
+	private async pushToRemote(root: string, changed?: ReadonlySet<string>) {
+		const local = changed ?? await this.collectLocalPathSet('');
+		if (!changed && this.stateManager.paths) {
+			// A missing local path without a recorded delete is never an
+			// instruction to remove the Drive copy. Recover it by ID.
+			const missing = new Map<string, DriveFile>();
+			for (const path in this.stateManager.state) {
+				const entry = this.stateManager.get(path)!;
+				if (path === ROOT || entry.deletedAt || entry.pendingCreate || this.isExcluded(path) || local.has(path) ||
+					this.blocked.has(path) || this.stateManager.pending.has(path)) continue;
+				const file = await this.lookup(entry.driveId);
+				if (file) missing.set(file.id, file);
+				else this.addDeferredFile(path, 'Missing on both sides. Check Drive access and backups.');
+			}
+			if (missing.size) await this.applyRemote(root, missing);
+		}
+		const paths = Array.from(local).filter(path => !this.checked.has(path) && !this.blocked.has(path));
+		const priority = (path: string) => (this.stateManager.pending?.has(path) ? 2 : 0) + (/\.md$/i.test(path) ? 1 : 0);
+		paths.sort((a, b) => priority(b) - priority(a));
+		this.stats.totalFiles += paths.length;
+		const process = async (path: string, parallel = false) => {
+			this.throwIfStopped();
+			if (this.isExcluded(path) || this.blocked.has(path)) {
+				this.stats.processed++;
+				await this.afterWorkItem();
+				return true;
+			}
+			this.stats.currentFile = path;
+			if (await this.processLocalPath(path, root, parallel) === false) return false;
+			if (this.blocked.has(path) && this.stateManager.pending && !this.stateManager.pending.has(path)) {
+				await this.stateManager.queue(path, { kind: 'write', retry: true });
+			}
+			this.stats.processed++;
+			await this.afterWorkItem();
+			return true;
+		};
+		const counts = new Map<string, number>();
+		for (const path of paths) {
+			const key = path.toLowerCase();
+			counts.set(key, (counts.get(key) ?? 0) + 1);
+		}
+		for (let offset = 0; offset < paths.length; offset += 64) {
+			const candidates: { path: string; key: string }[] = [];
+			// This preflight never overlaps uploads. Folder creation and duplicate consolidation
+			// are structural operations; prepare their caches before scheduling independent files.
+			for (const path of paths.slice(offset, offset + 64)) {
+				this.throwIfStopped();
+				if (this.isExcluded(path) || this.blocked.has(path)) { await process(path); continue; }
+				const stat = await this.safeStat(path);
+				const entry = this.stateManager.get(path);
+				if (!stat || stat.type === 'folder' || entry?.deletedAt || counts.get(path.toLowerCase()) !== 1 ||
+					(entry && this.stateManager.paths && this.stateManager.paths.get(entry.driveId) !== path)) {
+					await process(path);
+					continue;
+				}
+				let parent = parentOf(path) ? this.folderCache.get(parentOf(path)) : root;
+				if (!(entry?.etag && !entry.upload && !entry.preserved && !this.forceRead.has(path) && this.unchanged(entry, stat))) {
+					parent = await this.ensureRemotePathByPath(parentOf(path), root);
+					if (!entry) await this.listCanonicalRemoteItems(parent, parentOf(path));
+				}
+				candidates.push({ path, key: parent ? parent + '/' + nameOf(path).toLowerCase() : path.toLowerCase() });
+			}
+			const remoteKeys = new Map<string, number>();
+			for (const item of candidates) remoteKeys.set(item.key, (remoteKeys.get(item.key) ?? 0) + 1);
+			const deferred: string[] = [];
+			await this.runFileWorkers(candidates.filter(item => remoteKeys.get(item.key) === 1), item => item.path, async item => {
+				if (!await process(item.path, true)) deferred.push(item.path);
+			});
+			// Races that turned a file into a structural operation, or aliasing names, run alone.
+			for (const item of candidates) if (remoteKeys.get(item.key) !== 1) deferred.push(item.path);
+			for (const path of deferred) await process(path);
 		}
 	}
 
-	private async withLargeUploadGate<T>(size: number, fn: () => Promise<T>): Promise<T> {
-		if (size < LARGE_UPLOAD_BYTES) {
-			return fn();
-		}
+	private refreshWorkerPolicy() {
+		const network = typeof navigator === 'undefined' ? undefined :
+			(navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string; downlink?: number } }).connection;
+		const policy = fileWorkerPolicy(Platform.isMobileApp, network, !!this.client.recentRateLimit);
+		this.stats.workerLimit = policy.limit;
+		this.stats.workerLimitReason = policy.reason;
+		return policy.limit;
+	}
 
-		const previous = this.largeUploadTail;
-		let release!: () => void;
-		this.largeUploadTail = new Promise<void>(resolve => {
-			release = resolve;
-		});
-		await previous;
-		try {
-			return await fn();
-		} finally {
-			release();
+	private async runFileWorkers<T>(items: T[], pathOf: (item: T) => string, work: (item: T) => Promise<unknown>) {
+		if (!items.length) return;
+		const limit = this.refreshWorkerPolicy();
+		let next = 0;
+		let failure: { path: string; error: unknown } | undefined;
+		const worker = async () => {
+			while (!failure && next < items.length) {
+				const item = items[next++];
+				const path = pathOf(item);
+				try {
+					this.throwIfStopped();
+					this.activeFiles.set(path, { path });
+					this.stats.activeFiles = Array.from(this.activeFiles.values());
+					// Let all slots register before the throttled first dashboard render.
+					await Promise.resolve();
+					this.updateStatus('Syncing', { currentFile: path });
+					await work(item);
+				} catch (error) {
+					failure ??= { path, error };
+				} finally {
+					this.activeFiles.delete(path);
+					this.stats.activeFiles = Array.from(this.activeFiles.values());
+				}
+			}
+		};
+		// Drain all started work before any error can advance the cursor or clear shared state.
+		await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+		if (failure) {
+			this.stats.currentFile = failure.path;
+			throw failure.error;
+		}
+		this.stats.currentFile = '';
+		this.stats.transfer = undefined;
+	}
+
+	private async lookup(id: string) {
+		try { return await this.client.getFile(id); }
+		catch (error) {
+			if (this.isNotFound(error)) return undefined;
+			throw error;
 		}
 	}
 
-	private reportPushProgress(detailPrefix?: string, force = false) {
-		const failedSuffix = this.stats.failed ? ` (${this.stats.failed} failed)` : '';
-		const status = `Pushing ${this.stats.processed}/${this.stats.totalFiles}${failedSuffix}`;
-		const fileName = this.stats.currentFile.split('/').pop() || this.stats.currentFile;
-		const detail = detailPrefix
-			? (this.stats.currentFile ? `${detailPrefix}: ${fileName}` : detailPrefix)
-			: this.stats.detail;
-		this.updateStatus(status, { currentFile: this.stats.currentFile, detail }, force);
+	private async moveLocal(from: string, to: string) {
+		const adapter = this.app.vault.adapter;
+		if (await adapter.exists(from)) {
+			if (await adapter.exists(to) && from.toLowerCase() !== to.toLowerCase()) {
+				throw new Error(`Cannot move ${from} over ${to}. Rename the local copy first.`);
+			}
+			await this.ensureLocalPath(parentOf(to));
+			this.applyingRemotePaths.add(from);
+			this.applyingRemotePaths.add(to);
+			try {
+				await adapter.rename(from, to);
+			} finally {
+				this.applyingRemotePaths.delete(from);
+				this.applyingRemotePaths.delete(to);
+			}
+		}
+		this.stateManager.move(from, to);
+		if (this.forceRead.has(from)) this.forceRead.add(to);
+		this.folderCache.clear();
+		this.remoteFolderCache.clear();
+	}
+
+	private async applyMoves(operations: Map<string, Operation>, root: string, writes: Set<string>) {
+		const state = this.stateManager;
+		// Offline folder renames rewrite queued child destinations. Move their
+		// parents first so a child never creates a second destination folder.
+		const moves = Array.from(operations).filter(([, op]) => op.kind === 'move');
+		moves.sort(([a], [b]) => a.split('/').length - b.split('/').length);
+		for (const [path, op] of moves) {
+			if (!op.from || !op.id) continue;
+			this.throwIfStopped();
+			const original = state.paths.get(op.id);
+			if (original === path) { writes.add(path); continue; }
+			if (!original || !await this.safeStat(path)) {
+				this.addDeferredFile(path, 'The moved file is unavailable. Check the local folder.');
+				continue;
+			}
+			const existing = state.get(path);
+			if (existing && !existing.deletedAt && existing.driveId !== op.id) throw new Error(`Move blocked. Check both files at ${path}.`);
+			let remote = await this.client.getFile(op.id);
+			const oldParent = remote.parents?.[0];
+			if (oldParent && !state.paths.has(oldParent)) {
+				const parents = new Map<string, DriveFile>();
+				let next: string | undefined = oldParent;
+				while (next && !state.paths.has(next)) {
+					if (parents.has(next)) throw new Error('Drive returned a circular folder path.');
+					const item: DriveFile = await this.client.getFile(next);
+					if (item.trashed || item.mimeType !== GOOGLE_FOLDER_MIME_TYPE) throw new Error('The Drive parent folder is unavailable.');
+					parents.set(next, item);
+					next = item.parents?.[0];
+				}
+				if (!next) throw new Error('Drive moved this file outside the synced folder.');
+				await this.applyRemote(root, parents);
+			}
+			const folder = oldParent && state.paths.get(oldParent);
+			if (folder === undefined || !oldParent) throw new Error('The original Drive folder is unavailable.');
+			const remotePath = this.remotePath(folder, remote.name);
+			if (remote.trashed) remote = await this.client.patchFile(op.id, { trashed: false });
+			if (remotePath !== path && remotePath !== original) {
+				// Both sides renamed one ID. Follow Drive's committed name and keep the local bytes.
+				if (this.isExcluded(remotePath)) throw new Error('The Drive name points to an excluded folder.');
+				await this.moveLocal(path, remotePath);
+				state.move(original, remotePath);
+				writes.add(remotePath);
+				syncDiagnostics.warn(`Both devices renamed ${original}. Kept the Drive name ${remotePath}.`, path);
+				continue;
+			}
+			if (remotePath !== path) {
+				const target = await this.ensureRemotePathByPath(parentOf(path), root);
+				const name = nameOf(path);
+				const siblings = await this.listCanonicalRemoteItems(target, parentOf(path));
+				if (siblings.some(file => file.id !== op.id && file.name.toLowerCase() === name.toLowerCase())) {
+					throw new Error(`A Drive item already exists at ${path}. Rename the local file first.`);
+				}
+				this.throwIfStopped();
+				const current = await this.client.getFile(op.id);
+				if (!this.sameDriveRevision(remote, current)) throw new Error('Drive changed during the move. Retry sync.');
+				if (target === oldParent) await this.client.renameFile(op.id, name);
+				else await this.client.moveFile(op.id, oldParent, target, name);
+				const moved = await this.client.getFile(op.id);
+				if (moved.trashed || moved.name !== name || !moved.parents?.includes(target)) throw new Error('Drive did not confirm the move.');
+			}
+			state.move(original, path);
+			this.folderCache.clear();
+			this.remoteFolderCache.clear();
+			writes.add(path);
+		}
+	}
+
+	private async applyDeletes(operations: Map<string, Operation>) {
+		const state = this.stateManager;
+		const candidates = new Set<string>();
+		for (const [path, op] of operations) {
+			if (op.kind !== 'delete' || !op.id) continue;
+			const source = state.paths.get(op.id);
+			if (!source || state.get(source)?.deletedAt || await this.safeStat(path)) continue;
+			candidates.add(source);
+			if (op.folder) {
+				for (const child in state.state) {
+					if (child.startsWith(source + '/') && !state.get(child)?.deletedAt) candidates.add(child);
+				}
+			}
+		}
+		if (!candidates.size) return;
+		if (!await this.allowTrash(candidates.size)) {
+			for (const path of candidates) this.addDeferredFile(path, 'Run a manual sync to review the trash batch.');
+			for (const [path, op] of operations) if (op.kind === 'delete') this.blocked.add(path);
+			return;
+		}
+		for (const path of candidates) {
+			const entry = state.get(path)!;
+			if (!entry.folder) continue;
+			const current = await this.client.getFile(entry.driveId);
+			if (current.name !== nameOf(path) || !current.parents?.includes(state.get(parentOf(path) || ROOT)!.driveId)) {
+				for (const child of candidates) {
+					if (child === path || child.startsWith(path + '/')) candidates.delete(child);
+				}
+				const subtree = new Map([[current.id, current]]);
+				if (!current.trashed) await this.collectTree(current.id, path, subtree);
+				await this.applyRemote(state.get(ROOT)!.driveId, subtree);
+			}
+		}
+		for (const path of Array.from(candidates).sort((a,b) => b.length - a.length)) {
+			this.throwIfStopped();
+			const entry = state.get(path)!;
+			if (this.isExcluded(path) || entry.deletedAt || await this.safeStat(path)) continue;
+			const current = await this.client.getFile(entry.driveId);
+			const parent = state.get(parentOf(path) || ROOT)?.driveId;
+			if (!current.trashed) {
+				if (current.name !== nameOf(path) || !current.parents?.includes(parent!)) {
+					await this.applyRemote(state.get(ROOT)!.driveId, new Map([[current.id, current]]));
+					continue;
+				}
+				if (entry.folder) {
+					if ((await this.client.listFiles(current.id)).length) {
+						await this.ensureLocalPath(path);
+						continue;
+					}
+				} else if (!entry.etag || entry.etag !== current.sha256Checksum) {
+					await this.download(path, current);
+					this.checked.add(path);
+					continue;
+				}
+				if (await this.safeStat(path)) continue;
+				this.throwIfStopped();
+				await this.client.trashFile(current.id);
+				const after = await this.client.getFile(current.id);
+				if (!after.trashed) throw new Error('Drive did not confirm the trash operation.');
+				if (after.sha256Checksum !== current.sha256Checksum || after.name !== current.name || after.parents?.[0] !== current.parents?.[0] ||
+					(entry.folder && (await this.client.listFiles(current.id)).length)) {
+					await this.client.patchFile(current.id, { trashed: false });
+					throw new Error('Drive changed during deletion. Restored the item for review.');
+				}
+			}
+			state.set(path, { ...entry, deletedAt: Date.now() });
+			await this.afterWorkItem();
+		}
+	}
+
+	private async allowTrash(count: number) {
+		const tracked = Object.values(this.stateManager.state).filter(item => !item.deletedAt).length - 1;
+		if (count < 20 && (count === 1 || count < tracked * CATASTROPHIC_DELETE_RATIO)) return true;
+		return !this.silent && this.confirmAction(`Move ${count} synced items to trash? Review recent deletions on your other devices first.`);
+	}
+
+	private async applyTrash(candidates: Set<string>) {
+		const state = this.stateManager;
+		for (const path of candidates) {
+			if (state.get(path)?.folder) {
+				for (const child in state.state) {
+					if (child.startsWith(path + '/') && !state.get(child)?.deletedAt) candidates.add(child);
+				}
+			}
+		}
+		if (!await this.allowTrash(candidates.size)) {
+			for (const path of candidates) this.addDeferredFile(path, 'Run a manual sync to review the trash batch.');
+			return;
+		}
+		for (const path of Array.from(candidates).sort((a,b) => b.length - a.length)) {
+			this.throwIfStopped();
+			const entry = state.get(path);
+			if (!entry || entry.deletedAt || this.isExcluded(path)) continue;
+			const remote = await this.client.getFile(entry.driveId);
+			if (!remote.trashed) continue;
+			const stat = await this.safeStat(path);
+			if (stat) {
+				if (stat.type === 'folder') {
+					const contents = await this.app.vault.adapter.list(path);
+					if (contents.files.length || contents.folders.length) {
+						await this.client.patchFile(remote.id, { trashed: false });
+						continue;
+					}
+				} else {
+					const local = await this.readStableLocalFile(path, stat);
+					if (!local) continue;
+					if (!entry.etag || local.checksum !== entry.etag || remote.sha256Checksum !== entry.etag) {
+						const parents: string[] = [];
+						for (let parent = parentOf(path); parent && candidates.has(parent); parent = parentOf(parent)) parents.push(parent);
+						for (const parent of parents.reverse()) {
+							await this.client.patchFile(state.get(parent)!.driveId, { trashed: false });
+						}
+						const restored = await this.client.patchFile(remote.id, { trashed: false });
+						if (restored.trashed) throw new Error('Restore the parent folder from Drive Trash before syncing.');
+						await this.reconcileFile(path, restored, stat, local);
+						continue;
+					}
+					if (this.isOpenFilePath(path)) {
+						this.addDeferredFile(path, 'Close this note tab before moving the file to trash.', 'close-note');
+						continue;
+					}
+				}
+				const latest = await this.client.getFile(entry.driveId);
+				if (!latest.trashed || !this.sameDriveRevision(remote, latest) || !this.sameLocalFile(stat, await this.safeStat(path))) {
+					this.addDeferredFile(path, 'File changed during trash review. Retry sync.');
+					continue;
+				}
+				this.applyingRemotePaths.add(path);
+				try { await this.app.vault.adapter.trashLocal(path); }
+				finally { this.applyingRemotePaths.delete(path); }
+			}
+			state.set(path, { ...entry, deletedAt: Date.now() });
+			await this.afterWorkItem();
+		}
 	}
 
 	private formatBytes(bytes: number): string {
@@ -376,46 +931,38 @@ export class SyncEngine {
 	private createUploadProgressHandler(path: string) {
 		const fileName = path.split('/').pop() || path;
 		return (uploadedBytes: number, totalBytes: number) => {
+			this.throwIfStopped();
 			const pct = totalBytes > 0 ? Math.min(100, Math.round((uploadedBytes / totalBytes) * 100)) : 0;
 			const detail = totalBytes > UPLOAD_PROGRESS_DETAIL_BYTES
 				? `Uploading ${fileName}: ${this.formatBytes(uploadedBytes)} / ${this.formatBytes(totalBytes)} (${pct}%)`
 				: `Uploading ${fileName}: ${this.formatBytes(totalBytes)}`;
 			this.stats.detail = detail;
-			const failedSuffix = this.stats.failed ? ` (${this.stats.failed} failed)` : '';
-			const shortName = fileName.length > 24 ? `${fileName.slice(0, 21)}...` : fileName;
-			const status = totalBytes > UPLOAD_PROGRESS_DETAIL_BYTES
-				? `Pushing ${this.stats.processed}/${this.stats.totalFiles} · ${shortName} ${pct}%${failedSuffix}`
-				: `Pushing ${this.stats.processed}/${this.stats.totalFiles} · ${shortName}${failedSuffix}`;
-			this.updateStatus(status, { currentFile: path, detail }, true);
+			this.updateStatus('Syncing', { currentFile: path, detail, transfer: { direction: 'upload', path, transferred: uploadedBytes, total: totalBytes } });
 		};
 	}
 
 	private isExcluded(path: string): boolean {
-		const statePath = this.stateManager.getStatePath();
+		const statePath = this.stateManager.getStatePath().toLowerCase();
+		path = path.toLowerCase();
 		const segments = path.split('/');
 
-		if (path === statePath || path.startsWith(`${statePath}/`)) return true;
-		if (path.endsWith(PARTIAL_DOWNLOAD_SUFFIX)) return true;
+		if (path === '__vault_root__' || path === statePath || path.startsWith(`${statePath}.`) || path.startsWith(`${statePath}/`)) return true;
+		if (path.endsWith(PARTIAL_DOWNLOAD_SUFFIX) || path.endsWith(PARTIAL_DOWNLOAD_SUFFIX + '.json') || path.endsWith('.tether-backup')) return true;
+		if (segments.some(segment => segment.includes(' (tether recovery '))) return true;
+
+		const configDir = (this.app.vault.configDir || '.obsidian').toLowerCase();
+		if (configDir !== '.obsidian' && (path === '.obsidian' || path.startsWith('.obsidian/'))) return true;
+		if (segments.some(part => /^\.env($|\.)|^\.ssh$|^\.aws$|^credentials\.json$|^\.npmrc$/.test(part))) return true;
+		if (path.startsWith(`${configDir}/`)) {
+			const relative = path.slice(configDir.length + 1);
+			if (relative === 'workspace.json' || relative === 'workspace-mobile.json' ||
+				relative === 'tether-diagnostics.txt' || relative === 'plugins/tether' || relative === 'workspaces.json' ||
+				relative.startsWith('plugins/tether/')) return true;
+			if (/^plugins\/[^/]+\/data\.json(?:\.|$)/i.test(relative) && relative !== 'plugins/handwriting/data.json') return true;
+		}
 
 		for (const segment of segments) {
 			if (EXCLUDED_PATH_SEGMENTS.has(segment)) return true;
-		}
-
-		return false;
-	}
-
-	private isConfigPath(path: string): boolean {
-		const configDir = this.app.vault.configDir || '.obsidian';
-		return path === configDir || path.startsWith(`${configDir}/`);
-	}
-
-	private isSameOrChildPath(path: string, parentPath: string): boolean {
-		return path === parentPath || path.startsWith(`${parentPath}/`);
-	}
-
-	private isLocallyDeletedPath(path: string, locallyDeletedPaths: Set<string>): boolean {
-		for (const deletedPath of locallyDeletedPaths) {
-			if (this.isSameOrChildPath(path, deletedPath)) return true;
 		}
 
 		return false;
@@ -445,6 +992,8 @@ export class SyncEngine {
 	}
 
 	private async afterWorkItem() {
+		this.stats.transfer = undefined;
+		this.stats.detail = '';
 		await this.flushStateIfNeeded();
 		this.throwIfStopped();
 
@@ -491,28 +1040,8 @@ export class SyncEngine {
 		}
 	}
 
-	private shouldProceedWithLargeDeletion(mode: SyncMode, count: number, trackedCount: number): boolean {
-		const percent = Math.round((count / trackedCount) * 100);
-		const target = mode === 'pull' ? 'local' : 'remote';
-		const source = mode === 'pull' ? 'Google Drive' : 'this device';
-		const staleDeviceNote = mode === 'pull'
-			? '\n\nThis can be normal when this device has not pulled changes for a while and the other device moved or deleted many files.'
-			: '';
-		const msg = `${mode === 'pull' ? 'Pull' : 'Push'} wants to delete ${count} of ${trackedCount} ${target} items (${percent}%) because they are missing from ${source}.${staleDeviceNote}\n\nContinue only if this matches what you expect.`;
-
-		if (this.silent) {
-			return false;
-		}
-
-		return window.confirm(msg);
-	}
-
 	private getErrorMessage(error: unknown): string {
 		return error instanceof Error ? error.message : String(error);
-	}
-
-	private async listAllLocalItems(folderPath: string): Promise<string[]> {
-		return Array.from(await this.collectLocalPathSet(folderPath));
 	}
 
 	private async collectLocalPathSet(folderPath: string, items: Set<string> = new Set()): Promise<Set<string>> {
@@ -547,74 +1076,314 @@ export class SyncEngine {
 		return items;
 	}
 
-	private async processLocalPath(path: string, vaultRootId: string) {
+	private async processLocalPath(path: string, root: string, parallel = false) {
 		const stat = await this.safeStat(path);
 		if (!stat) return;
-
-		if (stat.type === 'folder') {
-			await this.ensureRemotePathByPath(path, vaultRootId);
+		if (parallel && (stat.type !== 'file' || this.stateManager.get(path)?.deletedAt)) return false;
+		const cached = this.cachedConflicts.get(path);
+		if (cached && this.sameLocalFile(cached.stat, stat) && await this.app.vault.adapter.exists(cached.conflict.path)) {
+			this.blocked.add(path);
+			this.stats.conflicts.push(cached.conflict);
+			this.refreshConflicts();
 			return;
 		}
-
-		if (await this.shouldDeferActiveLocalFile(path, stat)) {
-			return;
-		}
-
-		const extension = path.includes('.') ? path.split('.').pop() || '' : '';
-		const mimeType = this.getMimeType(extension);
-		const fileName = path.split('/').pop() || path;
-		const parentPath = path.includes('/') ? path.split('/').slice(0, -1).join('/') : '';
-		const driveParentId = await this.ensureRemotePathByPath(parentPath, vaultRootId);
-		let state = this.stateManager.get(path);
-		const existingRemote = await this.findRemoteFileByName(driveParentId, parentPath, fileName);
-
-		// Push is authoritative. A state entry is only valid when its Drive ID still exists
-		// at the same path; otherwise recreate/update the expected remote item even when the
-		// local mtime has not changed since the previous sync.
-		if (state && (!existingRemote || state.driveId !== existingRemote.id)) {
+		let entry = this.stateManager.get(path);
+		if (entry?.deletedAt) {
+			if (!this.forceRead.has(path) || this.stateManager.pending.get(path)?.retry) {
+				this.addDeferredFile(path, 'A previously deleted file reappeared. Rename it to restore it as a new file.');
+				return;
+			}
 			this.stateManager.remove(path);
-			state = undefined;
-			await this.flushStateIfNeeded();
+			entry = undefined;
 		}
-
-		if (state && stat.mtime <= state.lastSyncedMtime) return;
-
-		if (!state) {
-			await this.withLargeUploadGate(stat.size, async () => {
-				const upload = await this.readStableLocalFile(path, stat);
-				if (!upload) return;
-				const onProgress = this.createUploadProgressHandler(path);
-				const remoteFile = existingRemote
-					? await this.client.updateFile(existingRemote.id, upload.content, mimeType, onProgress)
-					: await this.client.uploadFile(fileName, driveParentId, upload.content, mimeType, onProgress);
-				this.updateCachedRemoteFile(driveParentId, remoteFile);
-
-				this.stateManager.set(path, {
-					driveId: remoteFile.id,
-					lastSyncedMtime: upload.stat.mtime,
-					remoteMtime: remoteFile.modifiedTime,
-					etag: ''
-				});
-				await this.deferIfChangedAfterUpload(path, upload.stat);
-				await this.flushStateIfNeeded();
-			});
-		} else if (stat.mtime > state.lastSyncedMtime) {
-			await this.withLargeUploadGate(stat.size, async () => {
-				const upload = await this.readStableLocalFile(path, stat);
-				if (!upload) return;
-				const onProgress = this.createUploadProgressHandler(path);
-				const remoteFile = await this.client.updateFile(state!.driveId, upload.content, mimeType, onProgress);
-				this.updateCachedRemoteFile(driveParentId, remoteFile);
-
-				this.stateManager.set(path, {
-					...state!,
-					lastSyncedMtime: upload.stat.mtime,
-					remoteMtime: remoteFile.modifiedTime
-				});
-				await this.deferIfChangedAfterUpload(path, upload.stat);
-				await this.flushStateIfNeeded();
-			});
+		if (stat.type === 'folder') {
+			if (!entry?.folder || entry.pendingCreate) await this.ensureRemotePathByPath(path, root);
+			return;
 		}
+		if (entry?.etag && !entry.upload && !entry.preserved && !this.forceRead.has(path) && this.unchanged(entry, stat)) return;
+		if (parallel && parentOf(path) && !this.folderCache.has(parentOf(path))) return false;
+		const parent = await this.ensureRemotePathByPath(parentOf(path), root);
+		if (parallel && !entry && !this.remoteFolderCache.has(parent)) return false;
+		const remote = entry ? await this.lookup(entry.driveId) : await this.findRemoteFileByName(parent, parentOf(path), nameOf(path));
+		if (!remote && entry && !entry.pendingCreate) {
+			this.addDeferredFile(path, 'Drive file unavailable. Check access or rename your local file to keep a new copy.');
+			return;
+		}
+		if (remote?.trashed) {
+			if (parallel) return false;
+			await this.applyTrash(new Set([path]));
+			return;
+		}
+		if (remote && (remote.name !== nameOf(path) || !remote.parents?.includes(parent))) {
+			this.addDeferredFile(path, 'Drive moved this file. Check its location and retry.');
+			return;
+		}
+		const local = await this.readStableLocalFile(path, stat);
+		if (!local) return;
+		if (remote) await this.reconcileFile(path, remote, stat, local);
+		else await this.upload(path, local, parent);
+	}
+
+	private async processRemoteFile(path: string, remote: DriveFile) {
+		this.cachedConflicts.delete(path);
+		const entry = this.stateManager.get(path);
+		if (remote.mimeType === GOOGLE_FOLDER_MIME_TYPE) {
+			await this.ensureLocalPath(path);
+			this.stateManager.set(path, { driveId: remote.id, remoteMtime: remote.modifiedTime, lastSyncedMtime: 0, etag: '', folder: true });
+			this.folderCache.set(path, remote.id);
+			return;
+		}
+		const adapter = this.app.vault.adapter;
+		let stat = await this.safeStat(path);
+		if (!stat && entry && !entry.deletedAt && await adapter.exists(path + '.tether-backup')) {
+			this.applyingRemotePaths.add(path);
+			try {
+				await adapter.rename(path + '.tether-backup', path);
+				stat = await this.safeStat(path);
+			} finally {
+				this.applyingRemotePaths.delete(path);
+			}
+		}
+		if (!stat) {
+			if (this.stateManager.pending?.get(path)?.kind === 'delete') {
+				this.addDeferredFile(path, 'A local deletion is pending.');
+				return;
+			}
+			await this.download(path, remote);
+			return;
+		}
+		if (stat.type !== 'file') throw new Error(`A local folder already exists at ${path}.`);
+		if (entry?.etag && !entry.upload && !entry.preserved && entry.etag === remote.sha256Checksum && entry.driveId === remote.id && !entry.deletedAt &&
+			!this.forceRead.has(path) && this.unchanged(entry, stat) && (!this.markdown(path) || entry.revision)) return;
+		const local = await this.readStableLocalFile(path, stat);
+		if (local) await this.reconcileFile(path, remote, stat, local);
+	}
+
+	private async reconcileFile(path: string, remote: DriveFile, stat: Stat, local: LocalFile) {
+		if (!remote.sha256Checksum) {
+			this.addDeferredFile(path, 'Drive did not provide a file checksum.');
+			return;
+		}
+		const entry = this.stateManager.get(path);
+		const decision = this.decisions.get(path);
+		if (decision && (decision.revision !== this.revision(remote) || decision.hash !== local.checksum)) {
+			this.addDeferredFile(path, 'The file changed during review. Sync again and compare both copies.');
+			return;
+		}
+		if (entry?.preserved) {
+			this.addDeferredFile(path, 'A concurrent edit is saved in Drive. Review Manage versions before continuing.');
+			return;
+		}
+		if (entry?.upload && remote.headRevisionId) {
+			await this.auditUpload(path, remote);
+			if (this.blocked.has(path) && local.checksum !== remote.sha256Checksum) return;
+		}
+		if (local.checksum === remote.sha256Checksum) {
+			await this.recordAgreement(path, remote, stat, local.content,
+				entry?.upload?.hash === local.checksum ? entry.upload.base : undefined);
+			return;
+		}
+		const agreed = entry?.driveId === remote.id && !entry.deletedAt ? entry.etag : undefined;
+		const choice = decision?.choice;
+		if (choice === 'merged' && this.markdown(path) && decision?.draft !== undefined) {
+			if (this.isOpenFilePath(path)) {
+				this.addDeferredFile(path, 'Close the original note tab before applying the merged version.', 'close-note');
+				return;
+			}
+			await this.backupLocal(path);
+			await this.applyMerged(path, remote, local, decision.draft);
+			return;
+		}
+		if (choice === 'local' || agreed === remote.sha256Checksum) {
+			await this.upload(path, local, remote.parents![0], remote);
+			return;
+		}
+		const baseRevision = remote.properties?.tetherBaseRevision || remote.appProperties?.tetherBaseRevision;
+		const race = entry?.pushedFrom && entry.pushedFrom === baseRevision;
+		if (race && remote.headRevisionId && !choice) {
+			await this.client.preserveIntervening(remote.id, baseRevision!, remote.headRevisionId);
+		}
+		if (choice === 'remote' || (agreed === local.checksum && !race)) {
+			if (this.isOpenFilePath(path)) {
+				this.addDeferredFile(path, 'A newer Drive copy is waiting. Close this note tab so Tether can apply it without interrupting your edits.', 'close-note');
+				return;
+			}
+			if (choice === 'remote') await this.backupLocal(path);
+			await this.download(path, remote, stat);
+			return;
+		}
+		if (agreed && !race && this.markdown(path) && local.content instanceof ArrayBuffer &&
+			!this.isOpenFilePath(path) && await this.merge(path, remote, agreed, local)) return;
+		await this.preserveConflict(path, remote, local.checksum, stat);
+	}
+
+	private revision(file: DriveFile) {
+		return file.headRevisionId || file.version || file.sha256Checksum || '';
+	}
+
+	private async auditUpload(path: string, result: DriveFile) {
+		const state = this.stateManager;
+		const entry = state.get(path)!;
+		const upload = entry.upload!;
+		if (!result.headRevisionId) throw new Error('Drive did not confirm the uploaded revision.');
+		const retained = await this.client.preserveIntervening(result.id, upload.base, result.headRevisionId);
+		if (retained.length) {
+			state.set(path, { ...entry, preserved: retained, upload: undefined });
+			await state.save();
+			this.addDeferredFile(path, 'A concurrent edit is saved in Drive. Review Manage versions before continuing.');
+			return;
+		}
+		state.set(path, { ...entry, upload: undefined });
+	}
+
+	private async upload(path: string, local: LocalFile, parent: string, remote?: DriveFile) {
+		const state = this.stateManager;
+		let id = remote?.id || state.get(path)?.driveId;
+		if (!id) {
+			id = await this.client.generateFileId();
+			state.set(path, { driveId: id, lastSyncedMtime: 0, remoteMtime: '', etag: '', pendingCreate: true });
+			await state.save();
+		}
+		if (remote) {
+			if (remote.headRevisionId) {
+				const entry = state.get(path) ?? { driveId: id, etag: '', remoteMtime: '', lastSyncedMtime: 0 };
+				state.set(path, { ...entry, upload: { base: remote.headRevisionId, hash: local.checksum } });
+				await state.save();
+			}
+			const current = await this.client.getFile(id);
+			if (!remote.headRevisionId || current.trashed || !this.sameDriveRevision(remote, current)) {
+				this.addDeferredFile(path, 'Drive changed during sync. Retry to compare both copies.');
+				return;
+			}
+		}
+		this.throwIfStopped();
+		const mime = this.getMimeType(path.split('.').pop()!.toLowerCase());
+		const progress = this.createUploadProgressHandler(path);
+		const base = remote?.headRevisionId || '';
+		const key = { hash: local.checksum, base, size: local.stat.size, parent, name: nameOf(path) };
+		const saved = state.get(path)?.transfer;
+		const checkpoint = local.stat.size > 1024 * 1024 ? {
+			url: saved && Object.entries(key).every(([k, v]) => saved[k as keyof typeof key] === v) ? saved.url : undefined,
+			async save(url?: string) {
+				const entry = state.get(path);
+				if (!entry || entry.driveId !== id) throw new Error('File identity changed during upload.');
+				state.set(path, { ...entry, transfer: url ? { ...key, url } : undefined });
+				await state.save();
+			}
+		} : undefined;
+		const result = remote
+			? await this.client.updateFile(id, local.content, mime, progress, remote.headRevisionId, checkpoint)
+			: await this.client.uploadFile(nameOf(path), parent, local.content, mime, progress, id, checkpoint);
+		if (result.id !== id || result.sha256Checksum !== local.checksum) throw new Error('Drive did not confirm the uploaded checksum.');
+		if (remote && state.get(path)?.upload) await this.auditUpload(path, result);
+		const head = await this.client.getFile(id);
+		if (head.trashed || !this.sameDriveRevision(result, head)) {
+			this.addDeferredFile(path, 'Drive changed after upload. Retry to compare versions.');
+			return;
+		}
+		this.updateCachedRemoteFile(parent, head);
+		await this.recordAgreement(path, head, local.stat, local.content, remote?.headRevisionId);
+		await this.deferIfChangedAfterUpload(path, local.stat);
+	}
+
+	private sameDriveRevision(expected: DriveFile, current: DriveFile) {
+		// Drive can advance the metadata version while processing an unchanged blob.
+		return expected.id === current.id && (!!expected.headRevisionId || expected.version === current.version) &&
+			expected.headRevisionId === current.headRevisionId && expected.name === current.name &&
+			expected.parents?.[0] === current.parents?.[0] && expected.sha256Checksum === current.sha256Checksum &&
+			expected.modifiedTime === current.modifiedTime;
+	}
+
+	private unchanged(entry: SyncEntry, stat: Stat) {
+		return entry.lastSyncedMtime === stat.mtime && entry.localCtime === stat.ctime && entry.localSize === stat.size;
+	}
+
+	private markdown(path: string) { return /\.md$/i.test(path); }
+
+	private async recordAgreement(path: string, remote: DriveFile, stat: Stat, content?: LocalFile['content'], pushedFrom?: string) {
+		const state = this.stateManager;
+		const existing = state.get(path);
+		const etag = remote.sha256Checksum!;
+		if (this.markdown(path) && state.localDir) {
+			const adapter = this.app.vault.adapter;
+			const base = `${state.localDir}/${remote.id}.base`;
+			await this.ensureLocalPath(state.localDir);
+			if (content instanceof ArrayBuffer) await adapter.writeBinary(base, content);
+			else if (typeof adapter.copy === 'function') {
+				if (await adapter.exists(base)) await adapter.remove(base);
+				await adapter.copy(path, base);
+			}
+		}
+		state.set(path, {
+			driveId: remote.id, lastSyncedMtime: stat.mtime, remoteMtime: remote.modifiedTime,
+			etag, localCtime: stat.ctime, localSize: stat.size, revision: this.revision(remote),
+			preserved: existing?.preserved,
+			pushedFrom: pushedFrom ?? (existing?.etag === etag ? existing?.pushedFrom : undefined),
+		});
+	}
+
+	private async merge(path: string, remote: DriveFile, agreed: string, local: LocalFile) {
+		const adapter = this.app.vault.adapter;
+		const base = `${this.stateManager.localDir}/${remote.id}.base`;
+		if (!this.stateManager.localDir || !await adapter.exists(base)) return false;
+		const baseStat = await adapter.stat(base);
+		if (!baseStat || baseStat.size > AUTO_MERGE_BYTES || local.stat.size > AUTO_MERGE_BYTES ||
+			!remote.size || Number(remote.size) < 0 || Number(remote.size) > AUTO_MERGE_BYTES) return false;
+		const original = await adapter.readBinary(base);
+		if (digest(original) !== agreed) return false;
+		const theirs = await this.client.downloadFile(remote.id);
+		if (digest(theirs) !== remote.sha256Checksum) throw new Error('The Drive note failed checksum verification.');
+		const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+		let merged: string | null;
+		try {
+			merged = mergeMarkdown(decoder.decode(original), decoder.decode(local.content as ArrayBuffer), decoder.decode(theirs));
+		} catch { return false; }
+		if (merged === null) return false;
+		await this.applyMerged(path, remote, local, merged);
+		return true;
+	}
+
+	private async applyMerged(path: string, remote: DriveFile, local: LocalFile, merged: string) {
+		const adapter = this.app.vault.adapter;
+		if (await this.app.vault.adapter.exists(path + '.tether-backup')) throw new Error('Restore the previous backup before merging.');
+		const bytes = new TextEncoder().encode(merged).buffer;
+		const temp = path + PARTIAL_DOWNLOAD_SUFFIX;
+		if (!await this.stage(path, remote, local.stat, () => adapter.writeBinary(temp, bytes))) return;
+		const stat = await this.safeStat(path);
+		if (!stat) throw new Error('The merged note was moved before upload.');
+		const checksum = digest(bytes);
+		if (checksum === remote.sha256Checksum) await this.recordAgreement(path, remote, stat, bytes);
+		else await this.upload(path, { stat, checksum, content: bytes }, remote.parents![0], remote);
+	}
+
+	private recoveryName(path: string, suffix: string) {
+		const dot = path.lastIndexOf('.');
+		const extension = dot > path.lastIndexOf('/') + 1 ? path.slice(dot) : '';
+		const name = extension ? path.slice(0, dot) : path;
+		return `${name} (Tether recovery ${suffix})${extension}`;
+	}
+
+	private async backupLocal(path: string) {
+		const backup = this.recoveryName(path, 'local ' + Date.now());
+		await this.app.vault.adapter.copy(path, backup);
+	}
+
+	private async preserveConflict(path: string, remote: DriveFile, hash: string, stat: Stat) {
+		const revision = this.revision(remote);
+		const recoveryPath = this.recoveryName(path, remote.sha256Checksum!.slice(0, 12));
+		if (this.blocked.has(path)) return;
+		if (!(await this.app.vault.adapter.exists(recoveryPath))) {
+			if (!await this.downloadAndWrite(recoveryPath, remote)) return;
+		}
+		this.blocked.add(path);
+		if (this.stateManager.pending && !this.stateManager.pending.has(path)) {
+			await this.stateManager.queue(path, { kind: 'write' });
+		}
+		const conflict = { path: recoveryPath, originalPath: path, timestamp: remote.modifiedTime, revision, hash, baseHash: this.stateManager.get(path)?.etag || undefined };
+		this.cachedConflicts.set(path, { stat, conflict });
+		this.stats.conflicts.push(conflict);
+		this.refreshConflicts();
+		syncDiagnostics.warn('Kept the local file and saved a separate Drive copy.', path);
 	}
 
 	private async ensureRemotePathByPath(path: string, vaultRootId: string): Promise<string> {
@@ -641,6 +1410,16 @@ export class SyncEngine {
 		const parts = path.split('/');
 		const folderName = parts.pop() || '';
 		const parentPath = parts.join('/');
+		const known = this.stateManager.get(path);
+		if (known?.folder && !known.pendingCreate && !known.deletedAt) {
+			const current = await this.client.getFile(known.driveId);
+			const parent = this.stateManager.get(parentPath || ROOT)?.driveId;
+			if (current.trashed || current.name !== folderName || !current.parents?.includes(parent!)) {
+				throw new Error(`Drive folder changed: ${path}. Retry sync.`);
+			}
+			this.folderCache.set(path, known.driveId);
+			return known.driveId;
+		}
 		
 		const parentDriveId = await this.ensureRemotePathByPath(parentPath, vaultRootId);
 		
@@ -652,6 +1431,7 @@ export class SyncEngine {
 		if (existing) {
 			this.stateManager.set(path, {
 				driveId: existing.id,
+				folder: true,
 				lastSyncedMtime: 0,
 				remoteMtime: existing.modifiedTime,
 				etag: ''
@@ -661,10 +1441,11 @@ export class SyncEngine {
 			return existing.id;
 		}
 
-		const remoteFolder = await this.client.createFolder(folderName, parentDriveId);
+		const remoteFolder = await this.createFolder(path, folderName, parentDriveId);
 		this.updateCachedRemoteFile(parentDriveId, remoteFolder);
 		this.stateManager.set(path, {
 			driveId: remoteFolder.id,
+			folder: true,
 			lastSyncedMtime: 0,
 			remoteMtime: remoteFolder.modifiedTime,
 			etag: ''
@@ -681,7 +1462,7 @@ export class SyncEngine {
 		return items.find(item => item.mimeType !== GOOGLE_FOLDER_MIME_TYPE && item.name.toLowerCase() === normalizedFileName);
 	}
 
-	private async listCanonicalRemoteItems(folderId: string, parentPath: string): Promise<DriveFile[]> {
+	private async listCanonicalRemoteItems(folderId: string, parentPath: string, listed?: DriveFile[]): Promise<DriveFile[]> {
 		if (this.remoteFolderCache.has(folderId)) {
 			return this.remoteFolderCache.get(folderId)!;
 		}
@@ -690,7 +1471,8 @@ export class SyncEngine {
 		if (pending) return pending;
 
 		const loadPromise = (async () => {
-			const items = await this.client.listFiles(folderId);
+			const items = (listed ?? await this.client.listFiles(folderId))
+				.filter(item => !this.isExcluded(this.remotePath(parentPath, item.name)));
 			const canonicalItems = await this.consolidateDuplicateRemoteItems(folderId, parentPath, items);
 			this.remoteFolderCache.set(folderId, canonicalItems);
 			return canonicalItems;
@@ -734,6 +1516,10 @@ export class SyncEngine {
 			}
 		}
 
+		const extras = items.length - canonicalItems.length - itemGroups.size;
+		if (extras >= 20 && (this.silent || !await this.confirmAction(`Review ${extras} duplicate items in Drive first. Consolidate matching copies and keep different files under new names?`))) {
+			throw new Error('Run a manual sync to review duplicate Drive items.');
+		}
 		for (const group of itemGroups.values()) {
 			if (group.length === 1) {
 				canonicalItems.push(group[0]);
@@ -934,462 +1720,166 @@ export class SyncEngine {
 			a.md5Checksum === b.md5Checksum;
 	}
 
-	private async processRemoteTree(folderId: string, tracker: RemoteScanTracker, parentPath: string = '', depth: number = 0, locallyDeletedPaths: Set<string> = new Set()): Promise<void> {
-		if (depth > 50) throw new Error('Maximum folder depth reached.');
-		this.throwIfStopped();
-		this.updateStatus(`Scanning Drive: ${parentPath || 'root'}...`);
-		
-		try {
-			const items = await this.listCanonicalRemoteItems(folderId, parentPath);
-
-			for (const item of items) {
-				this.throwIfStopped();
-				const path = parentPath ? `${parentPath}/${item.name}` : item.name;
-				if (this.isLocallyDeletedPath(path, locallyDeletedPaths)) {
-					continue;
-				}
-
-				tracker.seenCount++;
-				tracker.pendingDeletionPaths.delete(path);
-
-				if (this.isExcluded(path)) continue;
-
-				try {
-					this.stats.processed++;
-					this.stats.totalFiles = Math.max(this.stats.totalFiles, this.stats.processed);
-					this.stats.currentFile = path;
-					await this.processRemoteFile(path, item);
-				} catch (e) {
-					if (isSessionExpiredError(e)) throw e;
-					console.error(`Failed to pull ${path}`, e);
-					const message = this.getErrorMessage(e);
-					syncDiagnostics.error(
-						message,
-						path,
-						e instanceof GoogleDriveApiError ? e.status : undefined,
-						e instanceof GoogleDriveApiError ? e.reason : undefined
-					);
-					if (this.isNotFound(e)) {
-						this.stateManager.remove(path);
-					} else {
-						this.stats.failed++;
-						this.stats.errors.push({ path, message });
-					}
-				}
-
-				this.updateStatus(this.stats.status);
-				await this.afterWorkItem();
-
-				if (item.mimeType === GOOGLE_FOLDER_MIME_TYPE) {
-					await this.processRemoteTree(item.id, tracker, path, depth + 1, locallyDeletedPaths);
-				}
-			}
-		} catch (error) {
-			console.error(`Failed to scan Drive folder ${folderId}`, error);
-			throw error;
-		} finally {
-			// Pull never needs a completed folder listing again. Releasing it here bounds
-			// memory to the current folder ancestry instead of retaining the whole vault.
-			this.remoteFolderCache.delete(folderId);
+	private remotePath(parent: string, name: string): string {
+		if (!name || name === '.' || name === '..' || /[\\/:\x00-\x1f]/.test(name)) {
+			throw new Error('Drive contains an item with a name that cannot be used as a vault path.');
 		}
+		return parent ? `${parent}/${name}` : name;
 	}
 
-	private async ensureVaultRoot(name: string, createIfMissing = true): Promise<string> {
-		const stateKey = `__VAULT_ROOT__`;
-		const state = this.stateManager.get(stateKey);
-
-		const folders = await this.client.listFolders(this.folderId);
-		let candidates = folders.filter(f => f.name.toLowerCase() === name.toLowerCase());
-		if (candidates.length > 1) {
-			const canonical = await this.mergeDuplicateRemoteFolders(candidates, '');
-			candidates = [canonical];
-		}
-
-		if (!createIfMissing) {
-			const selected = await this.selectPullVaultRoot(name, candidates, state?.driveId);
-			if (!selected) {
-				throw new Error(`Drive vault folder "${name}" was not found with files inside the selected sync folder. Pull stopped before changing local files. Check the selected Google Drive folder and account, then try again. If this is a new empty Drive setup, use Push first.`);
+	private async ensureVaultRoot(name: string, selectedVault?: DriveFile) {
+		const state = this.stateManager;
+		const entry = state.get(ROOT);
+		let root: DriveFile | undefined;
+		let created = false;
+		const parent = this.folderId === 'root' ? (this.actualDriveRoot ||= (await this.client.getFile('root')).id) : this.folderId;
+		if (entry && !entry.pendingCreate) {
+			if (this.selectedRootId && entry.driveId !== this.selectedRootId) {
+				throw new Error('The selected Drive vault does not match this device’s index. Reconnect the correct vault.');
 			}
-
-			await this.saveVaultRootState(selected);
-			return selected.id;
+			root = await this.client.getFile(entry.driveId);
+		} else if (this.selectedRootId) {
+			root = selectedVault?.id === this.selectedRootId ? selectedVault : await this.client.getFile(this.selectedRootId);
+		} else {
+			const folders = await this.client.listFolders(parent);
+			const matches = folders.filter(folder => folder.name.toLowerCase() === name.toLowerCase());
+			if (matches.length > 1) throw new Error('Several Drive folders match this vault. Choose an existing vault explicitly.');
+			if (this.createNewVault && matches.some(folder => folder.id !== entry?.driveId)) {
+				throw new Error('A vault with this name already exists in this folder. Choose Use existing vault instead.');
+			}
+			root = entry?.pendingCreate ? matches.find(folder => folder.id === entry.driveId) : matches[0];
+			if (!root) {
+				root = await this.createFolder(ROOT, name, parent);
+				created = true;
+			}
 		}
-
-		const stateCandidate = candidates.find(folder => folder.id === state?.driveId);
-		if (stateCandidate) return stateCandidate.id;
-
-		const existing = candidates[0];
-		
-		if (existing) {
-			await this.saveVaultRootState(existing);
-			return existing.id;
+		// The stable folder ID is the identity. Local vault names can differ
+		// and are never used to rename an already linked Drive vault.
+		if (root.trashed || root.mimeType !== GOOGLE_FOLDER_MIME_TYPE || !root.parents?.includes(parent)) {
+			throw new Error('The linked vault folder changed. Check your Drive folder and account.');
 		}
-
-		const newFolder = await this.client.createFolder(name, this.folderId);
-		await this.saveVaultRootState(newFolder);
-		return newFolder.id;
+		const protocol = root.properties?.tetherSync;
+		if (protocol && protocol !== '2' || !protocol && entry?.protocol) {
+			throw new Error('Incompatible Drive vault. Check the Tether version on all devices.');
+		}
+		if (!protocol) {
+			if (!created && !entry?.pendingCreate && (this.silent || !await this.confirmAction(this.selectedRootId ? 'This folder is not marked as a Tether vault. Confirm that it contains your vault files and that every device is updated to v2. Link this exact folder?' : 'Update Tether on every device first. Switch this Drive vault to two-way sync?'))) {
+				throw new Error('Update all devices, then run a manual sync to upgrade this vault.');
+			}
+			root = await this.client.patchFile(root.id, { properties: { tetherSync: '2' } });
+		}
+		if (!entry?.protocol || entry.pendingCreate) {
+			state.set(ROOT, { driveId: root.id, lastSyncedMtime: 0, remoteMtime: root.modifiedTime, etag: '', folder: true, protocol: '2', remoteName: root.name });
+			await state.save();
+		} else if (entry.remoteName !== root.name) {
+			state.set(ROOT, { ...entry, remoteName: root.name });
+			await state.save();
+		}
+		return root.id;
 	}
 
-	private async saveVaultRootState(folder: DriveFile) {
-		const stateKey = `__VAULT_ROOT__`;
-		const entry = { driveId: folder.id, lastSyncedMtime: 0, remoteMtime: folder.modifiedTime, etag: '' };
-		this.stateManager.set(stateKey, entry);
-		await this.flushStateIfNeeded(true);
+	private async createFolder(path: string, name: string, parent: string) {
+		const state = this.stateManager;
+		const previous = state.get(path);
+		if (previous && !previous.pendingCreate && !previous.deletedAt) throw new Error(`Missing Drive folder: ${path}. Check access before retrying.`);
+		let reserved = previous?.pendingCreate ? previous.driveId : undefined;
+		if (!reserved && this.client.generateFileId) {
+			reserved = await this.client.generateFileId();
+			state.set(path, { driveId: reserved, folder: true, etag: '', lastSyncedMtime: 0, remoteMtime: '', pendingCreate: true });
+			await state.save();
+		}
+		return this.client.createFolder(name, parent, reserved);
 	}
 
-	private async selectPullVaultRoot(name: string, candidates: DriveFile[], stateDriveId?: string): Promise<DriveFile | undefined> {
-		const stateCandidate = candidates.find(folder => folder.id === stateDriveId);
-		const scoredCandidates = await Promise.all(candidates.map(async (folder) => ({
-			folder,
-			childCount: await this.getImmediateRemoteChildCount(folder.id)
-		})));
-		const nonEmptyCandidates = scoredCandidates.filter(candidate => candidate.childCount > 0);
-
-		const scoredStateCandidate = nonEmptyCandidates.find(candidate => candidate.folder.id === stateDriveId);
-		if (scoredStateCandidate) return scoredStateCandidate.folder;
-
-		if (nonEmptyCandidates.length > 0) {
-			const selected = nonEmptyCandidates.sort((a, b) => {
-				if (b.childCount !== a.childCount) return b.childCount - a.childCount;
-				return new Date(b.folder.modifiedTime).getTime() - new Date(a.folder.modifiedTime).getTime();
-			})[0].folder;
-
-			if (stateCandidate && selected.id !== stateCandidate.id) {
-				new Notice(`Tether switched Pull from an empty "${name}" Drive folder to a matching folder that contains files.`);
-			}
-
-			return selected;
-		}
-
-		if (stateDriveId && !stateCandidate) {
-			const stateChildCount = await this.getImmediateRemoteChildCount(stateDriveId).catch(() => 0);
-			if (stateChildCount > 0) {
-				return {
-					id: stateDriveId,
-					name,
-					mimeType: GOOGLE_FOLDER_MIME_TYPE,
-					modifiedTime: new Date().toISOString()
-				};
-			}
-		}
-
-		return undefined;
-	}
-
-	private async getImmediateRemoteChildCount(folderId: string): Promise<number> {
-		const page = await this.client.listFilesPage(folderId);
-		return page.files.length + (page.nextPageToken ? 1 : 0);
-	}
-
-	private async processRemoteFile(path: string, remoteFile: DriveFile) {
-		if (remoteFile.mimeType === 'application/vnd.google-apps.folder') {
-			await this.ensureLocalPath(path);
-			const state = this.stateManager.get(path);
-			this.stateManager.set(path, {
-				driveId: remoteFile.id,
-				lastSyncedMtime: state ? state.lastSyncedMtime : 0,
-				remoteMtime: remoteFile.modifiedTime,
-				etag: ''
-			});
-			await this.flushStateIfNeeded();
-			return;
-		}
-
-		let state = this.stateManager.get(path);
-		if (state && state.driveId !== remoteFile.id) {
-			state = { ...state, driveId: remoteFile.id };
-			this.stateManager.set(path, state);
-			await this.flushStateIfNeeded();
-		}
-
-		const existsLocal = await this.app.vault.adapter.exists(path);
-		const localStat = existsLocal ? await this.safeStat(path) : null;
-
-		if (localStat?.type === 'file' && await this.shouldDeferActiveLocalFile(path, localStat)) {
-			return;
-		}
-
-		if (!state) {
-			if (existsLocal) {
-				if (this.isConfigPath(path) && localStat) {
-					const remoteTime = new Date(remoteFile.modifiedTime).getTime();
-					if (remoteTime > localStat.mtime) {
-						await this.download(path, remoteFile);
-					} else {
-						// Local is newer. Update state so we don't treat it as a conflict next time.
-						// processLocalPath will handle the upload to remote.
-						this.stateManager.set(path, {
-							driveId: remoteFile.id,
-							lastSyncedMtime: localStat.mtime,
-							remoteMtime: remoteFile.modifiedTime,
-							etag: ''
-						});
-						await this.flushStateIfNeeded();
-					}
-				} else {
-					await this.download(path, remoteFile);
-				}
-			} else {
-				await this.download(path, remoteFile);
-			}
-		} else if (remoteFile.modifiedTime !== state.remoteMtime) {
-			if (localStat && localStat.mtime > state.lastSyncedMtime) {
-				if (this.isConfigPath(path)) {
-					const remoteTime = new Date(remoteFile.modifiedTime).getTime();
-					if (remoteTime > localStat.mtime) {
-						await this.download(path, remoteFile);
-					} else {
-						// Local is newer. We've already verified mtime > lastSyncedMtime.
-						// Update state to match current remote so processLocalPath sees the local change correctly.
-						this.stateManager.set(path, {
-							...state,
-							remoteMtime: remoteFile.modifiedTime
-						});
-						await this.flushStateIfNeeded();
-					}
-				} else {
-					await this.download(path, remoteFile);
-				}
-			} else {
-				await this.download(path, remoteFile);
-			}
-		}
-	}
-
-	private async collectRemoteMirrorItems(folderId: string, parentPath: string = '', depth: number = 0, items: RemoteMirrorItem[] = []): Promise<RemoteMirrorItem[]> {
-		if (depth > 50) throw new Error('Maximum folder depth reached.');
-		this.throwIfStopped();
-
-		const children = await this.listCanonicalRemoteItems(folderId, parentPath);
-		for (const child of children) {
-			this.throwIfStopped();
-			const path = parentPath ? `${parentPath}/${child.name}` : child.name;
-			items.push({ path, file: child });
-
-			if (child.mimeType === GOOGLE_FOLDER_MIME_TYPE && !this.isExcluded(path)) {
-				await this.collectRemoteMirrorItems(child.id, path, depth + 1, items);
-			}
-			await this.afterWorkItem();
-		}
-
-		return items;
-	}
-
-	private prepareRemoteMirrorDeletions(localPathSet: Set<string>, remoteItems: RemoteMirrorItem[]): RemoteMirrorItem[] {
-		this.updateStatus('Checking for deletions...');
-		this.throwIfStopped();
-
-		const localPaths = new Set(Array.from(localPathSet, path => path.toLowerCase()));
-		const comparableRemoteItems = remoteItems.filter(item => !this.isExcluded(item.path));
-		const staleItems = comparableRemoteItems.filter(item => !localPaths.has(item.path.toLowerCase()));
-		if (staleItems.length === 0) return [];
-
-		if (localPathSet.size === 0) {
-			const remoteCount = comparableRemoteItems.length;
-			const msg = `Push paused remote deletions: this device returned no local files or folders, but Drive has ${remoteCount} item${remoteCount === 1 ? '' : 's'}. No remote files were deleted.`;
-			console.error(msg);
-			new Notice(msg);
-			this.stats.failed++;
-			this.stats.errors.push({ path: 'Remote deletions', message: msg });
-			return [];
-		}
-
-		const remoteCount = comparableRemoteItems.length;
-		if (remoteCount > 0 && staleItems.length / remoteCount >= CATASTROPHIC_DELETE_RATIO) {
-			if (!this.shouldProceedWithLargeDeletion('push', staleItems.length, remoteCount)) {
-				const msg = `Push paused remote deletions: would delete ${staleItems.length} of ${remoteCount} remote items (>=${Math.round(CATASTROPHIC_DELETE_RATIO * 100)}%). No remote files were deleted.`;
-				console.error(msg);
-				new Notice(msg);
-				this.stats.failed++;
-				this.stats.errors.push({ path: 'Remote deletions', message: msg });
-				return [];
-			}
-
-			new Notice(`Confirmed large push deletion batch: deleting ${staleItems.length} remote items.`);
-		}
-
-		// Deleting a stale folder also deletes its stale descendants. Keep only the
-		// highest stale path in each branch so Drive receives one request per branch.
-		const stalePaths = new Set(staleItems.map(item => item.path.toLowerCase()));
-		return staleItems
-			.filter(item => {
-				const parts = item.path.toLowerCase().split('/');
-				for (let i = 1; i < parts.length; i++) {
-					if (stalePaths.has(parts.slice(0, i).join('/'))) return false;
-				}
-				return true;
-			})
-			.sort((a, b) => a.path.localeCompare(b.path));
-	}
-
-	private async deleteRemoteMirrorItems(deletionRoots: RemoteMirrorItem[], remoteItems: RemoteMirrorItem[]) {
-		for (const root of deletionRoots) {
-			this.throwIfStopped();
-			const deletedItems = remoteItems.filter(item => this.isSameOrChildPath(item.path.toLowerCase(), root.path.toLowerCase()));
-			const deletedDriveIds = new Set(deletedItems.map(item => item.file.id));
-
-			try {
-				this.updateStatus(`Deleting remote: ${root.path}`);
-				await this.client.deleteFile(root.file.id);
-				this.removeDeletedRemoteState(root.path, deletedDriveIds);
-				await this.flushStateIfNeeded();
-			} catch (e) {
-				if (isSessionExpiredError(e)) throw e;
-				if (this.isNotFound(e)) {
-					this.removeDeletedRemoteState(root.path, deletedDriveIds);
-					await this.flushStateIfNeeded();
-				} else {
-					console.error(`Failed to delete remote ${root.path}`, e);
-					this.stats.failed++;
-					this.stats.errors.push({ path: root.path, message: this.getErrorMessage(e) });
-				}
-			}
-
-			await this.afterWorkItem();
-		}
-	}
-
-	private removeDeletedRemoteState(rootPath: string, deletedDriveIds: Set<string>) {
-		const normalizedRoot = rootPath.toLowerCase();
-		for (const [path, entry] of Object.entries(this.stateManager.state)) {
-			if (path === '__VAULT_ROOT__') continue;
-			const normalizedPath = path.toLowerCase();
-			if (this.isSameOrChildPath(normalizedPath, normalizedRoot) || deletedDriveIds.has(entry.driveId)) {
-				this.stateManager.remove(path);
-			}
-		}
-	}
-
-	private async handleRemoteDeletions(tracker: RemoteScanTracker) {
-		// Only paths left in this set were tracked before the scan and are now absent
-		// from Drive. Materialize and sort candidates only, not the entire state map.
-		const deletionCandidates: [string, SyncEntry][] = [];
-		for (const path of tracker.pendingDeletionPaths) {
-			const entry = this.stateManager.get(path);
-			if (entry) deletionCandidates.push([path, entry]);
-		}
-		deletionCandidates.sort((a, b) => b[0].length - a[0].length);
-		const trackedCount = tracker.trackedCount;
-		if (deletionCandidates.length === 0) return;
-
-		if (tracker.seenCount === 0 || deletionCandidates.length === trackedCount) {
-			const msg = tracker.seenCount === 0
-				? `Pull paused local deletions: the Drive vault root returned no files or folders, but this device has ${trackedCount} tracked local item${trackedCount === 1 ? '' : 's'}. No local files were deleted. Check the selected Google Drive folder/account before pulling again.`
-				: `Pull paused local deletions: every tracked local item is missing from Drive (${trackedCount}/${trackedCount}). No local files were deleted. Check the selected Google Drive folder/account before pulling again.`;
-			console.error(msg);
-			new Notice(msg);
-			this.stats.failed++;
-			this.stats.errors.push({ path: 'Local deletions', message: msg });
-			return;
-		}
-
-		// Safeguard: abort if deleting too many local files at once
-		if (trackedCount > 0 && deletionCandidates.length / trackedCount >= CATASTROPHIC_DELETE_RATIO) {
-			if (!this.shouldProceedWithLargeDeletion('pull', deletionCandidates.length, trackedCount)) {
-				const msg = `Pull paused local deletions: would delete ${deletionCandidates.length} of ${trackedCount} local files (>=${Math.round(CATASTROPHIC_DELETE_RATIO * 100)}%). No local files were deleted.`;
-				console.error(msg);
-				new Notice(msg);
-				this.stats.failed++;
-				this.stats.errors.push({ path: 'Local deletions', message: msg });
-				return;
-			}
-
-			new Notice(`Confirmed large pull deletion batch: deleting ${deletionCandidates.length} local files.`);
-		}
-
-		for (const [path, entry] of deletionCandidates) {
-			this.throwIfStopped();
-			try {
-				if (await this.app.vault.adapter.exists(path)) {
-					this.updateStatus(`Deleting local: ${path}`);
-					const stat = await this.safeStat(path);
-					if (stat?.type === 'file' && this.isOpenFilePath(path)) {
-						this.addDeferredFile(path, 'open in Obsidian');
-						continue;
-					}
-
-					if (stat?.type === 'file' && stat.mtime > entry.lastSyncedMtime) {
-						if (await this.shouldDeferActiveLocalFile(path, stat)) {
-							this.stateManager.remove(path);
-							continue;
-						}
-
-						this.stateManager.remove(path);
-						continue;
-					}
-					if (stat?.type === 'folder') {
-						if (await this.hasUnsyncedLocalDescendant(path)) {
-							this.stateManager.remove(path);
-							continue;
-						}
-
-						// Use rmdir for folders. Recursive: false because we handle children individually
-						// due to the sorted loop.
-						await this.app.vault.adapter.rmdir(path, false).catch(async () => {
-							// If rmdir fails because it's not empty (shouldn't happen with our sorting, 
-							// but safety first), try recursive if it's not a critical folder.
-							if (!this.isConfigPath(path)) {
-								await this.app.vault.adapter.rmdir(path, true);
-							}
-						});
-					} else {
-						await this.app.vault.adapter.remove(path);
-					}
-				}
-				this.stateManager.remove(path);
-				await this.flushStateIfNeeded();
-			} catch (e) {
-				console.error(`Failed to delete local ${path}`, e);
-				this.stats.failed++;
-				this.stats.errors.push({ path, message: this.getErrorMessage(e) });
-			}
-
-			await this.afterWorkItem();
-		}
-	}
-
-	private async download(path: string, remoteFile: DriveFile) {
+	private async download(path: string, remoteFile: DriveFile, expectedLocal: Stat | null = null) {
 		const parts = path.split('/');
 		if (parts.length > 1) {
 			const folderPath = parts.slice(0, -1).join('/');
 			await this.ensureLocalPath(folderPath);
 		}
 
-		const downloaded = await this.downloadAndWrite(path, remoteFile);
+		const downloaded = await this.downloadAndWrite(path, remoteFile, expectedLocal);
 		if (!downloaded) return;
 		const stat = await this.safeStat(path);
 		
-		this.stateManager.set(path, {
-			driveId: remoteFile.id,
-			lastSyncedMtime: stat ? stat.mtime : Date.now(),
-			remoteMtime: remoteFile.modifiedTime,
-			etag: ''
-		});
+		if (stat) await this.recordAgreement(path, remoteFile, stat);
 		const remoteSize = this.getRemoteFileSize(remoteFile);
 		const wasChunked = Platform.isMobileApp && remoteSize !== null && remoteSize > MOBILE_CHUNKED_DOWNLOAD_BYTES;
 		await this.flushStateIfNeeded(wasChunked);
 		this.stats.detail = '';
 	}
 
-	private async downloadAndWrite(path: string, remoteFile: DriveFile): Promise<boolean> {
+	private async downloadAndWrite(path: string, remoteFile: DriveFile, expectedLocal: Stat | null = null): Promise<boolean> {
 		const remoteSize = this.getRemoteFileSize(remoteFile);
-		if (Platform.isMobileApp && remoteSize !== null && remoteSize > MOBILE_CHUNKED_DOWNLOAD_BYTES) {
-			if (typeof this.app.vault.adapter.appendBinary !== 'function') {
-				const reason = `large mobile download (${this.formatBytes(remoteSize)}); update Obsidian to download it safely in chunks`;
-				this.addDeferredFile(path, reason);
-				syncDiagnostics.warn(`Deferred ${reason}`, path);
-				return false;
-			}
-
-			await this.downloadLargeMobileFile(path, remoteFile.id, remoteSize);
-			return true;
+		const adapter = this.app.vault.adapter;
+		const backupPath = `${path}.tether-backup`;
+		const tempPath = `${path}${PARTIAL_DOWNLOAD_SUFFIX}`;
+		if (!remoteFile.sha256Checksum) {
+			this.addDeferredFile(path, 'Drive did not provide a checksum for this file.');
+			return false;
 		}
+		if (await adapter.exists(backupPath)) {
+			throw new Error(`A previous download left a backup at "${backupPath}". Restore or move it before retrying.`);
+		}
+		const chunked = remoteSize !== null && remoteSize > MOBILE_CHUNKED_DOWNLOAD_BYTES && typeof adapter.appendBinary === 'function';
+		if (remoteSize === null) {
+			this.addDeferredFile(path, 'Drive did not provide a file size. Retry sync.');
+			return false;
+		}
+		return this.stage(path, remoteFile, expectedLocal, async () => {
+			if (chunked) {
+				return this.downloadLargeMobileFile(path, remoteFile, remoteSize);
+			}
+			this.updateStatus('Syncing', { currentFile: path, transfer: { direction: 'download', path, transferred: 0, total: remoteSize || 0 } });
+			const content = await this.client.downloadFile(remoteFile.id);
+			if (remoteSize !== null && remoteSize !== content.byteLength) {
+				throw new Error('Drive returned a different file size than expected.');
+			}
+			if (digest(content) !== remoteFile.sha256Checksum) {
+				throw new Error('The downloaded file failed checksum verification.');
+			}
+			await adapter.writeBinary(tempPath, content);
+		}, chunked);
+	}
 
-		// Keep the binary buffer in this small async frame so it becomes collectible before
-		// stat calls or a potentially large state serialization run on memory-limited devices.
-		const content = await this.client.downloadFile(remoteFile.id);
-		await this.app.vault.adapter.writeBinary(path, content);
+	private async stage(path: string, remote: DriveFile, expected: Stat | null, write: () => Promise<void>, retainPartial = false) {
+		const adapter = this.app.vault.adapter;
+		const temp = path + PARTIAL_DOWNLOAD_SUFFIX;
+		const marker = temp + '.json';
+		let promoted = false;
+		try {
+			if (!retainPartial && await adapter.exists(marker)) await adapter.remove(marker);
+			await write();
+			promoted = await this.promote(path, remote, expected);
+			return promoted;
+		} finally {
+			if (!promoted && !retainPartial && await adapter.exists(temp)) await adapter.remove(temp);
+			if ((promoted || !retainPartial) && await adapter.exists(marker)) await adapter.remove(marker);
+		}
+	}
+
+	private async promote(path: string, remoteFile: DriveFile, expectedLocal: Stat | null) {
+		const tempPath = path + PARTIAL_DOWNLOAD_SUFFIX;
+		const current = await this.client.getFile(remoteFile.id);
+		this.throwIfStopped();
+		if (current.trashed || !this.sameDriveRevision(remoteFile, current) || (expectedLocal && this.isOpenFilePath(path)) ||
+			!this.sameLocalFile(expectedLocal, await this.safeStat(path))) {
+			this.addDeferredFile(path, 'File changed during download. Retry to compare both copies.');
+			return false;
+		}
+		this.applyingRemotePaths.add(path);
+		try {
+			await this.replaceWithCompletedDownload(tempPath, path, expectedLocal !== null);
+		} finally {
+			this.applyingRemotePaths.delete(path);
+		}
 		return true;
+	}
+
+	private sameLocalFile(expected: Stat | null, current: Stat | null): boolean {
+		if (!expected || !current) return expected === current;
+		return expected.type === current.type && expected.mtime === current.mtime &&
+			expected.ctime === current.ctime && expected.size === current.size;
 	}
 
 	private getRemoteFileSize(remoteFile: DriveFile): number | null {
@@ -1398,20 +1888,46 @@ export class SyncEngine {
 		return Number.isFinite(size) && size >= 0 ? size : null;
 	}
 
-	private async downloadLargeMobileFile(path: string, driveId: string, totalBytes: number) {
+	private async downloadLargeMobileFile(path: string, remoteFile: DriveFile, totalBytes: number) {
 		const tempPath = `${path}${PARTIAL_DOWNLOAD_SUFFIX}`;
-		if (await this.app.vault.adapter.exists(tempPath)) {
-			await this.app.vault.adapter.remove(tempPath);
-		}
-
-		syncDiagnostics.info(`Chunked mobile download started (${this.formatBytes(totalBytes)})`, path);
+		const adapter = this.app.vault.adapter;
+		const marker = tempPath + '.json';
+		const identity = JSON.stringify({ id: remoteFile.id, revision: this.revision(remoteFile), size: totalBytes, hash: remoteFile.sha256Checksum });
 		let offset = 0;
-		let firstChunk = true;
+		let checksum = sha256.create();
+		// Re-hash saved bytes before resuming. If the adapter does not support
+		// bounded reads of a partial file, restart the download rather than
+		// allocating the whole partial in memory.
+		if (await adapter.exists(tempPath) && await adapter.exists(marker)) {
+			try {
+				const partial = await adapter.stat(tempPath);
+				if (partial?.type === 'file' && partial.size <= totalBytes &&
+					(partial.size === totalBytes || partial.size % MOBILE_DOWNLOAD_CHUNK_BYTES === 0) &&
+					await adapter.read(marker) === identity) {
+					const source = await openRangeSource(adapter, tempPath, partial.size);
+					if (source) for (let start = 0; start < partial.size; start += 1024 * 1024) {
+						this.throwIfStopped();
+						checksum.update(new Uint8Array(await source.read(start, Math.min(start + 1024 * 1024, partial.size))));
+						await new Promise(resolve => window.setTimeout(resolve, 0));
+					}
+					if (source) offset = partial.size;
+				}
+			} catch (error) {
+				if (error instanceof SyncStoppedError) throw error;
+				checksum = sha256.create();
+			}
+		}
+		if (!offset) {
+			if (await adapter.exists(tempPath)) await adapter.remove(tempPath);
+			await adapter.write(marker, identity);
+		}
+		syncDiagnostics.info(`Chunked download starting at ${this.formatBytes(offset)} of ${this.formatBytes(totalBytes)}`, path);
+		let firstChunk = offset === 0;
 
 		while (offset < totalBytes) {
 			this.throwIfStopped();
 			const end = Math.min(totalBytes - 1, offset + MOBILE_DOWNLOAD_CHUNK_BYTES - 1);
-			const bytesWritten = await this.downloadAndWriteChunk(tempPath, driveId, offset, end, firstChunk);
+			const bytesWritten = await this.downloadAndWriteChunk(tempPath, remoteFile.id, offset, end, firstChunk, checksum);
 			offset += bytesWritten;
 			firstChunk = false;
 
@@ -1419,7 +1935,7 @@ export class SyncEngine {
 			const pct = Math.min(100, Math.round((offset / totalBytes) * 100));
 			this.updateStatus(
 				`Pulling ${this.stats.processed}/${this.stats.totalFiles} · ${fileName} ${pct}%`,
-				{ currentFile: path, detail: `Downloading ${this.formatBytes(offset)} / ${this.formatBytes(totalBytes)} in low-memory chunks` }
+				{ currentFile: path, detail: `Downloading ${this.formatBytes(offset)} / ${this.formatBytes(totalBytes)} in low-memory chunks`, transfer: { direction: 'download', path, transferred: offset, total: totalBytes } }
 			);
 
 			// Give the WebView a frame to release the completed response before requesting
@@ -1427,11 +1943,15 @@ export class SyncEngine {
 			await new Promise<void>(resolve => window.setTimeout(resolve, MOBILE_WORK_YIELD_MS));
 		}
 
-		await this.replaceWithCompletedDownload(tempPath, path);
-		syncDiagnostics.info(`Chunked mobile download completed (${this.formatBytes(totalBytes)})`, path);
+		if (bytesToHex(checksum.digest()) !== remoteFile.sha256Checksum) {
+			if (await adapter.exists(tempPath)) await adapter.remove(tempPath);
+			if (await adapter.exists(marker)) await adapter.remove(marker);
+			throw new Error('The downloaded file failed checksum verification.');
+		}
+		syncDiagnostics.info(`Chunked mobile download verified (${this.formatBytes(totalBytes)})`, path);
 	}
 
-	private async downloadAndWriteChunk(tempPath: string, driveId: string, start: number, end: number, firstChunk: boolean): Promise<number> {
+	private async downloadAndWriteChunk(tempPath: string, driveId: string, start: number, end: number, firstChunk: boolean, checksum: ReturnType<typeof sha256.create>): Promise<number> {
 		const expectedBytes = end - start + 1;
 		const chunk = await this.client.downloadFileRange(driveId, start, end);
 
@@ -1441,6 +1961,7 @@ export class SyncEngine {
 		if (chunk.content.byteLength !== expectedBytes) {
 			throw new Error(`Drive returned ${chunk.content.byteLength} bytes for a ${expectedBytes}-byte download range.`);
 		}
+		checksum.update(new Uint8Array(chunk.content));
 
 		if (firstChunk) {
 			await this.app.vault.adapter.writeBinary(tempPath, chunk.content);
@@ -1450,21 +1971,17 @@ export class SyncEngine {
 		return chunk.content.byteLength;
 	}
 
-	private async replaceWithCompletedDownload(tempPath: string, path: string) {
+	private async replaceWithCompletedDownload(tempPath: string, path: string, replacing: boolean) {
+		const adapter = this.app.vault.adapter;
+		const backupPath = `${path}.tether-backup`;
+		if (replacing) await adapter.rename(path, backupPath);
 		try {
-			await this.app.vault.adapter.rename(tempPath, path);
-			return;
+			await adapter.rename(tempPath, path);
 		} catch (error) {
-			const tempExists = await this.app.vault.adapter.exists(tempPath);
-			const destinationExists = await this.app.vault.adapter.exists(path);
-			if (!tempExists && destinationExists) return;
-			if (!tempExists || !destinationExists) throw error;
+			if (replacing && !(await adapter.exists(path))) await adapter.rename(backupPath, path);
+			throw error;
 		}
-
-		// Some adapters do not replace an existing destination during rename. The old
-		// file remains intact until the complete temporary download is ready.
-		await this.app.vault.adapter.remove(path);
-		await this.app.vault.adapter.rename(tempPath, path);
+		if (replacing) await adapter.remove(backupPath);
 	}
 
 	private async ensureLocalPath(path: string) {
@@ -1479,94 +1996,40 @@ export class SyncEngine {
 			await this.app.vault.adapter.mkdir(path);
 		} catch (e) {
 			const msg = this.getErrorMessage(e).toLowerCase();
-			if (!msg.includes('already exists')) {
+			if (!msg.includes('already exists') && !await this.app.vault.adapter.exists(path)) {
 				throw e;
 			}
 		}
 	}
 
-	private async hasUnsyncedLocalDescendant(folderPath: string): Promise<boolean> {
-		const descendants = await this.listAllLocalItems(folderPath);
-
-		for (const path of descendants) {
-			const stat = await this.safeStat(path);
-			if (!stat || stat.type !== 'file') continue;
-
-			const state = this.stateManager.get(path);
-			if (!state || stat.mtime > state.lastSyncedMtime) {
-				await this.shouldDeferActiveLocalFile(path, stat);
-				return true;
-			}
-		}
-
-		return false;
-	}
-
-	private async shouldDeferActiveLocalFile(path: string, stat?: Stat | null): Promise<boolean> {
-		const localStat = stat ?? await this.safeStat(path);
-		if (!localStat || localStat.type !== 'file') return false;
-
-		const graceMs = this.getLocalEditGraceMs(path);
-		const ageMs = Date.now() - localStat.mtime;
-		if (ageMs < graceMs) {
-			const reason = this.isOpenFilePath(path) ? 'open and recently edited' : 'recent local edit';
-			this.addDeferredFile(path, reason);
-			return true;
-		}
-
-		return false;
-	}
-
-	private async readStableLocalFile(path: string, stat: Stat): Promise<{ content: ArrayBuffer, stat: Stat } | null> {
-		let content: ArrayBuffer;
+	private async readStableLocalFile(path: string, stat: Stat): Promise<LocalFile | null> {
+		let local;
 		try {
-			content = await this.app.vault.adapter.readBinary(path);
+			local = await localContent(this.app.vault.adapter, path, stat, () => this.throwIfStopped());
 		} catch (error) {
-			if (this.isENOENT(error)) {
-				syncDiagnostics.warn(`Skipped missing file during read: ${path}`, path);
-				return null;
-			}
-			throw error;
-		}
-
-		const latestStat = await this.safeStat(path);
-
-		if (!latestStat || latestStat.type !== 'file') {
-			this.addDeferredFile(path, 'changed while syncing');
+			if (!(error instanceof RangeError)) throw error;
+			this.addDeferredFile(path, 'This device could not allocate memory for the file. Free memory and retry sync.');
 			return null;
 		}
-
-		if (latestStat.mtime !== stat.mtime || latestStat.size !== stat.size) {
-			this.addDeferredFile(path, 'changed while syncing');
+		if (!this.sameLocalFile(stat, await this.safeStat(path))) {
+			this.addDeferredFile(path, 'File changed while reading. Tether will retry.');
 			return null;
 		}
-
-		return { content, stat: latestStat };
+		return { ...local, stat };
 	}
 
 	private async deferIfChangedAfterUpload(path: string, syncedStat: Stat) {
 		const latestStat = await this.safeStat(path);
-		if (!latestStat || latestStat.type !== 'file') return;
-
-		if (latestStat.mtime !== syncedStat.mtime || latestStat.size !== syncedStat.size) {
+		if (!this.sameLocalFile(syncedStat, latestStat)) {
 			this.addDeferredFile(path, 'changed while syncing');
 		}
 	}
 
-	private addDeferredFile(path: string, reason: string) {
-		if (this.stats.deferred.some(item => item.path === path)) return;
-		this.stats.deferred.push({ path, reason });
-	}
-
-	private getLocalEditGraceMs(path: string): number {
-		return this.isDrawingPath(path) ? DRAWING_LOCAL_EDIT_GRACE_MS : RECENT_LOCAL_EDIT_GRACE_MS;
-	}
-
-	private isDrawingPath(path: string): boolean {
-		const normalized = path.toLowerCase();
-		return normalized.endsWith('.drawing') ||
-			   normalized.startsWith('assets/ink/') ||
-			   normalized.includes('/ink/');
+	private addDeferredFile(path: string, reason: string, action?: 'close-note') {
+		if (this.blocked.has(path)) return;
+		this.blocked.add(path);
+		this.stats.deferred.push(action ? { path, reason, action } : { path, reason });
+		if (this.stateManager.get(path)?.preserved?.length) this.refreshConflicts();
 	}
 
 	private getMimeType(extension: string): string {

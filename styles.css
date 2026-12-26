@@ -129,56 +129,26 @@
 	color: var(--text-muted);
 }
 
-.sync-conflict-list {
-	margin-top: 10px;
+.tether-settings-header {
+	margin: 0 0 20px;
+	padding: 0;
+	text-align: start;
 }
 
-.conflict-item {
-	background-color: var(--background-secondary-alt);
-	border-left: 3px solid var(--text-warning);
-	padding: 8px;
-	margin-bottom: 8px;
-	border-radius: 4px;
-	display: flex;
-	justify-content: space-between;
-	align-items: center;
+.tether-settings-header > h2.tether-settings-title {
+	margin: 0 0 4px;
+	padding: 0;
+	text-indent: 0;
+	text-align: start;
 }
 
-.conflict-info {
-	flex-grow: 1;
+.tether-settings-header > .tether-author-credit {
 	font-size: 0.85em;
-	overflow: hidden;
-}
-
-.conflict-info b {
-	display: block;
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
-}
-
-.conflict-info p {
-	margin: 2px 0 0;
 	color: var(--text-muted);
-	font-size: 0.9em;
-}
-
-.conflict-open-btn {
-	margin-left: 10px;
-	flex-shrink: 0;
-}
-
-.tether-author-credit {
-	font-size: 0.85em;
-	opacity: 0.6;
-	margin-top: -10px;
-	margin-bottom: 20px;
-}
-
-.conflict-original-path {
-	font-style: italic;
-	font-size: 0.8em;
-	opacity: 0.7;
+	margin: 0;
+	padding: 0;
+	text-indent: 0;
+	text-align: start;
 }
 
 .gdrive-folder-error-message {
@@ -197,3 +167,210 @@
 .gdrive-folder-error-steps li {
 	margin-bottom: 8px;
 }
+
+/* Tether v2: understated status, native theme colours and adaptive layout. */
+.gdrive-sync-ribbon-icon { color: var(--icon-color); }
+.gdrive-sync-view { padding: 14px; }
+.tether-status-card { padding: 16px; border: 1px solid var(--background-modifier-border); border-radius: 12px; background: var(--background-secondary); margin: 0 0 14px; }
+.tether-status-card h4 { margin: 0 0 6px; font-size: 1.1em; }
+.tether-muted { color: var(--text-muted); font-size: var(--font-ui-small); margin: 5px 0; overflow-wrap: anywhere; }
+.tether-progress { width: 100%; height: 8px; margin-top: 12px; accent-color: var(--interactive-accent); }
+.tether-details { border-top: 1px solid var(--background-modifier-border); padding-top: 12px; }
+.tether-details summary { cursor: pointer; color: var(--text-muted); margin-bottom: 12px; }
+.sync-action-row { grid-template-columns: 1fr; gap: 8px; }
+.sync-action-row button { min-height: 32px; }
+.tether-picker-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0; }
+.gdrive-folder-path { overflow-wrap: anywhere; color: var(--text-muted); }
+
+/* The review shares one scroller with Obsidian. Leave room to scroll the
+   final action above the floating phone toolbar and the gesture area. */
+.view-content.tether-conflict-workspace {
+	container-type: inline-size;
+	padding: clamp(16px, 3vw, 32px);
+	overflow: auto;
+	overflow-wrap: anywhere;
+}
+.tether-review { max-width: 900px; margin: 0 auto; }
+.is-mobile .tether-review { padding-bottom: calc(104px + env(safe-area-inset-bottom, 0px)); }
+.tether-review [hidden] { display: none; }
+.tether-review-header, .tether-review-source {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+}
+.tether-review-filename { min-width: 0; }
+.tether-review h2 { font-size: 1.32em; margin: 0; line-height: 1.28; }
+.tether-review h3 { font-size: 1em; margin: 0; }
+.tether-review-status { color: var(--text-muted); font-size: var(--font-ui-small); margin: 8px 0 0; }
+.tether-review-picker {
+	display: flex;
+	position: relative;
+	align-items: center;
+	gap: 10px;
+	flex-shrink: 0;
+	min-height: 44px;
+	padding: 0 10px;
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+}
+.tether-review-picker::after {
+	content: "";
+	width: 6px;
+	height: 6px;
+	border: solid currentColor;
+	border-width: 0 1.5px 1.5px 0;
+	transform: translateY(-2px) rotate(45deg);
+}
+.tether-review-picker select {
+	position: absolute;
+	inset: 0;
+	opacity: 0;
+	width: 100%;
+	height: 100%;
+	cursor: pointer;
+}
+.tether-review-picker:focus-within, .tether-review button:focus-visible { outline: 2px solid var(--interactive-accent); }
+.tether-review-panel { margin-top: 16px; }
+.tether-review button {
+	min-height: 42px;
+	height: auto;
+	max-width: 100%;
+	padding: 6px 10px;
+	font-size: var(--font-ui-small);
+	font-weight: 550;
+	border-radius: 8px;
+	white-space: normal;
+	box-shadow: none;
+}
+.tether-review-tabs { display: grid; grid-template-columns: repeat(3, 1fr); padding: 3px; border-radius: 10px; background: var(--background-secondary); }
+.tether-review-tabs button, .tether-review-source button {
+	background: transparent;
+	color: var(--text-muted);
+	padding-inline: 4px;
+}
+.tether-review-tabs button[aria-pressed="true"] { background: var(--background-modifier-hover); color: var(--text-normal); }
+.tether-review-tabs button:hover, .tether-review-source button:hover { color: var(--text-normal); }
+.tether-review-copies, .tether-review-choices {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 20px;
+	margin-top: 16px;
+}
+/* Native Obsidian surfaces, one simple highlight per changed section. */
+.tether-review-copy { min-width: 0; align-self: start; }
+.tether-review-device { --tether-note-background: var(--background-secondary); }
+.tether-review-drive { --tether-note-background: color-mix(in srgb, var(--interactive-accent) 9%, var(--background-secondary)); }
+.tether-review-comparison-hint { color: var(--text-muted); font-size: var(--font-ui-small); line-height: 1.45; margin: 10px 0 0; }
+.tether-review-change, .tether-review-full-note {
+ margin-top: 8px;
+ padding: 10px 12px;
+ border-radius: 6px;
+ background: var(--background-secondary);
+ background: var(--tether-note-background, var(--background-secondary));
+}
+.tether-review-change.is-absent { background: transparent; border: 1px solid var(--background-modifier-border); }
+.tether-review-change-label { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; margin-bottom: 5px; font-size: var(--font-ui-smaller, 12px); color: var(--text-muted); white-space: normal; }
+.tether-review-change-label strong { font-weight: 600; }
+.tether-review-change-content, .tether-review-full-note { white-space: pre-wrap; overflow-wrap: anywhere; word-break: normal; user-select: text; -webkit-user-select: text; }
+.tether-review-change.is-absent .tether-review-change-content, .tether-review-empty { color: var(--text-muted); }
+.tether-review-resolution { border-top: 1px solid var(--background-modifier-border); margin-top: 18px; padding-top: 16px; }
+.tether-review-resolution .tether-muted { margin: 6px 0 12px; }
+
+.tether-review-source button { min-width: 48px; text-decoration: underline; text-underline-offset: 3px; }
+.tether-review-text {
+	user-select: text;
+	-webkit-user-select: text;
+	white-space: pre-wrap;
+	color: var(--text-normal);
+	font-size: 0.94em;
+	line-height: 1.55;
+}
+.tether-review-choices { margin-top: 0; }
+.tether-review .tether-review-action { width: 100%; background: var(--interactive-normal); color: var(--text-normal); border: 1px solid var(--background-modifier-border); }
+.tether-review .tether-review-action:enabled:hover { background: var(--interactive-hover); }
+.tether-review .tether-review-action:disabled { opacity: .6; }
+.tether-review-editor { margin: 16px auto; max-width: 680px; }
+.tether-review-editor textarea {
+	display: block;
+	box-sizing: border-box;
+	width: 100%;
+	min-height: 240px;
+	height: 44vh;
+	background: var(--background-secondary);
+	border: 1px solid var(--background-modifier-border);
+	margin: 12px 0;
+	border-radius: 8px;
+	font: inherit;
+	font-size: max(16px, 1em);
+	line-height: 1.55;
+	padding: 12px;
+	resize: vertical;
+}
+.tether-review-panel > a { display: inline-block; padding: 8px 0; margin-bottom: 12px; }
+@container (max-width: 620px) {
+	.tether-review-copies { grid-template-columns: 1fr; gap: 16px; margin-top: 8px; }
+	.tether-review-copy + .tether-review-copy { border-top: 1px solid var(--background-modifier-border); padding-top: 12px; }
+	.tether-review-choices { gap: 8px; }
+	.tether-review button { padding-inline: 4px; min-height: 44px; }
+}
+
+.tether-account-details { border-top: 1px solid var(--background-modifier-border); margin-top: 16px; padding: 12px 0; }
+.tether-account-details summary { color: var(--text-muted); cursor: pointer; margin-bottom: 12px; }
+
+.gdrive-sync-view, .tether-conflict-workspace { box-sizing: border-box; width: 100%; max-width: 100%; min-width: 0; }
+.gdrive-sync-view .tether-status-card { max-width: 100%; min-width: 0; box-sizing: border-box; }
+.tether-status-card p, .current-file-text, .sync-detail-text { overflow-wrap: anywhere; white-space: normal; }
+.gdrive-sync-view button { white-space: normal; max-width: 100%; height: auto; }
+.tether-progress { appearance: none; border: 0; background-color: var(--background-modifier-border); border-radius: 999px; overflow: hidden; }
+.tether-progress::-webkit-progress-bar { background-color: var(--background-modifier-border); border-radius: 999px; }
+.tether-progress::-webkit-progress-value { background: var(--interactive-accent); border-radius: 999px; }
+
+.tether-folder-search-bar { margin: 12px 0 4px; }
+.tether-folder-search { width: 100%; min-width: 0; box-sizing: border-box; height: 36px; padding: 7px 10px; border-radius: 8px; }
+.tether-folder-search-count { display: block; color: var(--text-muted); margin-top: 6px; }
+.tether-folder-search-count:empty { display: none; }
+.gdrive-folder-list [hidden] { display: none !important; }
+
+/* A glanceable dashboard: status, connection, overall progress and file transfer are distinct. */
+.tether-dashboard-heading { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin:0 0 12px; }
+.tether-dashboard-heading h3 { margin:0; }
+.tether-auto-pill { font-size:11px; color:var(--text-muted); background:var(--background-secondary); padding:4px 8px; border-radius:999px; white-space:nowrap; }
+.tether-auto-pill.is-paused { color:var(--text-warning); }
+.tether-status-overview { padding: 0; margin: 0 0 16px; }
+.tether-status-overview > p { margin: 5px 0 0; }
+.tether-status-heading { display:flex; align-items:center; gap:8px; }
+.tether-status-heading h4 { font-size:1.05em; margin:0; }
+.tether-dashboard-card { padding:12px; margin:0 0 10px; background:var(--background-secondary); border:1px solid var(--background-modifier-border); border-radius:10px; min-width:0; }
+.tether-info-row { display:flex; justify-content:space-between; align-items:baseline; gap:12px; }
+.tether-info-row + .tether-info-row { border-top:1px solid var(--background-modifier-border); padding-top:9px; margin-top:9px; }
+.tether-info-label, .tether-card-label { font-size:11px; color:var(--text-muted); font-weight:500; }
+.tether-info-row strong { min-width:0; text-align:right; overflow-wrap:anywhere; font-size:12px; }
+.tether-progress-heading, .tether-transfer-size { display:flex; align-items:baseline; justify-content:space-between; gap:8px; }
+.tether-percent { color:var(--text-accent); font-size:14px; font-variant-numeric:tabular-nums; }
+.tether-progress-count { margin:8px 0 0; font-size:23px; font-weight:650; line-height:1.15; font-variant-numeric:tabular-nums; }
+.tether-progress-caption { margin:2px 0 8px; font-size:11px; }
+.tether-progress-card .tether-progress { display:block; margin:8px 0 0; }
+.tether-current-name { display:block; margin:5px 0 7px; overflow-wrap:anywhere; font-size:14px; }
+.tether-transfer-size { font-size:11px; color:var(--text-muted); font-variant-numeric:tabular-nums; }
+.tether-current-card .tether-progress { display:block; height:5px; margin-top:8px; }
+.tether-dashboard-metrics { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; margin-bottom:12px; }
+.tether-dashboard-metric { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:9px 11px; border:1px solid var(--background-modifier-border); border-radius:8px; }
+.tether-dashboard-metric strong { font-variant-numeric:tabular-nums; }
+.tether-dashboard-metric.has-items strong { color:var(--text-warning); }
+
+/* Keep settings headings and cards on a consistent vertical rhythm. */
+.gdrive-setup-step + .gdrive-setup-step { margin-top: 20px; }
+.gdrive-setup-step > h3 { margin: 0 0 10px; padding: 0; text-indent: 0; text-align: start; }
+.gdrive-setup-step > .tether-vault-note { margin: 9px 0 0; }
+
+.tether-active-files-header { display:flex; align-items:baseline; justify-content:space-between; gap:8px; margin:0 0 8px; }
+.tether-worker-reason { margin:0 0 8px; font-size:11px; }
+
+/* Conflict file tabs use the same simple, selectable, native Obsidian surfaces. */
+.view-content.tether-conflict-file { padding: clamp(16px,3vw,32px); overflow: auto; }
+.tether-conflict-file h3 { margin: 0 0 8px; overflow-wrap: anywhere; }
+.tether-preview-path { overflow-wrap: anywhere; }
+.tether-preview-content { margin-top: 16px; }
+.tether-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; padding: 12px; border-radius: 6px; background: var(--background-secondary); color: var(--text-normal); font-family: var(--font-monospace); font-size: var(--font-text-size-smaller, 14px); line-height: 1.55; user-select: text; -webkit-user-select: text; }
+.is-mobile .tether-preview-content { padding-bottom: calc(104px + env(safe-area-inset-bottom,0px)); }

@@ -7,7 +7,7 @@
 	<title>Tether Google Cloud Setup</title>
 	<meta name="description" content="Set up your own Google Cloud OAuth client for Tether in Personal mode.">
 	<link rel="icon" href="assets/tether-google-cloud-logo.png">
-	<link rel="stylesheet" href="assets/site.css?v=1.0.19">
+	<link rel="stylesheet" href="assets/site.css?v=2">
 </head>
 <body>
 	<header class="site-header">
@@ -25,10 +25,9 @@
 	<main>
 		<section class="section">
 			<div class="section-header">
-				<p class="eyebrow">Google Auth Platform</p>
 				<h1>Set up Tether with Google</h1>
-				<p class="lead">Use Personal mode to sync with your own Google account. Google skips app verification, the unverified-app warning, and the seven-day Testing token limit for this setup.</p>
-				<a class="button" href="https://console.cloud.google.com/auth/overview/personal">Open Google Personal mode setup</a>
+				<p class="lead">Create a Personal mode project with the Google account you use for Drive. Personal mode skips app verification, the unverified-app warning, and the seven-day Testing token limit.</p>
+				<a class="button" href="https://console.cloud.google.com/auth/overview/personal">Open Google Cloud setup</a>
 			</div>
 
 			<div class="code-list">
@@ -39,16 +38,16 @@
 		<section class="section tight">
 			<div class="grid">
 				<article class="card accent">
-					<h3>1. Create your OAuth client</h3>
-					<p>Sign in with the Google account you use for Drive. Create or select a Personal mode project, choose Web application, and add the redirect URI above. Save the Client ID and Client Secret before closing the dialog.</p>
+					<h2>Create an OAuth client</h2>
+					<p>In your Personal mode project, create a Web application client and add the redirect URI above. Save the Client ID and Client Secret.</p>
 				</article>
 				<article class="card teal">
-					<h3>2. Enable Google Drive</h3>
-					<p>In the same project, open APIs &amp; Services → Library. Search for Google Drive API and select Enable.</p>
+					<h2>Enable the Drive API</h2>
+					<p>In the same project, open the Library under APIs &amp; Services. Find Google Drive API and select Enable.</p>
 				</article>
 				<article class="card gold">
-					<h3>3. Connect Tether</h3>
-					<p>Paste your credentials into Tether settings and select Continue. Select Open Login Page, sign in with the same Google account, and grant the Drive permissions. Copy the full URL from the callback page, paste it into Authorization URL, and select Verify Login. Then select your sync folder.</p>
+					<h2>Connect Tether</h2>
+					<p>In Obsidian, paste your Client ID and Client Secret into Tether settings and select Continue. Select Open Login Page, sign in, and allow Drive access. Copy the full URL Google sends you back to. Paste it into Authorization URL, select Verify Login, then choose whether to create a new vault or connect an existing one.</p>
 				</article>
 			</div>
 		</section>
@@ -62,18 +61,20 @@
 
 		<section class="section tight">
 			<div class="section-header">
-				<h2>Sync Direction</h2>
-				<p>After a user selects a folder, Tether starts with a push from the local vault. Each time Obsidian opens, startup sync pulls Google Drive changes so stale devices catch up. After a plugin update, Tether pulls again before interval pushes resume. The interval timer pushes local edits back to Drive.</p>
+				<h2>First sync</h2>
+				<p>On a new device, create an empty Obsidian vault, install Tether and choose your existing vault folder in Google Drive. Your local vault can have any name. Keep Obsidian open until Tether says <strong>Up to date</strong>.</p>
+				<p>Tether has no file size limit for mobile uploads. Some phones need enough free memory to read the whole file at once.</p>
+				<p>Already using Tether? Back up your vault and update every device. Run a manual sync to confirm the upgrade. Review any conflicts in the sidebar.</p>
 			</div>
 		</section>
 
 		<section class="section">
 			<div class="section-header">
-				<h2>Folder Picker 403 Checklist</h2>
-				<p>If login succeeds but Tether cannot load Google Drive folders, Google is denying the Drive API request. Check these items in the same Google Cloud project that owns the OAuth client.</p>
+				<h2>Drive folders won’t load</h2>
+				<p>If you can sign in but see a 403 error when choosing a folder, check the Google Cloud project that owns your OAuth client.</p>
 			</div>
 			<ol class="value-list">
-				<li>Open APIs &amp; Services → Library and confirm Google Drive API is enabled.</li>
+				<li>Open the Library under APIs &amp; Services and check that Google Drive API is enabled.</li>
 				<li>For Personal mode, confirm you signed in with the account that created the app and granted the requested Drive permissions.</li>
 				<li>If you're still using an External app in Testing, open Audience and confirm your Google account is listed under Test users.</li>
 				<li>If you changed OAuth settings or permissions, log out of Tether and sign in again before selecting a folder.</li>

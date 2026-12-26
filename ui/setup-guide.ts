@@ -42,7 +42,7 @@ export class SetupGuideModal extends Modal {
 			'Paste your credentials into Tether settings and select Continue.',
 			'Select Open Login Page, sign in with the same Google account, and grant the requested Drive permissions.',
 			'Copy the full URL from the callback page, paste it into Authorization URL, and select Verify Login.',
-			'Select a Drive folder. Tether starts by pushing this local vault into a subfolder named after the vault.'
+			'Choose Create vault to create a new Drive folder, or Choose vault to use an existing Drive vault. The local vault name can differ.'
 		];
 		remainingSteps.forEach(text => steps.createEl('li', { text }));
 

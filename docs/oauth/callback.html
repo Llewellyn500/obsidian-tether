@@ -7,7 +7,7 @@
 	<title>Tether OAuth Callback</title>
 	<meta name="description" content="Copy the Google OAuth response URL back into Tether.">
 	<link rel="icon" href="../assets/tether-google-cloud-logo.png">
-	<link rel="stylesheet" href="../assets/site.css?v=1.0.19">
+	<link rel="stylesheet" href="../assets/site.css?v=2">
 </head>
 <body>
 	<header class="site-header">
@@ -23,13 +23,12 @@
 
 	<main class="section">
 		<section class="callback-panel">
-			<p class="eyebrow">Authentication callback</p>
-			<h1>Copy This URL Into Tether</h1>
-			<p>Google has redirected you back to Tether's OAuth helper page. Copy the full URL below, return to Obsidian, paste it into the Tether Authorization URL field, and select Verify Login.</p>
-			<textarea id="callback-url" class="copy-box" readonly></textarea>
+			<h1>Finish signing in to Tether</h1>
+			<p>Copy the full URL below. In Obsidian, paste it into Authorization URL in Tether settings and select Verify Login.</p>
+			<textarea id="callback-url" class="copy-box" aria-label="Authorization URL" readonly></textarea>
 			<div class="inline-actions" style="margin-top: 14px;">
 				<button id="copy-button" class="button" type="button">Copy URL</button>
-				<a class="button secondary" href="../setup.html">Setup Values</a>
+				<a class="button secondary" href="../setup.html">Setup guide</a>
 			</div>
 			<p id="status" aria-live="polite"></p>
 		</section>
@@ -42,8 +41,26 @@
 			var status = document.getElementById('status');
 			field.value = window.location.href;
 
-			if (!window.location.search && !window.location.hash) {
-				status.textContent = 'No authorization code was found in this URL. Start the login from Tether settings and return here after Google redirects you.';
+			var params = new URL(window.location.href).searchParams;
+			if (!params.has('code')) {
+				status.textContent = params.has('error')
+					? 'Google sign-in did not finish. Try signing in again from Tether settings.'
+					: 'Start Google sign-in from Tether settings to get an authorization URL.';
+				button.hidden = true;
+			}
+
+			function copySelectedUrl() {
+				try {
+					return document.execCommand('copy');
+				} catch (_) {
+					return false;
+				}
+			}
+
+			function showResult(copied) {
+				status.textContent = copied
+					? 'URL copied. Paste it into Tether settings.'
+					: 'Copy the selected URL manually, then paste it into Tether settings.';
 			}
 
 			button.addEventListener('click', function () {
@@ -52,16 +69,14 @@
 
 				if (navigator.clipboard && navigator.clipboard.writeText) {
 					navigator.clipboard.writeText(field.value).then(function () {
-						status.textContent = 'Copied. Return to Obsidian and paste it into Tether.';
+						showResult(true);
 					}).catch(function () {
-						document.execCommand('copy');
-						status.textContent = 'Copied. Return to Obsidian and paste it into Tether.';
+						showResult(copySelectedUrl());
 					});
 					return;
 				}
 
-				document.execCommand('copy');
-				status.textContent = 'Copied. Return to Obsidian and paste it into Tether.';
+				showResult(copySelectedUrl());
 			});
 		}());
 	</script>

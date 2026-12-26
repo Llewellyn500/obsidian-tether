@@ -7,7 +7,7 @@
 	<title>Tether Privacy Policy</title>
 	<meta name="description" content="Privacy policy for the Tether Obsidian plugin.">
 	<link rel="icon" href="assets/tether-google-cloud-logo.png">
-	<link rel="stylesheet" href="assets/site.css?v=1.0.19">
+	<link rel="stylesheet" href="assets/site.css?v=2">
 </head>
 <body>
 	<header class="site-header">
@@ -26,22 +26,22 @@
 		<article class="policy">
 			<p class="eyebrow">Last updated: May 21, 2026</p>
 			<h1>Tether Privacy Policy</h1>
-			<p>Tether is an Obsidian plugin that syncs a user's local Obsidian vault with a Google Drive folder selected by that user. This policy describes the current public plugin behavior.</p>
+			<p>Tether syncs your Obsidian vault with a Google Drive folder you choose.</p>
 
 			<h2>Information Tether Accesses</h2>
 			<p>Tether may access the following information after a user authorizes it with Google:</p>
 			<ul>
 				<li>Google account email address, used to show which account is connected.</li>
-				<li>Google Drive folder metadata, used to let the user choose a sync folder and locate synced content.</li>
-				<li>Google Drive files and folders inside the selected sync location, used to upload, download, update, or delete synced vault files.</li>
+				<li>Drive folder names and change records. Google may include changes outside your vault. Tether filters them on your device.</li>
+				<li>Files, folders and revisions in your sync folder.</li>
 				<li>Local Obsidian vault files, plugin settings, and sync state, used to compare local and remote changes.</li>
 			</ul>
 
 			<h2>How Tether Uses Google User Data</h2>
-			<p>Tether uses Google user data only to provide user-requested Google Drive sync features. The plugin lists folders, reads selected Drive files, writes vault files to Drive, updates Drive revisions, and mirrors deletions when the user runs sync actions or enables automatic sync.</p>
+			<p>Tether checks file versions and syncs changes in both directions. It moves deleted files to Drive Trash or Obsidian’s local trash. If two uploads overlap, it can keep an extra revision in Drive for review.</p>
 
 			<h2>Storage</h2>
-			<p>Tether stores access tokens, refresh tokens, selected folder details, the connected email address, plugin settings, and sync state locally in Obsidian plugin data or in the user's vault configuration folder. Tether does not operate a hosted backend service for this sync flow.</p>
+			<p>Your Google credentials, sign-in tokens, email, settings and pending changes stay on your device. Tether keeps a local copy of the last synced Markdown text to compare edits. It adds sync and revision markers to files and folders in Drive.</p>
 
 			<h2>Sharing</h2>
 			<p>Tether does not sell Google user data. The plugin sends data to Google APIs only as needed to authenticate and sync with Google Drive. The current plugin code does not include advertising or third-party analytics.</p>

@@ -1,15 +1,19 @@
-import { App, Plugin, PluginSettingTab, Setting, Notice, addIcon, WorkspaceLeaf } from 'obsidian';
-import { StateManager } from './sync/state';
-import { GoogleDriveClient, isSessionExpiredError } from './sync/gdrive';
+import { App, Plugin, PluginSettingTab, Setting, Notice, addIcon, WorkspaceLeaf, TAbstractFile, TFile, Modal, Platform } from 'obsidian';
+import { StateManager, ROOT } from './sync/state';
+import { GoogleDriveClient, DriveFile, isSessionExpiredError } from './sync/gdrive';
 import { SyncEngine, SyncMode, SyncStoppedError } from './sync/engine';
 import { FolderSuggestModal } from './ui/folder-modal';
 import { SetupGuideModal } from './ui/setup-guide';
+import { renderVaultSettings } from './ui/vault-settings';
 import { OAuthManager, OAuthTokenResponse } from './auth/oauth';
-import { SyncStatusView, VIEW_TYPE_SYNC_STATUS } from './ui/sync-view';
+import { SyncStatusView, ConflictView, VIEW_TYPE_SYNC_STATUS, VIEW_TYPE_CONFLICTS } from './ui/sync-view';
+import { ConflictFileView, VIEW_TYPE_CONFLICT_FILE } from './ui/conflict-file-view';
 import { HandwritingLayoutSupport } from './sync/handwriting-layout';
 
-const STARTUP_PULL_DELAY_MS = 5000;
-const BACKGROUND_SYNC_IDLE_DELAY_MS = 60000;
+import { cloudCheckDelay, LOCAL_CHANGE_DEBOUNCE_MS, DEFAULT_CLOUD_CHECK_MINUTES, POLL_POLICY_VERSION, ACTIVE_WINDOW_MS } from './sync/scheduling';
+
+const STARTUP_PULL_DELAY_MS = 1800;
+const BACKGROUND_SYNC_IDLE_DELAY_MS = LOCAL_CHANGE_DEBOUNCE_MS;
 const ACCESS_TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
 const DEFAULT_ACCESS_TOKEN_TTL_MS = 55 * 60 * 1000;
  
@@ -24,7 +28,10 @@ interface GoogleDriveSyncSettings {
 	userEmail: string;
 	folderId: string;
 	folderName: string;
+	vaultRootId: string;
+	vaultMode: 'legacy' | 'new' | 'existing';
 	syncInterval: number;
+	pollPolicyVersion: number;
 	syncOnStartup: boolean;
 	syncPaused: boolean;
 	initialPullComplete: boolean;
@@ -42,7 +49,10 @@ const DEFAULT_SETTINGS: GoogleDriveSyncSettings = {
 	userEmail: '',
 	folderId: '',
 	folderName: '',
-	syncInterval: 15,
+	vaultRootId: '',
+	vaultMode: 'legacy',
+	syncInterval: DEFAULT_CLOUD_CHECK_MINUTES,
+	pollPolicyVersion: POLL_POLICY_VERSION,
 	syncOnStartup: true,
 	syncPaused: false,
 	initialPullComplete: false,
@@ -59,32 +69,67 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 	private lastLocalChangeAt = 0;
 	private startupPullTimeoutId: number | null = null;
 	private backgroundSyncIntervalId: number | null = null;
-	private startupPullRanThisSession = false;
+	private localSyncTimeoutId: number | null = null;
+	private idlePolls = 0;
+	private lastActivityAt = Date.now();
+	private disposed = false;
+	private settingTab?: GoogleDriveSyncSettingTab;
 	private folderIdReservations = new Map<string, Promise<string>>();
 
 	async onload() {
 		await this.loadSettings();
-		new HandwritingLayoutSupport(this).start();
 
 		this.registerView(
 			VIEW_TYPE_SYNC_STATUS,
 			(leaf) => new SyncStatusView(leaf)
 		);
 
+		this.registerView(VIEW_TYPE_CONFLICTS, leaf => new ConflictView(leaf));
+		this.registerView(VIEW_TYPE_CONFLICT_FILE, leaf => new ConflictFileView(leaf));
 		this.statusBarItem = this.addStatusBarItem();
-		this.statusBarItem.setText('GDrive: Idle');
+		this.statusBarItem.setText('Tether: Ready');
 		this.statusBarItem.onClickEvent(() => this.activateView());
 
 		this.stateManager = new StateManager(this);
 		await this.stateManager.load();
 
-		const markLocalChange = () => {
+		const enqueue = (path: string, kind: 'write' | 'move' | 'delete', folder: boolean, from?: string) => {
+			if (!this.settings.folderId || !this.syncEngine?.shouldScheduleLocalChange(path)) return;
+			void this.syncEngine.queueChange(path, { kind, from, folder }).catch(error => {
+				this.syncEngine.updateStatus('Failed', { failed: 1, errors: [{ path, message: String(error) }] }, true);
+			});
 			this.lastLocalChangeAt = Date.now();
+			this.scheduleLocalSync();
 		};
-		this.registerEvent(this.app.vault.on('create', markLocalChange));
-		this.registerEvent(this.app.vault.on('modify', markLocalChange));
-		this.registerEvent(this.app.vault.on('delete', markLocalChange));
-		this.registerEvent(this.app.vault.on('rename', markLocalChange));
+		new HandwritingLayoutSupport(this, (path, stat) => {
+			if (this.syncEngine?.shouldScheduleLocalChange(path, stat)) enqueue(path, 'write', false);
+		}).start();
+		const markLocalChange = (file: TAbstractFile, kind: 'write' | 'move' | 'delete', from?: string) =>
+			enqueue(file.path, kind, !(file instanceof TFile), from);
+		this.app.workspace.onLayoutReady(() => {
+			if (this.disposed) return;
+			this.registerEvent(this.app.vault.on('create', file => markLocalChange(file, 'write')));
+			this.registerEvent(this.app.vault.on('modify', file => markLocalChange(file, 'write')));
+			this.registerEvent(this.app.vault.on('delete', file => markLocalChange(file, 'delete')));
+			this.registerEvent(this.app.vault.on('rename', (file, old) => markLocalChange(file, 'move', old)));
+		});
+		this.registerDomEvent(window, 'offline', () => {
+			this.clearBackgroundSyncInterval();
+			this.syncEngine?.updateStatus('Offline', undefined, true);
+		});
+		this.registerDomEvent(window, 'online', () => this.wakeSync());
+		const activity = () => {
+			const wasIdle = Date.now() - this.lastActivityAt > ACTIVE_WINDOW_MS;
+			this.lastActivityAt = Date.now();
+			if (wasIdle) this.wakeSync();
+		};
+		this.registerDomEvent(window, 'focus', activity);
+		this.registerDomEvent(document, 'pointerdown', activity);
+		this.registerDomEvent(document, 'keydown', activity);
+		this.registerDomEvent(document, 'visibilitychange', () => {
+			if (document.visibilityState === 'visible') { this.lastActivityAt = Date.now(); this.wakeSync(); }
+			else this.scheduleBackgroundSync();
+		});
 
 		const pluginVersionChanged = this.settings.lastPluginVersion !== this.manifest.version;
 		let shouldScheduleStartupPull = false;
@@ -101,53 +146,14 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			this.settings.lastPluginVersion = this.manifest.version;
 			await this.saveSettings();
 		}
+		if (!this.syncEngine && this.settings.folderId) {
+			this.initializeClient();
+			this.setupSyncEngine();
+		}
 
-		// Add ribbon icons
-		const pullRibbonIconEl = this.addRibbonIcon('cloud-download', 'Pull from Google Drive', (evt: MouseEvent) => {
-			this.pullSync();
-		});
-		pullRibbonIconEl.addClass('gdrive-sync-ribbon-icon');
-
-		const pushRibbonIconEl = this.addRibbonIcon('cloud-upload', 'Push to Google Drive', (evt: MouseEvent) => {
-			this.pushSync();
-		});
-		pushRibbonIconEl.addClass('gdrive-sync-ribbon-icon');
-
-		const stopRibbonIconEl = this.addRibbonIcon('pause', 'Stop Tether auto sync', (evt: MouseEvent) => {
-			this.stopAutomaticSync();
-		});
-		stopRibbonIconEl.addClass('gdrive-sync-ribbon-icon');
-
-		// Add command palette shortcuts
-		this.addCommand({
-			id: 'sync-google-drive',
-			name: 'Run Tether Push Sync',
-			callback: () => this.manualSync()
-		});
-
-		this.addCommand({
-			id: 'pull-google-drive',
-			name: 'Pull from Google Drive',
-			callback: () => this.pullSync()
-		});
-
-		this.addCommand({
-			id: 'push-google-drive',
-			name: 'Push to Google Drive',
-			callback: () => this.pushSync()
-		});
-
-		this.addCommand({
-			id: 'stop-google-drive-auto-sync',
-			name: 'Stop Tether Auto Sync',
-			callback: () => this.stopAutomaticSync()
-		});
-
-		this.addCommand({
-			id: 'resume-google-drive-auto-sync',
-			name: 'Resume Tether Auto Sync',
-			callback: () => this.resumeAutomaticSync()
-		});
+		this.addRibbonIcon('cloud', 'Tether sync status', () => this.activateView()).addClass('gdrive-sync-ribbon-icon');
+		this.addCommand({ id: 'sync-google-drive', name: 'Sync now', callback: () => this.manualSync() });
+		this.addCommand({ id: 'open-tether-conflicts', name: 'Review conflicts', callback: () => this.activateConflictView() });
 
 		this.addCommand({
 			id: 'open-gdrive-sync-status',
@@ -156,10 +162,11 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		});
 
 		// Add settings tab
-		this.addSettingTab(new GoogleDriveSyncSettingTab(this.app, this));
+		this.settingTab = new GoogleDriveSyncSettingTab(this.app, this);
+		this.addSettingTab(this.settingTab);
 
 		if (shouldScheduleStartupPull) {
-			this.scheduleStartupPullSync(pluginVersionChanged);
+			this.scheduleStartupPullSync();
 		} else {
 			this.scheduleBackgroundSync();
 		}
@@ -184,13 +191,34 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		workspace.revealLeaf(leaf);
 	}
 
+	async activateConflictView() {
+		const workspace = this.app.workspace;
+		if (Platform.isMobileApp) workspace.rightSplit.collapse();
+		let leaf = workspace.getLeavesOfType(VIEW_TYPE_CONFLICTS)[0];
+		if (!leaf) {
+			leaf = workspace.getLeaf(true);
+			await leaf.setViewState({ type: VIEW_TYPE_CONFLICTS, active: true });
+		}
+		await workspace.revealLeaf(leaf);
+		(leaf.view as ConflictView).updateStats?.(this.syncEngine?.stats || {});
+	}
+
 	async onunload() {
+		this.disposed = true;
 		this.clearAutomaticSyncTimers();
+		if (this.isSyncing) this.syncEngine?.requestStop();
+		await this.stateManager.save();
 		console.log('Google Drive Sync plugin unloaded');
 	}
 
 	async loadSettings() {
-		this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+		const saved = await this.loadData();
+		this.settings = Object.assign({}, DEFAULT_SETTINGS, saved);
+		if (saved && saved.pollPolicyVersion !== POLL_POLICY_VERSION) {
+			if (this.settings.syncInterval > 0) this.settings.syncInterval = DEFAULT_CLOUD_CHECK_MINUTES;
+			this.settings.pollPolicyVersion = POLL_POLICY_VERSION;
+			await this.saveData(this.settings);
+		}
 	}
 
 	initializeClient() {
@@ -214,28 +242,49 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		if (!this.settings.folderId) return;
 		
 		if (!this.syncEngine) {
-			this.syncEngine = new SyncEngine(this.app, this.client, this.stateManager, this.settings.folderId, this.statusBarItem);
+			this.syncEngine = new SyncEngine(this.app, this.client, this.stateManager, this.settings.folderId, this.statusBarItem,
+				message => new Promise<boolean>(resolve => {
+					const modal = new Modal(this.app);
+					modal.contentEl.createEl('h3', { text: 'Review sync' });
+					modal.contentEl.createEl('p', { text: message });
+					new Setting(modal.contentEl)
+						.addButton(b => b.setButtonText('Cancel').onClick(() => modal.close()))
+						.addButton(b => b.setButtonText('Continue').setWarning().onClick(() => {
+							resolve(true);
+							modal.close();
+						}));
+					modal.onClose = () => resolve(false);
+					modal.open();
+				}));
 		} else {
 			this.syncEngine.client = this.client;
 			this.syncEngine.folderId = this.settings.folderId;
 		}
+		this.syncEngine.selectedRootId = this.settings.vaultRootId;
+		this.syncEngine.createNewVault = this.settings.vaultMode === 'new';
 	}
 
 	async saveSettings() {
 		const hadStartupPullPending = this.startupPullTimeoutId !== null;
-		const oldFolderId = (await this.loadData())?.folderId;
-		const folderChanged = !!this.settings.folderId && this.settings.folderId !== oldFolderId;
+		const old = await this.loadData();
+		const folderChanged = !!this.settings.folderId && (this.settings.folderId !== old?.folderId ||
+			this.settings.vaultRootId !== (old?.vaultRootId || '') || this.settings.vaultMode !== (old?.vaultMode || 'legacy'));
 		if (folderChanged) {
 			this.settings.initialPullComplete = false;
 		}
-		await this.saveData(this.settings);
-		
 		if (folderChanged) {
 			new Notice('Sync folder changed. Resetting local sync state...');
 			const statePath = this.stateManager?.getStatePath?.() ?? `${this.app.vault.configDir || '.obsidian'}/gdrive-sync.json`;
-			await this.app.vault.adapter.remove(statePath).catch(() => {});
-			if (this.stateManager) this.stateManager.clear();
+			if (this.stateManager) {
+				await this.stateManager.archiveConnection();
+				this.stateManager.clear();
+				await this.stateManager.save();
+				const backup = `${statePath}.tether-backup`;
+				if (await this.app.vault.adapter.exists(backup)) await this.app.vault.adapter.remove(backup);
+			}
+			this.syncEngine = undefined as any;
 		}
+		await this.saveData(this.settings);
 
 		if (this.settings.accessToken) {
 			this.initializeClient();
@@ -245,6 +294,41 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		const shouldKeepStartupPullPending = hadStartupPullPending &&
 			(this.settings.syncOnStartup || this.settings.lastPluginVersion !== this.manifest.version);
 		this.refreshAutomaticSyncTimers(shouldKeepStartupPullPending);
+	}
+
+	async selectVault(folder: DriveFile, mode: 'new' | 'existing') {
+		if (this.isSyncing) throw new Error('Wait for the current sync to finish.');
+		if (this.settings.folderId && this.stateManager.pending.size) throw new Error('Resolve or sync all pending changes before changing vaults.');
+		const selected = await this.client.getFile(folder.id);
+		if (selected.trashed || selected.mimeType !== 'application/vnd.google-apps.folder') throw new Error('Choose an available Drive folder.');
+		if (mode === 'existing' && !selected.parents?.length) throw new Error('Choose the folder containing the vault, not My Drive itself.');
+		if (mode === 'existing' && selected.properties?.tetherSync && selected.properties.tetherSync !== '2') {
+			throw new Error('This vault uses an incompatible Tether version.');
+		}
+		if (mode === 'new') {
+			const children = await this.client.listFolders(selected.id);
+			if (children.some(item => item.name.toLowerCase() === this.app.vault.getName().toLowerCase())) {
+				throw new Error('A vault with this name already exists here. Choose Use existing vault instead.');
+			}
+		}
+		if (this.isSyncing || (this.settings.folderId && this.stateManager.pending.size)) throw new Error('Sync or edits started during selection. Try again after saving.');
+		const entry = this.stateManager.get(ROOT);
+		const currentRoot = this.settings.folderId && !entry?.pendingCreate ? entry?.driveId : undefined;
+		if (currentRoot && (mode !== 'existing' || currentRoot !== selected.id)) {
+			throw new Error('This local vault is already linked. Create an empty Obsidian vault to connect to a different Drive vault.');
+		}
+		if (currentRoot && mode === 'existing' && currentRoot === selected.id) return;
+		this.clearAutomaticSyncTimers();
+		const previousSettings = { ...this.settings };
+		this.settings.folderId = mode === 'existing' ? selected.parents![0] : selected.id;
+		this.settings.folderName = selected.name;
+		this.settings.vaultRootId = mode === 'existing' ? selected.id : '';
+		this.settings.vaultMode = mode;
+		this.settings.syncPaused = false;
+		this.settings.syncOnStartup = true;
+		if (this.settings.syncInterval <= 0) this.settings.syncInterval = DEFAULT_CLOUD_CHECK_MINUTES;
+		try { await this.saveSettings(); } catch (error) { this.settings = previousSettings; throw error; }
+		void this.initialSync(mode === 'existing' ? selected : undefined);
 	}
 
 	private applyTokenResponse(tokens: OAuthTokenResponse) {
@@ -327,8 +411,8 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		}
 	}
 
-	async manualSync() {
-		await this.runSync('push');
+	async manualSync(options: { revealStatus?: boolean } = {}) {
+		await this.runSync('sync', { revealStatus: options.revealStatus });
 	}
 
 	async pullSync() {
@@ -337,6 +421,10 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 
 	async pushSync() {
 		await this.runSync('push');
+	}
+
+	async initialSync(selectedVault?: DriveFile) {
+		await this.runSync('sync', { selectedVault });
 	}
 
 	async stopAutomaticSync() {
@@ -364,15 +452,15 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		if (this.syncEngine && !this.isSyncing) {
 			this.syncEngine.updateStatus('Idle', { currentFile: '' }, true);
 		}
-		this.refreshAutomaticSyncTimers(this.settings.syncOnStartup && !this.startupPullRanThisSession);
+		await this.backgroundSync();
 		this.refreshStatusViews();
 
 		new Notice('Tether auto sync resumed.');
 	}
 
-	private async runSync(mode: SyncMode, options: { silent?: boolean, revealStatus?: boolean, showStartNotice?: boolean } = {}) {
+	private async runSync(mode: SyncMode, options: { silent?: boolean, revealStatus?: boolean, showStartNotice?: boolean, selectedVault?: DriveFile } = {}) {
 		if (this.isSyncing) {
-			new Notice('Sync is already in progress.');
+			if (!options.silent) new Notice('Tether is already checking or syncing your changes.');
 			return;
 		}
 		if (!this.settings.accessToken) {
@@ -383,28 +471,27 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			new Notice('Please select a Google Drive folder in settings.');
 			return;
 		}
-		if (!(await this.ensureValidSession(!options.silent))) {
-			return;
-		}
-		
 		this.isSyncing = true;
-		if (options.revealStatus ?? true) {
-			await this.activateView();
-		}
-		this.setupSyncEngine();
-
-		if (!options.silent && (options.showStartNotice ?? true)) {
-			new Notice(`Starting Tether ${mode}...`);
-		}
+		this.settingTab?.refreshVaultSection();
+		const started = Date.now();
 		try {
-			await this.syncEngine.sync({ mode, silent: options.silent });
-			const syncCompleted = this.syncEngine.stats.failed === 0 && this.syncEngine.stats.deferred.length === 0;
+			if (!(await this.ensureValidSession(!options.silent))) {
+				if (this.settings.accessToken) this.syncEngine?.updateStatus('Failed', { failed: 1, errors: [{ path: 'Google Drive', message: 'Check your connection and retry sign-in.' }] }, true);
+				return;
+			}
+			if (options.revealStatus ?? true) await this.activateView();
+			this.setupSyncEngine();
+			if (!options.silent && (options.showStartNotice ?? true)) {
+				new Notice('Syncing vault…');
+			}
+			await this.syncEngine.sync({ mode, silent: options.silent, selectedVault: options.selectedVault });
+			const syncCompleted = this.syncEngine.stats.status === 'Synced';
 			let settingsChanged = false;
 			if (!this.settings.initialPullComplete && syncCompleted) {
 				this.settings.initialPullComplete = true;
 				settingsChanged = true;
 			}
-			if (mode === 'pull' && syncCompleted && this.settings.lastPluginVersion !== this.manifest.version) {
+			if (syncCompleted && this.settings.lastPluginVersion !== this.manifest.version) {
 				this.settings.lastPluginVersion = this.manifest.version;
 				settingsChanged = true;
 			}
@@ -421,29 +508,59 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 				await this.handleExpiredSession(true);
 			} else if (!options.silent) {
 				console.error(`${mode} failed`, error);
-				new Notice(`${mode === 'pull' ? 'Pull' : 'Push'} failed: ${error instanceof Error ? error.message : String(error)}`);
+				new Notice(`Sync failed: ${error instanceof Error ? error.message : String(error)}`);
 			} else {
 				console.error(`${mode} failed`, error);
 			}
 		} finally {
 			this.isSyncing = false;
+			this.refreshStatusViews();
+			if (this.lastLocalChangeAt > started && this.stateManager.pending.size) this.scheduleLocalSync();
 		}
 	}
 
 	async startupPullSync() {
 		if (this.settings.syncPaused || this.isSyncing || !this.settings.accessToken || !this.settings.folderId) return;
-		this.startupPullRanThisSession = true;
-		await this.runSync('pull', { revealStatus: false, showStartNotice: false });
+		await this.runSync('sync', { silent: true, revealStatus: false, showStartNotice: false });
 	}
 
 	async backgroundSync() {
-		if (this.settings.syncPaused || this.isSyncing || !this.settings.accessToken || !this.settings.folderId) return;
+		if (!this.backgroundSyncEnabled() || this.isSyncing || this.startupPullTimeoutId !== null ||
+			(Platform.isMobileApp && document.visibilityState === 'hidden')) return;
+		if (!navigator.onLine) {
+			this.syncEngine?.updateStatus('Offline', undefined, true);
+			return;
+		}
 		if (Date.now() - this.lastLocalChangeAt < BACKGROUND_SYNC_IDLE_DELAY_MS) return;
 
-		await this.runSync('push', { silent: true, revealStatus: false });
+		await this.runSync('sync', { silent: true, revealStatus: false });
+		const stats = this.syncEngine?.stats;
+		this.idlePolls = stats?.processed && stats.status === 'Synced' ? 0 : Math.min(6, this.idlePolls + 1);
+		this.scheduleBackgroundSync();
 	}
 
-	private scheduleStartupPullSync(pluginVersionChanged = false) {
+	private wakeSync() {
+		this.idlePolls = 0;
+		this.scheduleBackgroundSync();
+		void this.backgroundSync();
+	}
+
+	private backgroundSyncEnabled(): boolean {
+		return !this.disposed && !this.settings.syncPaused && !!this.settings.accessToken && !!this.settings.folderId &&
+			this.settings.syncInterval > 0;
+	}
+
+	private scheduleLocalSync() {
+		if (this.localSyncTimeoutId !== null) window.clearTimeout(this.localSyncTimeoutId);
+		this.localSyncTimeoutId = null;
+		if (!this.backgroundSyncEnabled()) return;
+		this.localSyncTimeoutId = window.setTimeout(() => {
+			this.localSyncTimeoutId = null;
+			void this.backgroundSync();
+		}, BACKGROUND_SYNC_IDLE_DELAY_MS);
+	}
+
+	private scheduleStartupPullSync() {
 		this.clearStartupPullTimeout();
 		this.clearBackgroundSyncInterval();
 
@@ -453,7 +570,6 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			this.startupPullTimeoutId = null;
 			if (this.settings.syncPaused) return;
 
-			new Notice(pluginVersionChanged ? 'Google Drive: Pulling changes after plugin update...' : 'Google Drive: Pulling startup changes...');
 			try {
 				await this.startupPullSync();
 			} finally {
@@ -465,10 +581,15 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 	private scheduleBackgroundSync() {
 		this.clearBackgroundSyncInterval();
 
-		if (this.settings.syncPaused || !this.settings.accessToken || !this.settings.folderId || this.settings.syncInterval <= 0) return;
-
-		this.backgroundSyncIntervalId = window.setInterval(() => this.backgroundSync(), this.settings.syncInterval * 60 * 1000);
-		this.registerInterval(this.backgroundSyncIntervalId);
+		if (!this.backgroundSyncEnabled() || !navigator.onLine || (Platform.isMobileApp && document.visibilityState === 'hidden')) return;
+		const constrained = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData;
+		const failed = this.syncEngine?.stats.status === 'Failed';
+		const delay = cloudCheckDelay(this.settings.syncInterval, this.idlePolls, !!constrained, document.visibilityState === 'hidden', failed, Date.now() - this.lastActivityAt <= ACTIVE_WINDOW_MS);
+		this.backgroundSyncIntervalId = window.setTimeout(async () => {
+			this.backgroundSyncIntervalId = null;
+			await this.backgroundSync();
+			if (!this.backgroundSyncIntervalId) this.scheduleBackgroundSync();
+		}, delay);
 	}
 
 	private refreshAutomaticSyncTimers(runStartupPull = false) {
@@ -476,7 +597,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 
 		this.clearAutomaticSyncTimers();
 		if (runStartupPull) {
-			this.scheduleStartupPullSync(this.settings.lastPluginVersion !== this.manifest.version);
+			this.scheduleStartupPullSync();
 		} else {
 			this.scheduleBackgroundSync();
 		}
@@ -485,6 +606,8 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 	private clearAutomaticSyncTimers() {
 		this.clearStartupPullTimeout();
 		this.clearBackgroundSyncInterval();
+		if (this.localSyncTimeoutId !== null) window.clearTimeout(this.localSyncTimeoutId);
+		this.localSyncTimeoutId = null;
 	}
 
 	private clearStartupPullTimeout() {
@@ -496,18 +619,20 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 
 	private clearBackgroundSyncInterval() {
 		if (this.backgroundSyncIntervalId !== null) {
-			window.clearInterval(this.backgroundSyncIntervalId);
+			window.clearTimeout(this.backgroundSyncIntervalId);
 			this.backgroundSyncIntervalId = null;
 		}
 	}
 
 	private refreshStatusViews() {
+		this.settingTab?.refreshVaultSection();
 		const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_SYNC_STATUS);
 		for (const leaf of leaves) {
 			const view = leaf.view as SyncStatusView;
-			if (typeof view.render === 'function') {
-				view.render();
-			}
+			if (typeof view.render === 'function') view.render();
+		}
+		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_CONFLICTS)) {
+			(leaf.view as ConflictView).updateStats?.(this.syncEngine?.stats || {});
 		}
 	}
 
@@ -604,27 +729,60 @@ class GoogleDriveSyncSettingTab extends PluginSettingTab {
 	plugin: GoogleDriveSyncPlugin;
 	authCode: string = '';
 	private showCredentials = false;
+	private vaultSection?: HTMLElement;
+	private vaultSignature = '';
 
 	constructor(app: App, plugin: GoogleDriveSyncPlugin) {
 		super(app, plugin);
 		this.plugin = plugin;
 	}
 
+	hide(): void {
+		this.vaultSection = undefined;
+		this.vaultSignature = '';
+	}
+
+	refreshVaultSection(): void {
+		const section = this.vaultSection;
+		if (!section) return;
+		const settings = this.plugin.settings;
+		const root = this.plugin.stateManager.get(ROOT);
+		const linked = !!settings.folderId && !!root?.driveId && !root.pendingCreate;
+		const name = linked ? root?.remoteName || settings.folderName
+			: settings.vaultMode === 'new' ? this.app.vault.getName() : settings.folderName;
+		const state = { selected: !!settings.folderId, linked, name, syncing: this.plugin.isSyncing && (!linked || !settings.initialPullComplete),
+			failed: !this.plugin.isSyncing && this.plugin.syncEngine?.stats.status === 'Failed',
+			driveId: linked ? root?.driveId : undefined };
+		const signature = JSON.stringify(state);
+		if (signature === this.vaultSignature) return;
+		this.vaultSignature = signature;
+		renderVaultSettings(section, state, async mode => {
+			if (!(await this.plugin.ensureValidSession(true))) { this.display(); return; }
+			new FolderSuggestModal(this.app, this.plugin.client, async folder => {
+				await this.plugin.selectVault(folder, mode);
+				this.display();
+			}, mode).open();
+		}, id => window.open('https://drive.google.com/open?id=' + encodeURIComponent(id)));
+	}
+
 	display(): void {
+		this.vaultSection = undefined;
+		this.vaultSignature = '';
 		const {containerEl} = this;
 		containerEl.empty();
-		containerEl.createEl('h2', {text: 'Tether: Setup Wizard'});
-		containerEl.createEl('p', {text: 'Created by Llewellyn Paintsil', cls: 'tether-author-credit'});
+		const header = containerEl.createDiv({ cls: 'tether-settings-header' });
+		header.createEl('h2', {text: 'Tether', cls: 'tether-settings-title'});
+		header.createEl('p', {text: 'Created by Llewellyn Paintsil', cls: 'tether-author-credit'});
 
 		// STEP 1: CREDENTIALS
 		const step1 = containerEl.createEl('div', { cls: 'gdrive-setup-step' });
-		step1.createEl('h3', { text: 'Step 1: API Credentials' });
+		step1.createEl('h3', { text: 'Google Cloud credentials' });
 		
 		const hasKeys = this.plugin.settings.clientId && this.plugin.settings.clientSecret;
 		
 		if (hasKeys) {
 			new Setting(step1)
-				.setName('Keys Saved ✓')
+				.setName('Credentials configured')
 				.setDesc('Your Client ID and Secret are configured.')
 				.addButton(btn => btn
 					.setButtonText('Edit Keys')
@@ -711,13 +869,13 @@ class GoogleDriveSyncSettingTab extends PluginSettingTab {
 
 		// STEP 2: AUTHENTICATION
 		const step2 = containerEl.createEl('div', { cls: 'gdrive-setup-step' });
-		step2.createEl('h3', { text: 'Step 2: Log in' });
+		step2.createEl('h3', { text: 'Google account' });
 
 		const isLoggedIn = !!this.plugin.settings.accessToken;
 
 		if (isLoggedIn) {
 			new Setting(step2)
-				.setName('Logged in ✓')
+				.setName('Signed in')
 				.setDesc(`Account: ${this.plugin.settings.userEmail}`)
 				.addButton(btn => btn
 					.setButtonText('Log Out')
@@ -759,80 +917,41 @@ class GoogleDriveSyncSettingTab extends PluginSettingTab {
 			return; // Stop here until logged in
 		}
 
-		// STEP 3: FOLDER SELECTION
-		const step3 = containerEl.createEl('div', { cls: 'gdrive-setup-step' });
-		step3.createEl('h3', { text: 'Step 3: Choose Folder' });
-
+		this.vaultSection = containerEl.createDiv({ cls: 'gdrive-setup-step' });
 		const hasFolder = !!this.plugin.settings.folderId;
-
-		new Setting(step3)
-			.setName(hasFolder ? 'Folder Selected ✓' : 'Select Sync Folder')
-			.setDesc(hasFolder ? `Syncing with: ${this.plugin.settings.folderName}` : 'Choose where to sync your notes.')
-			.addButton(btn => {
-				btn.setButtonText(hasFolder ? 'Change Folder' : 'Select Folder');
-				if (!hasFolder) btn.setCta();
-				btn.onClick(async () => {
-					if (!(await this.plugin.ensureValidSession(true))) {
-						this.display();
-						return;
-					}
-					new FolderSuggestModal(this.app, this.plugin.client, async (folder) => {
-						this.plugin.settings.folderId = folder.id;
-						this.plugin.settings.folderName = folder.name;
-						await this.plugin.saveSettings();
-						this.display();
-						new Notice(`Sync folder set to ${folder.name}. Starting initial push...`);
-						this.plugin.pushSync();
-					}).open();
-				});
-			});
-
+		this.refreshVaultSection();
 		if (!hasFolder) return;
-
-		// STEP 4: CONFIGURATION
-		const step4 = containerEl.createEl('div', { cls: 'gdrive-setup-step' });
-		step4.createEl('h3', { text: 'Step 4: Sync Settings' });
-
-		new Setting(step4)
-			.setName('Sync on Startup')
-			.setDesc('Pull Google Drive changes when Obsidian opens.')
-			.addToggle(toggle => toggle
-				.setValue(this.plugin.settings.syncOnStartup)
-				.onChange(async (value) => {
-					this.plugin.settings.syncOnStartup = value;
-					await this.plugin.saveSettings();
-				}));
-
-		new Setting(step4)
-			.setName('Sync Interval (minutes)')
-			.setDesc('Minutes between automatic pushes to Google Drive (0 to disable).')
-			.addText(text => text
-				.setPlaceholder('15')
-				.setValue(this.plugin.settings.syncInterval.toString())
-				.onChange(async (value) => {
-					this.plugin.settings.syncInterval = parseInt(value) || 0;
-					await this.plugin.saveSettings();
-				}));
-
-		new Setting(step4)
-			.setName('Manual Sync')
-			.setDesc('Startup pulls Drive changes. The timer and manual sync push local changes.')
-			.addButton(btn => btn
-				.setButtonText('Pull')
-				.onClick(() => this.plugin.pullSync()))
-			.addButton(btn => btn
-				.setButtonText('Push')
-				.setCta()
-				.onClick(() => this.plugin.pushSync()))
-			.addButton(btn => btn
-				.setButtonText(this.plugin.settings.syncPaused ? 'Resume Auto Sync' : 'Stop Auto Sync')
-				.onClick(async () => {
-					if (this.plugin.settings.syncPaused) {
+		const step4 = containerEl.createDiv({ cls: 'gdrive-setup-step' });
+		step4.createEl('h3', { text: 'Synchronisation' });
+		new Setting(step4).setName('Automatic sync')
+			.setDesc('Sync changes as you work and check Drive when Obsidian opens.')
+			.addToggle(toggle => toggle.setValue(!this.plugin.settings.syncPaused && this.plugin.settings.syncInterval > 0)
+				.onChange(async on => {
+					if (on) {
+						if (this.plugin.settings.syncInterval <= 0) this.plugin.settings.syncInterval = DEFAULT_CLOUD_CHECK_MINUTES;
+						this.plugin.settings.syncOnStartup = true;
 						await this.plugin.resumeAutomaticSync();
-					} else {
-						await this.plugin.stopAutomaticSync();
-					}
+					} else await this.plugin.stopAutomaticSync();
 					this.display();
 				}));
+		new Setting(step4).setName('Maximum time between cloud checks')
+			.setDesc('Tether checks sooner when you make changes. Shorter waits can use more battery and data. Tether slows checks on constrained networks or repeated errors.')
+			.addDropdown(dropdown => {
+				const choices = { [String(5 / 60)]: '5 seconds', '0.25': '15 seconds (recommended)', '0.5': '30 seconds', '1': '1 minute', '5': '5 minutes', '15': '15 minutes' };
+				const value = String(this.plugin.settings.syncInterval > 0 ? this.plugin.settings.syncInterval : DEFAULT_CLOUD_CHECK_MINUTES);
+				dropdown.addOptions(choices);
+				if (!(value in choices)) dropdown.addOption(value, value + ' minutes');
+				dropdown.setValue(value).onChange(async value => { this.plugin.settings.syncInterval = Number(value); await this.plugin.saveSettings(); });
+			});
+		new Setting(step4).setName('Sync now').setDesc('Check both this device and Google Drive.')
+			.addButton(b => b.setButtonText('Sync now').setCta().onClick(() => this.plugin.manualSync()));
+		new Setting(step4).setName('Conflicts').setDesc('Compare different versions and choose what to keep.')
+			.addButton(b => b.setButtonText('Review conflicts').onClick(() => this.plugin.activateConflictView()));
+		if (hasFolder) {
+			const account = containerEl.createEl('details', { cls: 'tether-account-details' });
+			account.createEl('summary', { text: 'Google account and connection settings' });
+			account.appendChild(step1);
+			account.appendChild(step2);
+		}
 	}
 }

@@ -31,84 +31,285 @@ var main_exports = {};
 __export(main_exports, {
   default: () => GoogleDriveSyncPlugin
 });
-var import_obsidian9 = require("obsidian");
+var import_obsidian13 = require("obsidian");
 
 // sync/state.ts
 var import_obsidian = require("obsidian");
+var ROOT = "__VAULT_ROOT__";
 var StateManager = class {
   constructor(plugin) {
-    this.state = {};
-    this.dirty = false;
-    this.pendingChanges = 0;
-    this.lastSavedAt = 0;
-    this.revision = 0;
-    this.saveTail = Promise.resolve();
     this.plugin = plugin;
+    this.state = /* @__PURE__ */ Object.create(null);
+    this.pending = /* @__PURE__ */ new Map();
+    this.paths = /* @__PURE__ */ new Map();
+    this.dirty = /* @__PURE__ */ new Set();
+    this.changedOps = /* @__PURE__ */ new Set();
+    this.lastSavedAt = 0;
+    this.journalSize = 0;
+    this.repairTail = false;
+    this.saveTail = Promise.resolve();
   }
   getStatePath() {
-    const configDir = this.plugin.app.vault.configDir || ".obsidian";
-    return (0, import_obsidian.normalizePath)(`${configDir}/gdrive-sync.json`);
+    return (0, import_obsidian.normalizePath)(`${this.plugin.app.vault.configDir || ".obsidian"}/gdrive-sync.json`);
+  }
+  get localDir() {
+    return (0, import_obsidian.normalizePath)(`${this.plugin.app.vault.configDir || ".obsidian"}/.cache/tether`);
+  }
+  get adapter() {
+    return this.plugin.app.vault.adapter;
   }
   async load() {
+    var _a;
     await this.saveTail;
-    const data = await this.plugin.app.vault.adapter.read(this.getStatePath()).catch(() => "{}");
-    this.state = JSON.parse(data);
-    this.dirty = false;
-    this.pendingChanges = 0;
+    const path = this.getStatePath();
+    const backup = path + ".tether-backup";
+    const adapter = this.adapter;
+    if (!await adapter.exists(path) && await adapter.exists(backup))
+      await adapter.rename(backup, path);
+    const data = await adapter.exists(path) ? await adapter.read(path) : "{}";
+    const parsed = JSON.parse(data);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Invalid Tether state. Restore the last state backup before syncing.");
+    }
+    this.state = Object.assign(/* @__PURE__ */ Object.create(null), parsed);
+    this.pending.clear();
+    const saved = this.state[ROOT];
+    for (const [key, value] of (_a = saved == null ? void 0 : saved.queue) != null ? _a : [])
+      this.pending.set(key, value);
+    if (saved)
+      delete saved.queue;
+    const journal = path + ".journal";
+    if (await adapter.exists(journal)) {
+      const log = await adapter.read(journal);
+      const complete = log.slice(0, log.lastIndexOf("\n") + 1);
+      for (const line of complete.split("\n")) {
+        if (!line)
+          continue;
+        const delta = JSON.parse(line);
+        for (const [key, value] of delta.files) {
+          if (value)
+            this.state[key] = value;
+          else
+            delete this.state[key];
+        }
+        for (const [key, value] of delta.queue) {
+          if (value)
+            this.pending.set(key, value);
+          else
+            this.pending.delete(key);
+        }
+      }
+      this.journalSize = complete.length;
+      if (complete.length !== log.length)
+        await adapter.write(journal, complete);
+    }
+    this.paths.clear();
+    for (const key in this.state) {
+      const item = this.state[key];
+      if (!(item == null ? void 0 : item.driveId) || typeof item.driveId !== "string")
+        throw new Error("Damaged Tether index. Restore a state backup.");
+      this.paths.set(item.driveId, key === ROOT ? "" : key);
+    }
+    this.dirty.clear();
+    this.changedOps.clear();
     this.lastSavedAt = Date.now();
-    this.revision = 0;
   }
-  async save() {
-    const queuedSave = this.saveTail.then(() => this.saveSnapshot(), () => this.saveSnapshot());
-    this.saveTail = queuedSave.catch(() => {
+  save() {
+    const task = this.saveTail.then(() => this.flush());
+    this.saveTail = task.catch(() => {
     });
-    await queuedSave;
+    return task;
   }
-  async saveSnapshot() {
-    if (!this.dirty)
+  async flush() {
+    if (!this.hasUnsavedChanges())
       return;
-    const savedRevision = this.revision;
-    const savedChangeCount = this.pendingChanges;
-    const serializedState = JSON.stringify(this.state);
-    await this.plugin.app.vault.adapter.write(this.getStatePath(), serializedState);
-    this.lastSavedAt = Date.now();
-    if (this.revision === savedRevision) {
-      this.dirty = false;
-      this.pendingChanges = 0;
-    } else {
-      this.pendingChanges = Math.max(0, this.pendingChanges - savedChangeCount);
+    const files = this.dirty;
+    const ops = this.changedOps;
+    this.dirty = /* @__PURE__ */ new Set();
+    this.changedOps = /* @__PURE__ */ new Set();
+    const path = this.getStatePath();
+    const journal = path + ".journal";
+    const adapter = this.adapter;
+    try {
+      if (adapter.append) {
+        if (this.repairTail && await adapter.exists(journal)) {
+          const log = await adapter.read(journal);
+          const complete = log.slice(0, log.lastIndexOf("\n") + 1);
+          if (complete.length !== log.length)
+            await adapter.write(journal, complete);
+          this.journalSize = complete.length;
+        }
+        const delta = {
+          files: Array.from(files, (key) => {
+            var _a;
+            return [key, (_a = this.get(key)) != null ? _a : null];
+          }),
+          queue: Array.from(ops, (key) => {
+            var _a;
+            return [key, (_a = this.pending.get(key)) != null ? _a : null];
+          })
+        };
+        const line = JSON.stringify(delta) + "\n";
+        this.repairTail = true;
+        await adapter.append(journal, line);
+        this.repairTail = false;
+        this.journalSize += line.length;
+      }
+      if (!adapter.append || !this.hasUnsavedChanges() && this.journalSize >= 1024 * 1024 && (this.get(ROOT) || !this.pending.size)) {
+        const snapshot = { ...this.state };
+        if (snapshot[ROOT] && this.pending.size) {
+          Object.assign(snapshot, { [ROOT]: { ...snapshot[ROOT], queue: Array.from(this.pending) } });
+        } else if (this.pending.size) {
+          throw new Error("Link a Drive folder before compacting the queue.");
+        }
+        const temp = path + ".tether-part";
+        const backup = path + ".tether-backup";
+        await adapter.write(temp, JSON.stringify(snapshot));
+        if (await adapter.exists(path)) {
+          if (await adapter.exists(backup))
+            await adapter.remove(backup);
+          await adapter.rename(path, backup);
+        }
+        await adapter.rename(temp, path);
+        if (await adapter.exists(journal))
+          await adapter.remove(journal);
+        this.journalSize = 0;
+      }
+      this.lastSavedAt = Date.now();
+    } catch (error) {
+      for (const key of files)
+        this.dirty.add(key);
+      for (const key of ops)
+        this.changedOps.add(key);
+      throw error;
     }
   }
   shouldSave(changeLimit, maxAgeMs) {
-    return this.dirty && (this.pendingChanges >= changeLimit || Date.now() - this.lastSavedAt >= maxAgeMs);
+    return this.hasUnsavedChanges() && (this.dirty.size + this.changedOps.size >= changeLimit || Date.now() - this.lastSavedAt >= maxAgeMs);
   }
   hasUnsavedChanges() {
-    return this.dirty;
+    return this.dirty.size + this.changedOps.size > 0;
   }
   get(path) {
     return this.state[path];
   }
   set(path, entry) {
-    const previous = this.state[path];
+    const previous = this.get(path);
+    if (previous && JSON.stringify(previous) === JSON.stringify(entry))
+      return;
+    if (previous)
+      this.paths.delete(previous.driveId);
     this.state[path] = entry;
-    if (!previous || previous.driveId !== entry.driveId || previous.lastSyncedMtime !== entry.lastSyncedMtime || previous.remoteMtime !== entry.remoteMtime || previous.etag !== entry.etag) {
-      this.markDirty();
-    }
+    this.paths.set(entry.driveId, path === ROOT ? "" : path);
+    this.dirty.add(path);
   }
   remove(path) {
-    if (Object.prototype.hasOwnProperty.call(this.state, path)) {
-      delete this.state[path];
-      this.markDirty();
+    const previous = this.get(path);
+    if (!previous)
+      return;
+    this.paths.delete(previous.driveId);
+    delete this.state[path];
+    this.dirty.add(path);
+  }
+  move(from, to) {
+    var _a;
+    if (from === to)
+      return;
+    const paths = ((_a = this.get(from)) == null ? void 0 : _a.folder) ? Object.keys(this.state).filter((p) => p === from || p.startsWith(from + "/")) : [from];
+    for (const path of paths) {
+      const other = this.get(to + path.slice(from.length));
+      if (other && !other.deletedAt)
+        throw new Error(`A synced item already exists at ${to}.`);
+    }
+    for (const path of paths) {
+      const entry = this.get(path);
+      if (!entry)
+        continue;
+      this.remove(path);
+      this.set(to + path.slice(from.length), entry);
+    }
+  }
+  indexedPath(path) {
+    for (let slash = path.lastIndexOf("/"); slash > 0; slash = path.lastIndexOf("/", slash - 1)) {
+      const parent = this.pending.get(path.slice(0, slash));
+      if ((parent == null ? void 0 : parent.kind) !== "move" || !parent.folder || !parent.id)
+        continue;
+      const original = this.paths.get(parent.id);
+      if (original)
+        return original + path.slice(slash);
+    }
+    return path;
+  }
+  queue(path, op) {
+    var _a, _b;
+    const source = op.from || path;
+    const previous = this.pending.get(source);
+    const from = (previous == null ? void 0 : previous.from) || this.indexedPath(source);
+    const id = (previous == null ? void 0 : previous.id) || ((_a = this.get(from)) == null ? void 0 : _a.driveId);
+    if (op.kind === "delete" && !id && !previous)
+      return Promise.resolve();
+    if (op.kind === "move") {
+      if (source !== path && !previous && (this.indexedPath(path) === source || !id && ((_b = this.pending.get(path)) == null ? void 0 : _b.kind) === "move"))
+        return Promise.resolve();
+      this.ack(source, previous);
+      if (op.folder) {
+        for (const [key, child] of Array.from(this.pending)) {
+          if (!key.startsWith(source + "/"))
+            continue;
+          this.ack(key, child);
+          this.pending.set(path + key.slice(source.length), { ...child });
+          this.changedOps.add(path + key.slice(source.length));
+        }
+      }
+    }
+    if (op.kind === "write" && (previous == null ? void 0 : previous.kind) === "move")
+      op = { ...previous };
+    else if (op.kind === "write" || op.kind === "move" && (!id || from === path))
+      op = { kind: "write", folder: op.folder, id, retry: op.retry };
+    else
+      op = { ...op, from, id };
+    this.pending.set(path, op);
+    this.changedOps.add(path);
+    return this.save();
+  }
+  ack(path, op) {
+    if (!op || this.pending.get(path) !== op)
+      return;
+    this.pending.delete(path);
+    this.changedOps.add(path);
+  }
+  async archiveConnection() {
+    await this.save();
+    const adapter = this.adapter;
+    const path = this.getStatePath();
+    const files = [path, path + ".journal", path + ".tether-backup"];
+    const existing = [];
+    for (const file of files)
+      if (await adapter.exists(file))
+        existing.push(file);
+    if (!existing.length)
+      return;
+    const folder = this.localDir + "/connection-archive-" + Date.now();
+    let parent = "";
+    for (const part of folder.split("/")) {
+      parent += (parent ? "/" : "") + part;
+      if (!await adapter.exists(parent))
+        await adapter.mkdir(parent);
+    }
+    for (const file of existing) {
+      const dest = folder + "/" + file.split("/").pop();
+      if (typeof adapter.copy === "function")
+        await adapter.copy(file, dest);
+      else
+        await adapter.write(dest, await adapter.read(file));
     }
   }
   clear() {
-    this.state = {};
-    this.markDirty();
-  }
-  markDirty() {
-    this.dirty = true;
-    this.pendingChanges++;
-    this.revision++;
+    for (const key in this.state)
+      this.remove(key);
+    for (const [key, op] of this.pending)
+      this.ack(key, op);
+    this.journalSize = Infinity;
   }
 };
 
@@ -136,8 +337,8 @@ var OAuthManager = class {
   static async generateCodeChallenge(verifier) {
     const encoder = new TextEncoder();
     const data = encoder.encode(verifier);
-    const digest = await window.crypto.subtle.digest("SHA-256", data);
-    return btoa(String.fromCharCode(...new Uint8Array(digest))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    const digest2 = await window.crypto.subtle.digest("SHA-256", data);
+    return btoa(String.fromCharCode(...new Uint8Array(digest2))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   }
   static async getAuthUrl(clientId, codeChallenge, state) {
     const params = new URLSearchParams({
@@ -261,34 +462,34 @@ var SyncDiagnostics = class {
     return [...this.events];
   }
   formatReport(pluginVersion, stats) {
-    const lines = [
+    const lines2 = [
       "Tether Sync Diagnostics",
       "=======================",
       `Generated: ${new Date().toISOString()}`,
       `Plugin version: ${pluginVersion}`
     ];
     if (stats) {
-      lines.push(`Status: ${stats.status}`, `Progress: ${stats.processed}/${stats.totalFiles}`, `Failed: ${stats.failed}`, `Deferred: ${stats.deferred.length}`, `Last sync: ${stats.lastSync || "n/a"}`);
+      lines2.push(`Status: ${stats.status}`, `Progress: ${stats.processed}/${stats.totalFiles}`, `Failed: ${stats.failed}`, `Deferred: ${stats.deferred.length}`, `Last sync: ${stats.lastSync || "n/a"}`);
       if (stats.currentFile) {
-        lines.push(`Current/last file: ${stats.currentFile}`);
+        lines2.push(`Current/last file: ${stats.currentFile}`);
       }
       if (stats.errors.length > 0) {
-        lines.push("", "Recent sync errors:");
+        lines2.push("", "Recent sync errors:");
         for (const err of stats.errors.slice(-20)) {
-          lines.push(`  - ${err.path}: ${err.message}`);
+          lines2.push(`  - ${err.path}: ${err.message}`);
         }
       }
     }
-    lines.push("", "Event log:");
+    lines2.push("", "Event log:");
     for (const event of this.events) {
       const time = new Date(event.timestamp).toISOString();
       const mode = event.mode ? ` [${event.mode}]` : "";
       const path = event.path ? ` (${event.path})` : "";
       const http = event.status ? ` HTTP ${event.status}` : "";
       const reason = event.reason ? ` (${event.reason})` : "";
-      lines.push(`${time} ${event.level.toUpperCase()}${mode}${path}: ${event.message}${http}${reason}`);
+      lines2.push(`${time} ${event.level.toUpperCase()}${mode}${path}: ${event.message}${http}${reason}`);
     }
-    return lines.join("\n");
+    return lines2.join("\n");
   }
   add(level, message, path, status, reason) {
     this.events.push({
@@ -319,7 +520,7 @@ var UPLOAD_REQUEST_TIMEOUT_MS = 12e4;
 var MAX_RETRIES = 6;
 var CHUNK_SIZE = 512 * 1024;
 var CHUNK_THRESHOLD = 256 * 1024;
-var DRIVE_FILE_FIELDS = "id,name,mimeType,createdTime,modifiedTime,md5Checksum,size,parents,trashed";
+var DRIVE_FILE_FIELDS = "id,name,mimeType,createdTime,modifiedTime,md5Checksum,sha256Checksum,version,headRevisionId,appProperties,properties,size,parents,trashed";
 var SessionExpiredError = class extends Error {
   constructor(message = "Session expired. Please log in again.") {
     super(message);
@@ -350,7 +551,11 @@ var RequestQueue = class {
     this.pending = [];
     this.lastRequestAt = 0;
     this.spacingMs = REQUEST_MIN_SPACING_MS;
+    this.rateLimitedUntil = 0;
     this.paceTail = Promise.resolve();
+  }
+  get rateLimited() {
+    return Date.now() < this.rateLimitedUntil;
   }
   schedule(fn) {
     return new Promise((resolve, reject) => {
@@ -366,7 +571,7 @@ var RequestQueue = class {
     });
   }
   pump() {
-    while (this.active < REQUEST_MAX_CONCURRENT && this.pending.length > 0) {
+    while (this.active < (this.rateLimited ? 1 : REQUEST_MAX_CONCURRENT) && this.pending.length > 0) {
       const next = this.pending.shift();
       if (next)
         next();
@@ -391,6 +596,7 @@ var RequestQueue = class {
     this.spacingMs = Math.max(REQUEST_MIN_SPACING_MS, Math.floor(this.spacingMs * 0.9));
   }
   adaptAfterRateLimit() {
+    this.rateLimitedUntil = Date.now() + 15e3;
     this.spacingMs = Math.min(REQUEST_MAX_SPACING_MS, Math.ceil(this.spacingMs * 1.75) + 20);
   }
 };
@@ -405,8 +611,23 @@ var GoogleDriveClient = class {
     this.refreshParams = refreshParams;
     this.folderIdReservations = folderIdReservations;
   }
-  async request(options, retryAuth = true) {
-    return this.requestQueue.schedule(() => this.requestWithRetries(options, retryAuth));
+  get recentRateLimit() {
+    return this.requestQueue.rateLimited;
+  }
+  async request(options, retryAuth = true, retryNetwork = true) {
+    return this.requestQueue.schedule(async () => {
+      if (retryNetwork)
+        return this.requestWithRetries(options, retryAuth);
+      try {
+        const result = await this.executeRequest(options, retryAuth);
+        this.requestQueue.adaptAfterSuccess();
+        return result;
+      } catch (error) {
+        if (error instanceof GoogleDriveApiError && this.isRateLimitError(error.status, error.reason, error.message))
+          this.requestQueue.adaptAfterRateLimit();
+        throw error;
+      }
+    });
   }
   async requestWithRetries(options, retryAuth) {
     let attempt = 0;
@@ -492,7 +713,7 @@ var GoogleDriveClient = class {
   }
   async handleRefresh(options) {
     await this.refreshAccessToken();
-    return this.request(options, false);
+    return this.executeRequest(options, false);
   }
   async refreshAccessToken() {
     if (this.refreshPromise) {
@@ -533,13 +754,14 @@ var GoogleDriveClient = class {
     const input = typeof errorOrResponse === "object" && errorOrResponse !== null ? errorOrResponse : {};
     const status = typeof input.status === "number" ? input.status : 0;
     const text = typeof input.text === "string" ? input.text : "";
-    const json = input.json || this.parseJson(text);
+    const json = this.parseJson(text) || (text ? void 0 : input.json);
     const googleError = json == null ? void 0 : json.error;
     const detail = Array.isArray(googleError == null ? void 0 : googleError.errors) ? googleError.errors[0] : void 0;
     const reason = (detail == null ? void 0 : detail.reason) || (googleError == null ? void 0 : googleError.status) || (googleError == null ? void 0 : googleError.code);
     const message = (googleError == null ? void 0 : googleError.message) || (detail == null ? void 0 : detail.message) || (errorOrResponse instanceof Error ? errorOrResponse.message : "") || text || `Request failed, status ${status || "unknown"}`;
     const hint = this.getApiErrorHint(status, reason, message);
-    return new GoogleDriveApiError(status, `Google Drive API Error: ${message}`, reason, hint);
+    const safeMessage = String(message).replace(/([?&]upload_id=)[^\s&"']+/gi, "$1[redacted]");
+    return new GoogleDriveApiError(status, `Google Drive API Error: ${safeMessage}`, reason, hint);
   }
   parseJson(text) {
     if (!text)
@@ -553,6 +775,9 @@ var GoogleDriveClient = class {
   getApiErrorHint(status, reason, message) {
     const normalizedReason = (reason || "").toLowerCase();
     const normalizedMessage = message.toLowerCase();
+    if (normalizedReason === "storagequotaexceeded" || status === 507) {
+      return "Free up space in Drive, then retry sync.";
+    }
     if (status === 429 || this.isRateLimitError(status, reason, message)) {
       return "Google Drive rate limit reached. Tether will retry automatically; large vaults may take longer to finish.";
     }
@@ -580,6 +805,8 @@ var GoogleDriveClient = class {
     return normalizedReason.includes("ratelimit") || normalizedReason.includes("userlimit") || normalizedReason.includes("sharingratelimit") || normalizedMessage.includes("rate limit") || normalizedMessage.includes("quota");
   }
   isRetryable(status, reason, message) {
+    if (reason === "storageQuotaExceeded" || status === 507)
+      return false;
     return this.isRateLimitError(status, reason, message) || status >= 500;
   }
   getRetryDelayMs(attempt, error) {
@@ -644,6 +871,30 @@ var GoogleDriveClient = class {
     });
     return response.json;
   }
+  async getStartPageToken() {
+    const response = await this.request({
+      url: "https://www.googleapis.com/drive/v3/changes/startPageToken",
+      method: "GET"
+    });
+    if (!response.json.startPageToken)
+      throw new Error("Drive returned no starting change token.");
+    return response.json.startPageToken;
+  }
+  async listChangesPage(pageToken) {
+    const params = new URLSearchParams({
+      pageToken,
+      spaces: "drive",
+      pageSize: "100",
+      fields: `nextPageToken,newStartPageToken,changes(fileId,removed,file(${DRIVE_FILE_FIELDS}))`
+    });
+    const response = await this.request({
+      url: `https://www.googleapis.com/drive/v3/changes?${params}`,
+      method: "GET"
+    });
+    if (!Array.isArray(response.json.changes))
+      throw new Error("Drive returned an incomplete change page.");
+    return response.json;
+  }
   async downloadFileRange(fileId, start, end) {
     const url = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
     const response = await this.request({
@@ -674,8 +925,8 @@ var GoogleDriveClient = class {
     }
     const params = new URLSearchParams({
       q: qParts.join(" and "),
-      fields: `nextPageToken,files(${DRIVE_FILE_FIELDS})`,
-      pageSize: "100",
+      fields: `nextPageToken,incompleteSearch,files(${DRIVE_FILE_FIELDS})`,
+      pageSize: foldersOnly ? "100" : "1000",
       corpora: "user",
       spaces: "drive"
     });
@@ -686,15 +937,18 @@ var GoogleDriveClient = class {
       url: `https://www.googleapis.com/drive/v3/files?${params.toString()}`,
       method: "GET"
     });
+    if (response.json.incompleteSearch || !Array.isArray(response.json.files)) {
+      throw new Error("Drive returned an incomplete folder listing.");
+    }
     return {
-      files: response.json.files || [],
+      files: response.json.files,
       nextPageToken: response.json.nextPageToken
     };
   }
-  async createFolder(name, parentId) {
+  async createFolder(name, parentId, reservedId) {
     var _a;
     const reservationKey = JSON.stringify([parentId || "", name.toLowerCase()]);
-    const reservation = this.reserveFolderId(reservationKey);
+    const reservation = reservedId ? Promise.resolve(reservedId) : this.reserveFolderId(reservationKey);
     const id = await reservation;
     const metadata = {
       id,
@@ -782,14 +1036,19 @@ var GoogleDriveClient = class {
     });
     return response.json;
   }
-  async uploadFile(name, folderId, content, mimeType = "text/markdown", onProgress) {
+  async uploadFile(name, folderId, content, mimeType = "text/markdown", onProgress, reservedId, checkpoint) {
+    const resumed = await this.resumeSavedUpload(checkpoint, content, mimeType, onProgress);
+    if (resumed)
+      return resumed;
     const metadata = {
+      id: reservedId != null ? reservedId : await this.generateFileId(),
       name,
       parents: [folderId],
       mimeType
     };
     const contentLength = this.getContentLength(content);
-    const initUrl = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,mimeType,modifiedTime,md5Checksum,size";
+    const fields = encodeURIComponent(DRIVE_FILE_FIELDS);
+    const initUrl = `https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=${fields}`;
     const initResponse = await this.request({
       url: initUrl,
       method: "POST",
@@ -803,11 +1062,17 @@ var GoogleDriveClient = class {
     const uploadUrl = initResponse.headers["location"] || initResponse.headers["Location"];
     if (!uploadUrl)
       throw new Error("Failed to get resumable upload URL");
-    return this.uploadResumableContent(uploadUrl, content, mimeType, onProgress);
+    if (checkpoint)
+      await checkpoint.save(this.validSessionUrl(uploadUrl));
+    return this.uploadResumableContent(uploadUrl, content, mimeType, onProgress, 0, checkpoint);
   }
-  async updateFile(fileId, content, mimeType = "text/markdown", onProgress) {
+  async updateFile(fileId, content, mimeType = "text/markdown", onProgress, baseRevision, checkpoint) {
+    const resumed = await this.resumeSavedUpload(checkpoint, content, mimeType, onProgress);
+    if (resumed)
+      return resumed;
     const contentLength = this.getContentLength(content);
-    const initUrl = `https://www.googleapis.com/upload/drive/v3/files/${fileId}?uploadType=resumable&fields=id,name,mimeType,modifiedTime,md5Checksum,size`;
+    const fields = encodeURIComponent(DRIVE_FILE_FIELDS);
+    const initUrl = `https://www.googleapis.com/upload/drive/v3/files/${fileId}?uploadType=resumable&fields=${fields}`;
     const initResponse = await this.request({
       url: initUrl,
       method: "PATCH",
@@ -816,17 +1081,90 @@ var GoogleDriveClient = class {
         "X-Upload-Content-Type": mimeType,
         "X-Upload-Content-Length": String(contentLength)
       },
-      body: JSON.stringify({})
+      body: JSON.stringify(baseRevision ? { properties: { tetherBaseRevision: baseRevision } } : {})
     });
     const uploadUrl = initResponse.headers["location"] || initResponse.headers["Location"];
     if (!uploadUrl)
       throw new Error("Failed to get resumable update URL");
-    return this.uploadResumableContent(uploadUrl, content, mimeType, onProgress);
+    if (checkpoint)
+      await checkpoint.save(this.validSessionUrl(uploadUrl));
+    return this.uploadResumableContent(uploadUrl, content, mimeType, onProgress, 0, checkpoint);
   }
-  async uploadResumableContent(uploadUrl, content, mimeType, onProgress) {
+  async preserveIntervening(fileId, base, head) {
+    if (base === head)
+      return [];
+    const url = `https://www.googleapis.com/drive/v3/files/${fileId}/revisions`;
+    const entries = [];
+    const params = new URLSearchParams({ fields: "nextPageToken,revisions(id,keepForever)", pageSize: "1000" });
+    do {
+      const page = (await this.request({ method: "GET", url: `${url}?${params}` })).json;
+      entries.push(...page.revisions);
+      if (!page.nextPageToken)
+        break;
+      params.set("pageToken", page.nextPageToken);
+    } while (true);
+    const start = entries.findIndex((item) => item.id === base);
+    const end = entries.findIndex((item) => item.id === head);
+    if (start < 0 || end <= start)
+      throw new Error("Drive has not confirmed the revision history. Retry sync or check Manage versions.");
+    const intervening = entries.slice(start + 1, end);
+    for (const item of intervening) {
+      if (item.keepForever)
+        continue;
+      const saved = await this.request({
+        method: "PATCH",
+        url: `${url}/${item.id}?fields=id,keepForever`,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ keepForever: true })
+      });
+      if (!saved.json.keepForever)
+        throw new Error("Could not preserve an intervening edit. Check Drive version history.");
+    }
+    return intervening.map((item) => item.id);
+  }
+  validSessionUrl(value) {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || !["www.googleapis.com", "content.googleapis.com"].includes(url.hostname) || url.username || url.password || url.port || !url.pathname.startsWith("/upload/drive/v3/files")) {
+      throw new Error("Drive returned an invalid upload session.");
+    }
+    return url.toString();
+  }
+  async resumeSavedUpload(checkpoint, content, mimeType, progress) {
+    if (!(checkpoint == null ? void 0 : checkpoint.url))
+      return;
+    const url = this.validSessionUrl(checkpoint.url);
     const total = this.getContentLength(content);
-    onProgress == null ? void 0 : onProgress(0, total);
-    if (total <= CHUNK_THRESHOLD) {
+    let response;
+    try {
+      response = await this.request({ url, method: "PUT", headers: { "Content-Range": "bytes */" + total }, body: new ArrayBuffer(0) });
+    } catch (error) {
+      if (error instanceof GoogleDriveApiError && [404, 410].includes(error.status)) {
+        await checkpoint.save(void 0);
+        return;
+      }
+      throw error;
+    }
+    if (response.status === 200 || response.status === 201)
+      return response.json;
+    if (response.status !== 308)
+      throw new Error("Drive did not confirm the upload position.");
+    const range = response.headers.range || response.headers.Range;
+    const match = range && /^bytes=0-(\d+)$/.exec(range);
+    const offset = match ? Number(match[1]) + 1 : range ? NaN : 0;
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= total)
+      throw new Error("Drive returned an invalid upload position.");
+    if (typeof content !== "string" && !(content instanceof ArrayBuffer)) {
+      for (let start = 0; start < offset; start += CHUNK_SIZE) {
+        await content.read(start, Math.min(start + CHUNK_SIZE, offset));
+        await sleep(0);
+      }
+    }
+    return this.uploadResumableContent(url, content, mimeType, progress, offset, checkpoint);
+  }
+  async uploadResumableContent(uploadUrl, content, mimeType, onProgress, initialOffset = 0, checkpoint) {
+    const total = this.getContentLength(content);
+    onProgress == null ? void 0 : onProgress(initialOffset, total);
+    if (initialOffset === 0 && total <= CHUNK_THRESHOLD && (typeof content === "string" || content instanceof ArrayBuffer)) {
       const body = typeof content === "string" ? this.toRequestBody(this.toByteArray(content)) : content;
       const uploadResponse = await this.request({
         url: uploadUrl,
@@ -839,11 +1177,11 @@ var GoogleDriveClient = class {
       onProgress == null ? void 0 : onProgress(total, total);
       return uploadResponse.json;
     }
-    const bytes = this.toByteArray(content);
-    let offset = 0;
+    const bytes = typeof content === "string" || content instanceof ArrayBuffer ? this.toByteArray(content) : content;
+    let offset = initialOffset;
     while (offset < total) {
       const end = Math.min(offset + CHUNK_SIZE, total);
-      const chunk = bytes.subarray(offset, end);
+      const chunk = bytes instanceof Uint8Array ? this.toRequestBody(bytes.subarray(offset, end)) : await bytes.read(offset, end);
       const isLast = end === total;
       const headers = {
         "Content-Range": `bytes ${offset}-${end - 1}/${total}`
@@ -852,19 +1190,22 @@ var GoogleDriveClient = class {
         headers["Content-Type"] = mimeType;
       }
       onProgress == null ? void 0 : onProgress(offset, total);
-      const uploadResponse = await this.request({
-        url: uploadUrl,
-        method: "PUT",
-        headers,
-        body: this.toRequestBody(chunk)
-      });
+      let uploadResponse;
+      try {
+        uploadResponse = await this.request({ url: uploadUrl, method: "PUT", headers, body: chunk }, true, !checkpoint);
+      } catch (error) {
+        if (checkpoint && error instanceof GoogleDriveApiError && [404, 410].includes(error.status))
+          await checkpoint.save(void 0);
+        throw error;
+      }
       offset = end;
       onProgress == null ? void 0 : onProgress(offset, total);
-      if (isLast) {
+      if (isLast && uploadResponse.status !== 308) {
         return uploadResponse.json;
       }
-      if (uploadResponse.status !== 308) {
-        throw new Error(`Unexpected resumable upload response: ${uploadResponse.status}`);
+      const range = uploadResponse.headers.range || uploadResponse.headers.Range;
+      if (uploadResponse.status !== 308 || range !== `bytes=0-${end - 1}`) {
+        throw new Error("Drive did not acknowledge the complete chunk. Retry sync.");
       }
     }
     throw new Error("Resumable upload completed without final response.");
@@ -876,9 +1217,14 @@ var GoogleDriveClient = class {
     });
     return response.json;
   }
-  async deleteFile(fileId) {
-    const url = `https://www.googleapis.com/drive/v3/files/${fileId}`;
-    await this.request({ url, method: "DELETE" });
+  async patchFile(id, metadata) {
+    const response = await this.request({
+      url: `https://www.googleapis.com/drive/v3/files/${id}?fields=${encodeURIComponent(DRIVE_FILE_FIELDS)}`,
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(metadata)
+    });
+    return response.json;
   }
   async trashFile(fileId) {
     const url = `https://www.googleapis.com/drive/v3/files/${fileId}`;
@@ -892,230 +1238,1351 @@ var GoogleDriveClient = class {
 };
 
 // sync/engine.ts
-var import_obsidian5 = require("obsidian");
+var import_obsidian8 = require("obsidian");
+
+// node_modules/@noble/hashes/esm/utils.js
+function isBytes(a) {
+  return a instanceof Uint8Array || ArrayBuffer.isView(a) && a.constructor.name === "Uint8Array";
+}
+function abytes(b, ...lengths) {
+  if (!isBytes(b))
+    throw new Error("Uint8Array expected");
+  if (lengths.length > 0 && !lengths.includes(b.length))
+    throw new Error("Uint8Array expected of length " + lengths + ", got length=" + b.length);
+}
+function aexists(instance, checkFinished = true) {
+  if (instance.destroyed)
+    throw new Error("Hash instance has been destroyed");
+  if (checkFinished && instance.finished)
+    throw new Error("Hash#digest() has already been called");
+}
+function aoutput(out, instance) {
+  abytes(out);
+  const min = instance.outputLen;
+  if (out.length < min) {
+    throw new Error("digestInto() expects output buffer of length at least " + min);
+  }
+}
+function clean(...arrays) {
+  for (let i = 0; i < arrays.length; i++) {
+    arrays[i].fill(0);
+  }
+}
+function createView(arr) {
+  return new DataView(arr.buffer, arr.byteOffset, arr.byteLength);
+}
+function rotr(word, shift) {
+  return word << 32 - shift | word >>> shift;
+}
+var hasHexBuiltin = /* @__PURE__ */ (() => typeof Uint8Array.from([]).toHex === "function" && typeof Uint8Array.fromHex === "function")();
+var hexes = /* @__PURE__ */ Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+function bytesToHex(bytes) {
+  abytes(bytes);
+  if (hasHexBuiltin)
+    return bytes.toHex();
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) {
+    hex += hexes[bytes[i]];
+  }
+  return hex;
+}
+function utf8ToBytes(str) {
+  if (typeof str !== "string")
+    throw new Error("string expected");
+  return new Uint8Array(new TextEncoder().encode(str));
+}
+function toBytes(data) {
+  if (typeof data === "string")
+    data = utf8ToBytes(data);
+  abytes(data);
+  return data;
+}
+var Hash = class {
+};
+function createHasher(hashCons) {
+  const hashC = (msg) => hashCons().update(toBytes(msg)).digest();
+  const tmp = hashCons();
+  hashC.outputLen = tmp.outputLen;
+  hashC.blockLen = tmp.blockLen;
+  hashC.create = () => hashCons();
+  return hashC;
+}
+
+// node_modules/@noble/hashes/esm/_md.js
+function setBigUint64(view, byteOffset, value, isLE) {
+  if (typeof view.setBigUint64 === "function")
+    return view.setBigUint64(byteOffset, value, isLE);
+  const _32n = BigInt(32);
+  const _u32_max = BigInt(4294967295);
+  const wh = Number(value >> _32n & _u32_max);
+  const wl = Number(value & _u32_max);
+  const h = isLE ? 4 : 0;
+  const l = isLE ? 0 : 4;
+  view.setUint32(byteOffset + h, wh, isLE);
+  view.setUint32(byteOffset + l, wl, isLE);
+}
+function Chi(a, b, c) {
+  return a & b ^ ~a & c;
+}
+function Maj(a, b, c) {
+  return a & b ^ a & c ^ b & c;
+}
+var HashMD = class extends Hash {
+  constructor(blockLen, outputLen, padOffset, isLE) {
+    super();
+    this.finished = false;
+    this.length = 0;
+    this.pos = 0;
+    this.destroyed = false;
+    this.blockLen = blockLen;
+    this.outputLen = outputLen;
+    this.padOffset = padOffset;
+    this.isLE = isLE;
+    this.buffer = new Uint8Array(blockLen);
+    this.view = createView(this.buffer);
+  }
+  update(data) {
+    aexists(this);
+    data = toBytes(data);
+    abytes(data);
+    const { view, buffer, blockLen } = this;
+    const len = data.length;
+    for (let pos = 0; pos < len; ) {
+      const take = Math.min(blockLen - this.pos, len - pos);
+      if (take === blockLen) {
+        const dataView = createView(data);
+        for (; blockLen <= len - pos; pos += blockLen)
+          this.process(dataView, pos);
+        continue;
+      }
+      buffer.set(data.subarray(pos, pos + take), this.pos);
+      this.pos += take;
+      pos += take;
+      if (this.pos === blockLen) {
+        this.process(view, 0);
+        this.pos = 0;
+      }
+    }
+    this.length += data.length;
+    this.roundClean();
+    return this;
+  }
+  digestInto(out) {
+    aexists(this);
+    aoutput(out, this);
+    this.finished = true;
+    const { buffer, view, blockLen, isLE } = this;
+    let { pos } = this;
+    buffer[pos++] = 128;
+    clean(this.buffer.subarray(pos));
+    if (this.padOffset > blockLen - pos) {
+      this.process(view, 0);
+      pos = 0;
+    }
+    for (let i = pos; i < blockLen; i++)
+      buffer[i] = 0;
+    setBigUint64(view, blockLen - 8, BigInt(this.length * 8), isLE);
+    this.process(view, 0);
+    const oview = createView(out);
+    const len = this.outputLen;
+    if (len % 4)
+      throw new Error("_sha2: outputLen should be aligned to 32bit");
+    const outLen = len / 4;
+    const state = this.get();
+    if (outLen > state.length)
+      throw new Error("_sha2: outputLen bigger than state");
+    for (let i = 0; i < outLen; i++)
+      oview.setUint32(4 * i, state[i], isLE);
+  }
+  digest() {
+    const { buffer, outputLen } = this;
+    this.digestInto(buffer);
+    const res = buffer.slice(0, outputLen);
+    this.destroy();
+    return res;
+  }
+  _cloneInto(to) {
+    to || (to = new this.constructor());
+    to.set(...this.get());
+    const { blockLen, buffer, length, finished, destroyed, pos } = this;
+    to.destroyed = destroyed;
+    to.finished = finished;
+    to.length = length;
+    to.pos = pos;
+    if (length % blockLen)
+      to.buffer.set(buffer);
+    return to;
+  }
+  clone() {
+    return this._cloneInto();
+  }
+};
+var SHA256_IV = /* @__PURE__ */ Uint32Array.from([
+  1779033703,
+  3144134277,
+  1013904242,
+  2773480762,
+  1359893119,
+  2600822924,
+  528734635,
+  1541459225
+]);
+
+// node_modules/@noble/hashes/esm/sha2.js
+var SHA256_K = /* @__PURE__ */ Uint32Array.from([
+  1116352408,
+  1899447441,
+  3049323471,
+  3921009573,
+  961987163,
+  1508970993,
+  2453635748,
+  2870763221,
+  3624381080,
+  310598401,
+  607225278,
+  1426881987,
+  1925078388,
+  2162078206,
+  2614888103,
+  3248222580,
+  3835390401,
+  4022224774,
+  264347078,
+  604807628,
+  770255983,
+  1249150122,
+  1555081692,
+  1996064986,
+  2554220882,
+  2821834349,
+  2952996808,
+  3210313671,
+  3336571891,
+  3584528711,
+  113926993,
+  338241895,
+  666307205,
+  773529912,
+  1294757372,
+  1396182291,
+  1695183700,
+  1986661051,
+  2177026350,
+  2456956037,
+  2730485921,
+  2820302411,
+  3259730800,
+  3345764771,
+  3516065817,
+  3600352804,
+  4094571909,
+  275423344,
+  430227734,
+  506948616,
+  659060556,
+  883997877,
+  958139571,
+  1322822218,
+  1537002063,
+  1747873779,
+  1955562222,
+  2024104815,
+  2227730452,
+  2361852424,
+  2428436474,
+  2756734187,
+  3204031479,
+  3329325298
+]);
+var SHA256_W = /* @__PURE__ */ new Uint32Array(64);
+var SHA256 = class extends HashMD {
+  constructor(outputLen = 32) {
+    super(64, outputLen, 8, false);
+    this.A = SHA256_IV[0] | 0;
+    this.B = SHA256_IV[1] | 0;
+    this.C = SHA256_IV[2] | 0;
+    this.D = SHA256_IV[3] | 0;
+    this.E = SHA256_IV[4] | 0;
+    this.F = SHA256_IV[5] | 0;
+    this.G = SHA256_IV[6] | 0;
+    this.H = SHA256_IV[7] | 0;
+  }
+  get() {
+    const { A, B, C, D, E, F, G, H } = this;
+    return [A, B, C, D, E, F, G, H];
+  }
+  set(A, B, C, D, E, F, G, H) {
+    this.A = A | 0;
+    this.B = B | 0;
+    this.C = C | 0;
+    this.D = D | 0;
+    this.E = E | 0;
+    this.F = F | 0;
+    this.G = G | 0;
+    this.H = H | 0;
+  }
+  process(view, offset) {
+    for (let i = 0; i < 16; i++, offset += 4)
+      SHA256_W[i] = view.getUint32(offset, false);
+    for (let i = 16; i < 64; i++) {
+      const W15 = SHA256_W[i - 15];
+      const W2 = SHA256_W[i - 2];
+      const s0 = rotr(W15, 7) ^ rotr(W15, 18) ^ W15 >>> 3;
+      const s1 = rotr(W2, 17) ^ rotr(W2, 19) ^ W2 >>> 10;
+      SHA256_W[i] = s1 + SHA256_W[i - 7] + s0 + SHA256_W[i - 16] | 0;
+    }
+    let { A, B, C, D, E, F, G, H } = this;
+    for (let i = 0; i < 64; i++) {
+      const sigma1 = rotr(E, 6) ^ rotr(E, 11) ^ rotr(E, 25);
+      const T1 = H + sigma1 + Chi(E, F, G) + SHA256_K[i] + SHA256_W[i] | 0;
+      const sigma0 = rotr(A, 2) ^ rotr(A, 13) ^ rotr(A, 22);
+      const T2 = sigma0 + Maj(A, B, C) | 0;
+      H = G;
+      G = F;
+      F = E;
+      E = D + T1 | 0;
+      D = C;
+      C = B;
+      B = A;
+      A = T1 + T2 | 0;
+    }
+    A = A + this.A | 0;
+    B = B + this.B | 0;
+    C = C + this.C | 0;
+    D = D + this.D | 0;
+    E = E + this.E | 0;
+    F = F + this.F | 0;
+    G = G + this.G | 0;
+    H = H + this.H | 0;
+    this.set(A, B, C, D, E, F, G, H);
+  }
+  roundClean() {
+    clean(SHA256_W);
+  }
+  destroy() {
+    this.set(0, 0, 0, 0, 0, 0, 0, 0);
+    clean(this.buffer);
+  }
+};
+var sha256 = /* @__PURE__ */ createHasher(() => new SHA256());
+
+// node_modules/@noble/hashes/esm/sha256.js
+var sha2562 = sha256;
+
+// sync/content.ts
+var import_obsidian4 = require("obsidian");
+function digest(bytes) {
+  return bytesToHex(sha2562(new Uint8Array(bytes)));
+}
+async function localContent(adapter, path, stat, check) {
+  var _a;
+  const source = (_a = await openRangeSource(adapter, path, stat.size)) != null ? _a : await adapter.readBinary(path);
+  if (source instanceof ArrayBuffer) {
+    if (source.byteLength !== stat.size)
+      throw new Error("File changed while reading. Retry sync.");
+    if (source.byteLength <= 1024 * 1024)
+      return { checksum: digest(source), content: source };
+  }
+  const hash = sha2562.create();
+  for (let start = 0; start < stat.size; start += 1024 * 1024) {
+    check();
+    const end = Math.min(start + 1024 * 1024, stat.size);
+    hash.update(source instanceof ArrayBuffer ? new Uint8Array(source, start, end - start) : new Uint8Array(await source.read(start, end)));
+    await new Promise((resolve) => window.setTimeout(resolve, 0));
+  }
+  const checksum = bytesToHex(hash.digest());
+  if (source instanceof ArrayBuffer)
+    return { checksum, content: source };
+  const upload = sha2562.create();
+  let position = 0;
+  const content = {
+    byteLength: stat.size,
+    async read(start, end) {
+      check();
+      if (start !== position)
+        throw new Error("Upload position changed. Retry sync.");
+      const part = await source.read(start, end);
+      upload.update(new Uint8Array(part));
+      position = end;
+      if (end === stat.size && bytesToHex(upload.digest()) !== checksum)
+        throw new Error("File changed during upload.");
+      return part;
+    }
+  };
+  return { checksum, content };
+}
+async function openRangeSource(adapter, path, size) {
+  if (size <= 1024 * 1024)
+    return;
+  if (import_obsidian4.Platform.isDesktopApp && !import_obsidian4.Platform.isMobileApp && "getFullPath" in adapter) {
+    const absolute = adapter.getFullPath(path);
+    return {
+      byteLength: size,
+      async read(start, end) {
+        const handle = await require("fs").promises.open(absolute, "r");
+        try {
+          const buffer = new Uint8Array(end - start);
+          const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
+          if (bytesRead !== buffer.length)
+            throw new Error("Short local read. Retry sync.");
+          return buffer.buffer;
+        } finally {
+          await handle.close();
+        }
+      }
+    };
+  }
+  if (adapter.getResourcePath) {
+    let url;
+    const read = async (start, end) => {
+      var _a;
+      const response = await fetch(url, { cache: "no-store", headers: { Range: `bytes=${start}-${end - 1}` } });
+      if (response.status !== 206 || response.headers.get("Content-Range") !== `bytes ${start}-${end - 1}/${size}`) {
+        await ((_a = response.body) == null ? void 0 : _a.cancel());
+        throw new Error("Local resource does not support range reads.");
+      }
+      const bytes = await response.arrayBuffer();
+      if (bytes.byteLength !== end - start)
+        throw new Error("Short local read.");
+      return bytes;
+    };
+    try {
+      url = adapter.getResourcePath(path);
+      await read(0, 1);
+      return { byteLength: size, read };
+    } catch (e) {
+      return;
+    }
+  }
+}
+
+// sync/merge.ts
+var lineKey = (line) => line.replace(/\r?\n$/, "");
+function unique(lines2) {
+  const index = /* @__PURE__ */ new Map();
+  lines2.forEach((line, i) => {
+    const key = lineKey(line);
+    index.set(key, index.has(key) ? -1 : i);
+  });
+  return index;
+}
+function edits(base, next) {
+  const before = unique(base);
+  const after = unique(next);
+  let left = 0;
+  let right = 0;
+  const result = [];
+  function gap(i, j) {
+    let end = i;
+    let limit = j;
+    if (end - left === limit - right) {
+      while (left < end && base[left] === next[right]) {
+        left++;
+        right++;
+      }
+      while (left < end && base[end - 1] === next[limit - 1]) {
+        end--;
+        limit--;
+      }
+    }
+    if (left < end || right < limit)
+      result.push({ start: left, end, text: next.slice(right, limit).join("") });
+    left = i + 1;
+    right = j + 1;
+  }
+  for (let i = 0; i < base.length; i++) {
+    const key = lineKey(base[i]);
+    const j = after.get(key);
+    if (before.get(key) === i && j !== void 0 && j >= right && base[i] === next[j])
+      gap(i, j);
+  }
+  gap(base.length, next.length);
+  return result;
+}
+function lines(text) {
+  return text.match(/[^\n]*\n|[^\n]+$/g) || [];
+}
+function mergeMarkdown(base, local, remote) {
+  if (local === remote || remote === base)
+    return local;
+  if (local === base)
+    return remote;
+  if ([base, local, remote].some((text) => text.includes("\0")))
+    return null;
+  const original = lines(base);
+  const changes = [...edits(original, lines(local)), ...edits(original, lines(remote))];
+  changes.sort((a, b) => a.start - b.start || a.end - b.end);
+  const output = [];
+  let previous;
+  let cursor = 0;
+  for (const change of changes) {
+    if (previous && change.start === previous.start && change.end === previous.end && change.text === previous.text)
+      continue;
+    if (change.start < cursor || change.start === (previous == null ? void 0 : previous.start))
+      return null;
+    output.push(original.slice(cursor, change.start).join(""), change.text);
+    cursor = change.end;
+    previous = change;
+  }
+  return output.join("") + original.slice(cursor).join("");
+}
 
 // ui/sync-view.ts
-var import_obsidian4 = require("obsidian");
-var VIEW_TYPE_SYNC_STATUS = "gdrive-sync-status-view";
-var SyncStatusView = class extends import_obsidian4.ItemView {
+var import_obsidian7 = require("obsidian");
+
+// ui/conflict-view.ts
+var import_obsidian6 = require("obsidian");
+
+// ui/conflict-file-view.ts
+var import_obsidian5 = require("obsidian");
+var VIEW_TYPE_CONFLICT_FILE = "tether-conflict-file-view";
+var MAX_PREVIEW_BYTES = 1024 * 1024;
+var nativeFile = /\.(?:md|canvas|pdf|png|jpe?g|gif|webp|svg|bmp|avif|mp3|wav|ogg|m4a|flac|mp4|webm|mov)$/i;
+var validPath = (path) => !!path && !/^[\\/]|[:\\\0]/.test(path) && !path.split("/").some((part) => !part || part === "." || part === "..");
+async function openConflictFile(app, path, source, name) {
+  if (!validPath(path))
+    throw new Error("Invalid vault file path.");
+  const file = app.vault.getAbstractFileByPath(path);
+  const leaf = app.workspace.getLeaf("tab");
+  if (file instanceof import_obsidian5.TFile && nativeFile.test(path)) {
+    try {
+      await leaf.openFile(file, { active: true });
+      await app.workspace.revealLeaf(leaf);
+      return;
+    } catch (e) {
+    }
+  }
+  await leaf.setViewState({ type: VIEW_TYPE_CONFLICT_FILE, active: true, state: { path, source, name } });
+  await app.workspace.revealLeaf(leaf);
+}
+var ConflictFileView = class extends import_obsidian5.ItemView {
   constructor(leaf) {
     super(leaf);
-    this.stats = {
-      totalFiles: 0,
-      processed: 0,
-      failed: 0,
-      currentFile: "",
-      detail: "",
-      status: "Idle",
-      lastSync: "Never",
-      errors: [],
-      conflicts: [],
-      deferred: []
+    this.path = "";
+    this.source = "device";
+    this.name = "";
+    this.generation = 0;
+  }
+  getViewType() {
+    return VIEW_TYPE_CONFLICT_FILE;
+  }
+  getIcon() {
+    return "file-text";
+  }
+  getDisplayText() {
+    return this.name ? this.name + " (" + (this.source === "drive" ? "Drive" : "Device") + ")" : "Tether file preview";
+  }
+  getState() {
+    return { path: this.path, source: this.source, name: this.name };
+  }
+  async setState(state, result) {
+    const next = state;
+    this.path = typeof (next == null ? void 0 : next.path) === "string" && validPath(next.path) ? next.path : "";
+    this.source = (next == null ? void 0 : next.source) === "drive" ? "drive" : "device";
+    this.name = typeof (next == null ? void 0 : next.name) === "string" ? next.name : this.path.split("/").pop() || "";
+    result.history = true;
+    await this.render();
+  }
+  async onOpen() {
+    await this.render();
+  }
+  async onClose() {
+    this.generation++;
+  }
+  async render() {
+    const generation = ++this.generation;
+    const container = this.contentEl;
+    container.empty();
+    container.addClass("tether-conflict-file");
+    if (!this.path) {
+      container.createEl("p", { text: "No file selected." });
+      return;
+    }
+    container.createEl("h3", { text: this.name || this.path.split("/").pop() });
+    container.createEl("p", { text: (this.source === "drive" ? "Google Drive copy" : "This device") + " \xB7 Read-only preview", cls: "tether-muted" });
+    container.createEl("p", { text: this.path, cls: "tether-muted tether-preview-path" });
+    const body = container.createDiv({ cls: "tether-preview-content", text: "Loading file..." });
+    try {
+      const adapter = this.app.vault.adapter;
+      const stat = await adapter.stat(this.path);
+      if (generation !== this.generation)
+        return;
+      if (!stat || stat.type !== "file") {
+        body.setText("This copy is no longer available.");
+        return;
+      }
+      if (stat.size > MAX_PREVIEW_BYTES) {
+        body.setText("This file is too large for the built-in text preview.");
+        return;
+      }
+      const bytes = await adapter.readBinary(this.path);
+      if (generation !== this.generation)
+        return;
+      if (bytes.byteLength > MAX_PREVIEW_BYTES) {
+        body.setText("This file is too large for the built-in text preview.");
+        return;
+      }
+      let text;
+      try {
+        text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+        if (text.includes("\0"))
+          throw new Error("Binary file");
+      } catch (e) {
+        body.setText("This file type does not have a built-in text preview.");
+        return;
+      }
+      body.empty();
+      body.createEl("pre", { cls: "tether-preview-text", text: text || "(Empty file)", attr: { "aria-label": "File contents" } });
+    } catch (e) {
+      if (generation === this.generation)
+        body.setText("Could not read this copy.");
+    }
+  }
+};
+
+// ui/conflict-view.ts
+var VIEW_TYPE_CONFLICTS = "tether-conflicts-view";
+var noteLines = (text) => text.split(/\r?\n/);
+function changedSections(local, remote, limit = 60) {
+  const a = noteLines(local), b = noteLines(remote);
+  let first = 0, endA = a.length, endB = b.length;
+  while (first < endA && first < endB && a[first] === b[first])
+    first++;
+  while (endA > first && endB > first && a[endA - 1] === b[endB - 1]) {
+    endA--;
+    endB--;
+  }
+  if (first === endA && first === endB)
+    return [];
+  const result = [];
+  let left = first, right = first;
+  const gap = (i, j) => {
+    if (left < i || right < j)
+      result.push({ from: [left + 1, right + 1], lines: [a.slice(left, i), b.slice(right, j)] });
+    left = i + 1;
+    right = j + 1;
+  };
+  const rows = endA - first, cols = endB - first;
+  if (rows && cols && (rows + 1) * (cols + 1) <= 25e4) {
+    const stride = cols + 1;
+    const dp = new Uint32Array((rows + 1) * stride);
+    for (let i2 = rows - 1; i2 >= 0; i2--)
+      for (let j2 = cols - 1; j2 >= 0; j2--) {
+        const k = i2 * stride + j2;
+        dp[k] = a[first + i2] === b[first + j2] ? 1 + dp[k + stride + 1] : Math.max(dp[k + stride], dp[k + 1]);
+      }
+    let i = 0, j = 0;
+    while (i < rows && j < cols && result.length < limit) {
+      if (a[first + i] === b[first + j]) {
+        gap(first + i, first + j);
+        i++;
+        j++;
+      } else if (dp[(i + 1) * stride + j] >= dp[i * stride + j + 1])
+        i++;
+      else
+        j++;
+    }
+  } else if (rows && cols) {
+    const unique2 = (lines2, end) => {
+      const seen = /* @__PURE__ */ new Map();
+      for (let i = first; i < end; i++)
+        seen.set(lines2[i], seen.has(lines2[i]) ? -1 : i);
+      return seen;
     };
+    const localPositions = unique2(a, endA), remotePositions = unique2(b, endB);
+    for (let i = first; i < endA && result.length < limit; i++) {
+      const j = remotePositions.get(a[i]);
+      if (localPositions.get(a[i]) === i && j !== void 0 && j >= right)
+        gap(i, j);
+    }
+  }
+  gap(endA, endB);
+  return result;
+}
+function twoWayDraft(local, remote) {
+  if (!local || local === remote)
+    return remote;
+  if (!remote)
+    return local;
+  const lines2 = noteLines(local);
+  const changes = changedSections(local, remote, Infinity);
+  if (!changes.length)
+    return local;
+  const merged = [];
+  let cursor = 0;
+  for (const section of changes) {
+    const start = section.from[0] - 1;
+    for (let i = cursor; i < start; i++)
+      merged.push(lines2[i]);
+    for (const line of section.lines[0])
+      merged.push(line);
+    for (const line of section.lines[1])
+      merged.push(line);
+    cursor = start + section.lines[0].length;
+  }
+  for (let i = cursor; i < lines2.length; i++)
+    merged.push(lines2[i]);
+  return merged.join(local.includes("\r\n") ? "\r\n" : "\n");
+}
+function reviewEdits(base, version, side) {
+  const result = [];
+  for (const section of changedSections(base, version, Infinity)) {
+    const start = section.from[0] - 1;
+    const before = section.lines[0], after = section.lines[1];
+    if (before.length === after.length) {
+      for (let i = 0; i < before.length; i++)
+        if (before[i] !== after[i])
+          result.push({ start: start + i, end: start + i + 1, lines: [after[i]], side });
+    } else
+      result.push({ start, end: start + before.length, lines: after, side });
+  }
+  return result;
+}
+function reviewMerge(base, local, remote) {
+  const original = noteLines(base);
+  const edits2 = [...reviewEdits(base, local, 0), ...reviewEdits(base, remote, 1)];
+  edits2.sort((a, b) => a.start - b.start || a.end - b.end || a.side - b.side);
+  const output = [];
+  const conflicts = [];
+  let cursor = 0;
+  const offsets = [0, 0];
+  let at = 0;
+  const append = (target, source, start = 0, end = source.length) => {
+    for (let i = start; i < end; i++)
+      target.push(source[i]);
+  };
+  while (at < edits2.length) {
+    const first = edits2[at++];
+    const group = [first];
+    const start = first.start;
+    let end = first.end;
+    while (at < edits2.length) {
+      const next = edits2[at];
+      if (!(next.start < end || start === end && next.start === start && next.end === start))
+        break;
+      group.push(next);
+      end = Math.max(end, next.end);
+      at++;
+    }
+    append(output, original, cursor, start);
+    const variants = [0, 1].map((side) => {
+      const text = [];
+      let pos = start;
+      for (const edit of group)
+        if (edit.side === side) {
+          append(text, original, pos, edit.start);
+          append(text, edit.lines);
+          pos = edit.end;
+        }
+      append(text, original, pos, end);
+      return text;
+    });
+    const has = [0, 1].map((side) => group.some((edit) => edit.side === side));
+    const equal = variants[0].length === variants[1].length && variants[0].every((line, i) => line === variants[1][i]);
+    if (has[0] && has[1] && !equal) {
+      conflicts.push({ from: [start + offsets[0] + 1, start + offsets[1] + 1], lines: variants });
+      if (!variants[0].length)
+        append(output, variants[1]);
+      else if (!variants[1].length)
+        append(output, variants[0]);
+      else
+        append(output, noteLines(twoWayDraft(variants[0].join("\n"), variants[1].join("\n"))));
+    } else
+      append(output, has[0] ? variants[0] : variants[1]);
+    for (let side = 0; side < 2; side++)
+      offsets[side] += variants[side].length - (end - start);
+    cursor = end;
+  }
+  append(output, original, cursor);
+  return { draft: output.join(local.includes("\r\n") ? "\r\n" : "\n"), conflicts };
+}
+function proposedMerge(local, remote, base) {
+  return base === void 0 ? twoWayDraft(local, remote) : reviewMerge(base, local, remote).draft;
+}
+function renderChanges(target, sections, side, verifiedBase = false) {
+  target.empty();
+  if (!sections.length) {
+    target.createEl("p", { text: verifiedBase ? "No overlapping edits." : "No textual differences found.", cls: "tether-review-empty" });
+    return;
+  }
+  for (const [index, section] of sections.entries()) {
+    const lines2 = section.lines[side];
+    const block = target.createDiv({ cls: "tether-review-change" + (!lines2.length ? " is-absent" : "") });
+    const from = section.from[side];
+    const range = lines2.length === 1 ? "Line " + from : lines2.length > 1 ? "Lines " + from + "\u2013" + (from + lines2.length - 1) : "No corresponding text";
+    const title = block.createDiv({ cls: "tether-review-change-label" });
+    title.createEl("strong", { text: "Difference " + (index + 1) });
+    title.createEl("span", { text: range });
+    block.createDiv({ cls: "tether-review-change-content", text: lines2.length ? lines2.every((line) => line.length === 0) ? lines2.length === 1 ? "(Blank line)" : "(" + lines2.length + " blank lines)" : lines2.join("\n") : "This section is not present in this version." });
+  }
+}
+var ConflictView = class extends import_obsidian6.ItemView {
+  constructor(leaf) {
+    super(leaf);
+    this.reviews = /* @__PURE__ */ new Map();
+    this.drafts = /* @__PURE__ */ new Map();
+    this.selected = "";
+    this.currentKey = "";
+    this.generation = 0;
+    this.actions = [];
+    this.busy = false;
+    this.saving = false;
+    this.waiting = /* @__PURE__ */ new Map();
+  }
+  getViewType() {
+    return VIEW_TYPE_CONFLICTS;
+  }
+  getDisplayText() {
+    return "Tether conflicts";
+  }
+  getIcon() {
+    return "git-merge";
+  }
+  get plugin() {
+    return this.app.plugins.getPlugin("tether");
+  }
+  async onOpen() {
+    var _a, _b;
+    const container = this.containerEl.children[1];
+    container.empty();
+    container.addClass("tether-conflict-workspace");
+    const body = container.createDiv({ cls: "tether-review" });
+    this.fileHeading = body.createDiv({ cls: "tether-review-header" });
+    this.message = body.createEl("p", { cls: "tether-review-status", attr: { role: "status" } });
+    this.panel = body.createDiv({ cls: "tether-review-panel" });
+    this.currentKey = "";
+    this.updateStats(((_b = (_a = this.plugin) == null ? void 0 : _a.syncEngine) == null ? void 0 : _b.stats) || {});
+  }
+  async onClose() {
+    this.generation++;
+    this.panel = void 0;
+    this.fileHeading = void 0;
+    this.message = void 0;
+    this.actions = [];
+    this.drafts.clear();
+    this.reviews.clear();
+    this.waiting.clear();
+  }
+  updateStats(stats) {
+    var _a, _b, _c, _d;
+    if (!this.panel)
+      return;
+    const plugin = this.plugin;
+    this.busy = !!(plugin == null ? void 0 : plugin.isSyncing) || stats.status === "Syncing";
+    const incomplete = this.busy || stats.failed || stats.status === "Offline" || stats.status === "Stopped";
+    const incoming = incomplete ? new Map(this.reviews) : /* @__PURE__ */ new Map();
+    this.waiting.clear();
+    for (const conflict of (_a = stats.conflicts) != null ? _a : []) {
+      incoming.set(conflict.originalPath, { path: conflict.originalPath, conflict });
+    }
+    for (const item of (_b = stats.deferred) != null ? _b : []) {
+      const entry = (_c = plugin == null ? void 0 : plugin.stateManager) == null ? void 0 : _c.get(item.path);
+      if ((_d = entry == null ? void 0 : entry.preserved) == null ? void 0 : _d.length) {
+        incoming.set(item.path, { path: item.path, driveId: entry.driveId, revisions: entry.preserved });
+      } else {
+        const review = this.reviews.get(item.path);
+        if (review && "conflict" in review && !incoming.has(item.path)) {
+          incoming.set(item.path, review);
+          this.waiting.set(item.path, item.reason);
+        }
+      }
+    }
+    const changed = incoming.size !== this.reviews.size || [...incoming.keys()].some((path) => !this.reviews.has(path));
+    this.reviews = incoming;
+    if (!incoming.has(this.selected))
+      this.selected = incoming.keys().next().value || "";
+    if (changed || !this.currentKey)
+      this.renderNavigation();
+    this.showSelected();
+  }
+  renderNavigation() {
+    const nav = this.fileHeading;
+    nav.empty();
+    if (!this.selected)
+      return;
+    const slash = this.selected.lastIndexOf("/");
+    const title = nav.createDiv({ cls: "tether-review-filename" });
+    title.createEl("h2", { text: this.selected.slice(slash + 1) });
+    if (slash >= 0)
+      title.createEl("p", { text: this.selected.slice(0, slash), cls: "tether-muted" });
+    if (this.reviews.size < 2)
+      return;
+    const paths = [...this.reviews.keys()];
+    const label = nav.createEl("label", { cls: "tether-review-picker" });
+    label.createEl("span", { text: paths.indexOf(this.selected) + 1 + " of " + paths.length, attr: { "aria-live": "polite" } });
+    const select = label.createEl("select", { attr: { "aria-label": "Choose a conflict" } });
+    for (const path of paths)
+      select.createEl("option", { text: path, value: path });
+    select.value = this.selected;
+    select.addEventListener("change", () => {
+      if (!this.reviews.has(select.value))
+        return;
+      this.selected = select.value;
+      this.renderNavigation();
+      this.showSelected();
+      this.containerEl.children[1].scrollTop = 0;
+    });
+  }
+  showSelected() {
+    const panel = this.panel;
+    const review = this.reviews.get(this.selected);
+    const key = review ? JSON.stringify(review) : this.busy ? "checking" : "empty";
+    const message = this.message;
+    const hint = this.busy ? "You can compare now. Save when sync finishes." : this.waiting.get(this.selected);
+    message.hidden = !review || !hint;
+    if (review && hint && message.textContent !== hint)
+      message.setText(hint);
+    for (const button of this.actions)
+      button.disabled = this.busy || this.saving;
+    if (key === this.currentKey)
+      return;
+    this.currentKey = key;
+    const generation = ++this.generation;
+    panel.empty();
+    this.actions = [];
+    if (!review) {
+      panel.createEl("h3", { text: this.busy ? "Checking for conflicts\u2026" : "No conflicts to review" });
+      panel.createEl("p", { cls: "tether-muted", text: this.busy ? "Files will appear here as Tether finds them." : "New conflicts will appear here automatically." });
+      if (!this.busy)
+        panel.createEl("button", { text: "Sync now" }).onClickEvent(() => {
+          var _a;
+          return (_a = this.plugin) == null ? void 0 : _a.manualSync();
+        });
+    } else if ("driveId" in review) {
+      panel.createEl("p", { text: "Two uploads overlapped. In Drive, open Manage versions and save any copies you need." });
+      panel.createEl("a", { text: "Open in Drive", href: "https://drive.google.com/open?id=" + encodeURIComponent(review.driveId), cls: "external-link" });
+      this.action(panel, "I reviewed the versions", () => this.save(review, key));
+    } else {
+      void this.compare(panel, review, generation, key);
+    }
+  }
+  action(parent, label, run) {
+    const button = parent.createEl("button", { text: label, cls: "tether-review-action" });
+    button.disabled = this.busy || this.saving;
+    button.onClickEvent(run);
+    this.actions.push(button);
+  }
+  async save(review, key, choice, draft) {
+    var _a;
+    const plugin = this.plugin;
+    if (!plugin || this.saving || plugin.isSyncing || this.busy || this.currentKey !== key)
+      return;
+    this.saving = true;
+    for (const button of this.actions)
+      button.disabled = true;
+    try {
+      if ("driveId" in review) {
+        if (!window.confirm("Have you saved the versions you want to keep from Google Drive?"))
+          return;
+        await plugin.syncEngine.reviewedVersions(review.path);
+      } else
+        await plugin.syncEngine.resolveConflict(review.conflict, choice, draft);
+      await plugin.manualSync({ revealStatus: false });
+      const stats = plugin.syncEngine.stats;
+      const pending = (_a = stats.deferred) == null ? void 0 : _a.find((item) => item.path === review.path);
+      if (pending)
+        new import_obsidian6.Notice(pending.reason);
+      else if (!stats.failed && !stats.conflicts.some((item) => item.originalPath === review.path))
+        this.drafts.delete(key);
+    } catch (error) {
+      new import_obsidian6.Notice(String(error));
+    } finally {
+      this.saving = false;
+      for (const button of this.actions)
+        button.disabled = this.busy;
+    }
+  }
+  async openFile(path, source, name) {
+    try {
+      await openConflictFile(this.app, path, source, name);
+    } catch (e) {
+      new import_obsidian6.Notice("Could not open this copy.");
+    }
+  }
+  async compare(panel, review, generation, key) {
+    var _a, _b, _c, _d;
+    const paths = [review.path, review.conflict.path];
+    const markdown = /\.md$/i.test(review.path);
+    const tabs = panel.createDiv({ cls: "tether-review-tabs" });
+    tabs.hidden = true;
+    const comparisonHint = panel.createEl("p", { cls: "tether-review-comparison-hint" });
+    comparisonHint.hidden = true;
+    const copies = panel.createDiv({ cls: "tether-review-copies" });
+    const texts = ["This device", "Google Drive"].map((label, i) => {
+      const copy = copies.createEl("section", { cls: "tether-review-copy " + (i === 0 ? "tether-review-device" : "tether-review-drive") });
+      const row = copy.createDiv({ cls: "tether-review-source" });
+      row.createEl("h3", { text: label });
+      row.createEl("button", { text: "Open", attr: { "aria-label": "Open " + label + " copy" } }).onClickEvent(() => this.openFile(paths[i], i === 0 ? "device" : "drive", review.path.split("/").pop() || review.path));
+      return copy.createDiv({ cls: "tether-review-text", text: markdown ? "Loading\u2026" : "Open the file to compare." });
+    });
+    const choiceSection = panel.createDiv({ cls: "tether-review-resolution" });
+    choiceSection.createEl("h3", { text: "Choose which copy to keep" });
+    choiceSection.createEl("p", { text: markdown ? "This keeps the entire chosen note." : "This keeps the entire chosen file.", cls: "tether-muted" });
+    const choices = choiceSection.createDiv({ cls: "tether-review-choices" });
+    this.action(choices, "Keep device copy", () => this.save(review, key, "local"));
+    this.action(choices, "Keep Drive copy", () => this.save(review, key, "remote"));
+    if (!markdown)
+      return;
+    const adapter = this.app.vault.adapter;
+    let notes;
+    try {
+      const stats = await Promise.all(paths.map((path) => adapter.stat(path)));
+      if (generation !== this.generation)
+        return;
+      if (stats.some((stat) => !stat || stat.size > 512 * 1024)) {
+        texts.forEach((text) => text.setText("Open the note to compare."));
+        return;
+      }
+      notes = await Promise.all(paths.map((path) => adapter.read(path)));
+    } catch (e) {
+      if (generation === this.generation)
+        texts.forEach((text) => text.setText("Preview unavailable. Open the note to compare."));
+      return;
+    }
+    if (generation !== this.generation)
+      return;
+    const base = await ((_c = (_b = (_a = this.plugin) == null ? void 0 : _a.syncEngine) == null ? void 0 : _b.readConflictBase) == null ? void 0 : _c.call(_b, review.conflict));
+    if (generation !== this.generation)
+      return;
+    const reviewed = typeof base === "string" ? reviewMerge(base, notes[0], notes[1]) : void 0;
+    const changes = reviewed ? reviewed.conflicts : changedSections(notes[0], notes[1]);
+    const editor = panel.createDiv({ cls: "tether-review-editor" });
+    editor.createEl("p", { cls: "tether-muted", text: reviewed ? "Non-conflicting edits are combined in place. Conflicting Drive text follows device text. Review before saving." : "No common saved version is available. Both differing copies are kept in this draft. Review before saving." });
+    const draft = editor.createEl("textarea", { attr: { "aria-label": "Merged note" } });
+    draft.value = (_d = this.drafts.get(key)) != null ? _d : reviewed ? reviewed.draft : proposedMerge(notes[0], notes[1]);
+    draft.addEventListener("input", () => this.drafts.set(key, draft.value));
+    this.action(editor, "Save merged note", () => this.save(review, key, "merged", draft.value));
+    const buttons = ["Changes", "Full notes", "Merge"].map((label, i) => {
+      const button = tabs.createEl("button", { text: label });
+      button.onClickEvent(() => show(i));
+      return button;
+    });
+    const show = (index) => {
+      buttons.forEach((button, i) => button.setAttribute("aria-pressed", String(index === i)));
+      editor.hidden = index !== 2;
+      choiceSection.hidden = copies.hidden = !editor.hidden;
+      comparisonHint.hidden = !editor.hidden;
+      if (editor.hidden) {
+        comparisonHint.setText(index === 0 ? reviewed ? "Only overlapping edits are shown." : "No common saved version. Compare the differences in both copies." : "Both notes in full (Markdown source).");
+        texts.forEach((text, i) => {
+          text.empty();
+          if (index === 0)
+            renderChanges(text, changes, i, !!reviewed);
+          else
+            text.createDiv({ cls: "tether-review-full-note", text: notes[i] || "Empty note" });
+        });
+      }
+    };
+    tabs.hidden = false;
+    show(this.drafts.has(key) ? 2 : 0);
+  }
+};
+
+// ui/sync-view.ts
+var VIEW_TYPE_SYNC_STATUS = "gdrive-sync-status-view";
+var emptyStats = () => ({ totalFiles: 0, processed: 0, failed: 0, currentFile: "", detail: "", status: "Idle", lastSync: "", errors: [], conflicts: [], deferred: [] });
+var fileName = (path) => path.split("/").pop() || path;
+function visibleDeferred(stats) {
+  var _a;
+  if (!((_a = stats.previousWaiting) == null ? void 0 : _a.length))
+    return stats.deferred;
+  const byPath = new Map(stats.previousWaiting.map((item) => [item.path, item]));
+  for (const item of stats.deferred)
+    byPath.set(item.path, item);
+  return [...byPath.values()];
+}
+var isWaitingForClose = (item) => item.action === "close-note";
+function isQuietCloudCheck(stats, pendingCount) {
+  var _a;
+  return !!stats.backgroundCheck && stats.status === "Syncing" && !pendingCount && !stats.discovery && !stats.failed && !stats.conflicts.length && !stats.deferred.length && stats.totalFiles < 20 && !stats.transfer && !((_a = stats.activeFiles) == null ? void 0 : _a.some((file) => !!file.transfer));
+}
+function showSyncProgress(stats, pendingCount) {
+  var _a, _b, _c;
+  if (!stats.automatic || !stats.lastSync || stats.discovery || stats.totalFiles > 3 || pendingCount > 1 || ((_b = (_a = stats.activeFiles) == null ? void 0 : _a.length) != null ? _b : 0) > 1)
+    return true;
+  const transfers = [stats.transfer, ...((_c = stats.activeFiles) != null ? _c : []).map((file) => file.transfer)];
+  return transfers.some((transfer) => transfer && (!/\.md$/i.test(transfer.path) || transfer.total >= 128 * 1024));
+}
+function statusBarLabel(stats, pendingCount) {
+  if (["Syncing", "Pending"].includes(stats.status) && visibleDeferred(stats).some(isWaitingForClose))
+    return "Waiting for note to close";
+  if (isQuietCloudCheck(stats, pendingCount))
+    return "Synced";
+  if (stats.status === "Pending" && !stats.deferred.length && !stats.failed && !stats.conflicts.length)
+    return "Changes to sync";
+  if (stats.status === "Syncing" && pendingCount)
+    return "Changes to sync";
+  return stats.status;
+}
+var SyncStatusView = class extends import_obsidian7.ItemView {
+  constructor(leaf) {
+    super(leaf);
+    this.stats = emptyStats();
+    this.idleSignature = "";
   }
   getViewType() {
     return VIEW_TYPE_SYNC_STATUS;
   }
   getDisplayText() {
-    return "Google Drive Sync";
+    return "Tether";
   }
   getIcon() {
     return "cloud";
   }
+  get plugin() {
+    return this.app.plugins.getPlugin("tether");
+  }
   async onOpen() {
-    const plugin = this.app.plugins.getPlugin("tether");
-    if (plugin && plugin.syncEngine) {
-      this.stats = { ...plugin.syncEngine.stats };
-    }
-    this.render();
+    var _a, _b;
+    this.idleSignature = "";
+    this.updateStats(((_b = (_a = this.plugin) == null ? void 0 : _a.syncEngine) == null ? void 0 : _b.stats) || {});
   }
   updateStats(newStats) {
     this.stats = { ...this.stats, ...newStats };
     this.render();
   }
   render() {
-    var _a, _b;
+    var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l;
     const container = this.containerEl.children[1];
+    const wasExpanded = ((_a = container.querySelector(".tether-details")) == null ? void 0 : _a.open) || false;
+    const plugin = this.plugin;
+    const settings = plugin == null ? void 0 : plugin.settings;
+    const busy = !!(plugin == null ? void 0 : plugin.isSyncing) && !["Synced", "Failed", "Conflict", "Pending", "Offline", "Session expired", "Stopped", "Auto sync stopped"].includes(this.stats.status);
+    const linked = !!(settings == null ? void 0 : settings.folderId) && !!(settings == null ? void 0 : settings.accessToken);
+    const auto = linked && !(settings == null ? void 0 : settings.syncPaused) && (settings == null ? void 0 : settings.syncInterval) > 0;
+    const pending = new Set((_b = plugin == null ? void 0 : plugin.stateManager) == null ? void 0 : _b.pending.keys());
+    const deferred = visibleDeferred(this.stats);
+    const waiting = deferred.filter(isWaitingForClose);
+    for (const item of deferred)
+      pending.add(item.path);
+    const reviewed = deferred.filter((item) => {
+      var _a2, _b2, _c2;
+      return (_c2 = (_b2 = (_a2 = plugin == null ? void 0 : plugin.stateManager) == null ? void 0 : _a2.get(item.path)) == null ? void 0 : _b2.preserved) == null ? void 0 : _c2.length;
+    });
+    const conflicts = this.stats.conflicts.length + reviewed.length;
+    const quietCheck = linked && isQuietCloudCheck(this.stats, pending.size);
+    const syncing = busy && !quietCheck;
+    const hasTransfer = !!this.stats.transfer || !!((_c = this.stats.activeFiles) == null ? void 0 : _c.some((file) => !!file.transfer));
+    const waitingPaths = new Set(waiting.map((item) => item.path));
+    const pendingNotWaiting = [...pending].filter((path) => !waitingPaths.has(path)).length;
+    const detailedProgress = syncing && showSyncProgress(this.stats, pendingNotWaiting) && (!waiting.length || !this.stats.automatic || this.stats.discovery || hasTransfer || pendingNotWaiting > 0);
+    const routinePending = auto && pending.size > 0 && !deferred.length && !this.stats.failed && !conflicts && this.stats.status === "Pending";
+    let title = "Ready to sync", description = "Changes made here and in Drive stay in sync.";
+    if (!linked) {
+      title = "Connect Google Drive";
+      description = "Finish setup in Tether settings to begin.";
+    } else if (waiting.length && !["Offline", "Failed", "Session expired"].includes(this.stats.status)) {
+      title = waiting.length === 1 ? "Close a note to finish syncing" : `Close ${waiting.length} notes to finish syncing`;
+      description = waiting.length === 1 ? `Close ${fileName(waiting[0].path)}'s tab, not Obsidian. ` : "Close the note tabs listed below, not Obsidian. ";
+      description += auto ? "Tether will retry automatically." : "Select Sync now after closing.";
+    } else if (syncing || routinePending) {
+      title = this.stats.lastSync ? "Syncing changes" : "Syncing your vault";
+      description = this.stats.discovery ? "Keep Obsidian open while your vault downloads." : "Your changes are saved here and will sync while Obsidian is open.";
+    } else if (conflicts) {
+      title = "Needs your review";
+      description = "Some files have different versions. Your copies are kept safe.";
+    } else if (this.stats.status === "Offline") {
+      title = "Offline";
+      description = "Your changes stay on this device until you reconnect.";
+    } else if (this.stats.failed || this.stats.status === "Failed") {
+      title = "Sync needs attention";
+      description = "Open the details for the reason and try again.";
+    } else if (pending.size) {
+      title = "Changes pending";
+      description = "Some files are waiting to sync. See details below.";
+    } else if (this.stats.status === "Synced" || quietCheck) {
+      title = "Up to date";
+      description = "No known changes are waiting to sync.";
+    } else if (!auto) {
+      title = "Automatic sync is off";
+      description = "Turn it on in settings, or sync manually.";
+    }
+    const statusClass = waiting.length ? "is-attention" : syncing || routinePending ? "is-syncing" : this.stats.failed ? "is-error" : conflicts || pending.size ? "is-attention" : (this.stats.status === "Synced" || quietCheck) && linked ? "is-synced" : "is-idle";
+    const idleSignature = !detailedProgress ? JSON.stringify([
+      linked,
+      auto,
+      settings == null ? void 0 : settings.folderName,
+      (_e = (_d = plugin == null ? void 0 : plugin.stateManager) == null ? void 0 : _d.get("__VAULT_ROOT__")) == null ? void 0 : _e.remoteName,
+      this.stats.failed,
+      conflicts,
+      deferred.slice(0, 20),
+      this.stats.errors.slice(-10)
+    ]) : "";
+    if (idleSignature && idleSignature === this.idleSignature) {
+      const setText = (selector, value) => {
+        const element = container.querySelector(selector);
+        if (element && element.textContent !== value)
+          element.setText(value);
+      };
+      setText(".tether-status-title", title);
+      setText(".tether-status-description", description);
+      setText(".tether-last-sync", this.stats.lastSync || "Not yet");
+      setText(".tether-pending-value", String(pending.size));
+      const status2 = container.querySelector(".tether-status-overview");
+      if (status2)
+        status2.className = "tether-status-overview " + statusClass;
+      const metric = container.querySelector(".tether-pending-metric");
+      if (metric)
+        metric.className = "tether-dashboard-metric tether-pending-metric" + (pending.size > 0 ? " has-items" : "");
+      return;
+    }
+    this.idleSignature = idleSignature;
     container.empty();
     container.addClass("gdrive-sync-view");
-    container.createEl("h3", { text: "Sync Status" });
-    this.createSyncActions(container);
-    this.createDiagnosticsActions(container);
-    const statsGrid = container.createDiv({ cls: "sync-stats-grid" });
-    this.createStat(statsGrid, "Status", this.stats.status);
-    this.createStat(statsGrid, "Progress", `${this.stats.processed} / ${this.stats.totalFiles}`);
-    this.createStat(statsGrid, "Conflicts", this.stats.conflicts.length.toString(), this.stats.conflicts.length > 0 ? "text-warning" : "");
-    this.createStat(statsGrid, "Deferred", this.stats.deferred.length.toString(), this.stats.deferred.length > 0 ? "text-accent" : "");
-    this.createStat(statsGrid, "Failed", this.stats.failed.toString(), this.stats.failed > 0 ? "text-error" : "");
-    const plugin = this.app.plugins.getPlugin("tether");
-    if (plugin) {
-      this.createStat(statsGrid, "Auto Sync", ((_a = plugin.settings) == null ? void 0 : _a.syncPaused) ? "Stopped" : "On", ((_b = plugin.settings) == null ? void 0 : _b.syncPaused) ? "text-warning" : "");
-    }
-    if (this.stats.currentFile) {
-      container.createEl("p", { text: `Currently: ${this.stats.currentFile}`, cls: "current-file-text" });
-    }
-    if (this.stats.detail) {
-      container.createEl("p", { text: this.stats.detail, cls: "sync-detail-text" });
-    }
-    if (this.stats.totalFiles > 0 && this.stats.status !== "Idle") {
-      const pct = Math.min(100, Math.round(this.stats.processed / this.stats.totalFiles * 100));
-      const bar = container.createDiv({ cls: "sync-progress-bar" });
-      const fill = bar.createDiv({ cls: "sync-progress-fill" });
-      fill.style.width = `${pct}%`;
-      container.createEl("p", { text: `${pct}% of vault items checked`, cls: "sync-progress-label" });
-    }
-    if (this.stats.conflicts.length > 0) {
-      container.createEl("h4", { text: "\u{1F6A9} Conflicts (Needs Review)" });
-      const conflictList = container.createDiv({ cls: "sync-conflict-list" });
-      this.stats.conflicts.forEach((conflict) => {
-        const item = conflictList.createDiv({ cls: "conflict-item" });
-        const info = item.createDiv({ cls: "conflict-info" });
-        info.createEl("b", { text: conflict.path.split("/").pop() || conflict.path });
-        info.createEl("p", { text: `Original: ${conflict.originalPath}`, cls: "conflict-original-path" });
-        const btnContainer = item.createDiv({ cls: "conflict-buttons" });
-        const openBtn = btnContainer.createEl("button", { text: "Open", cls: "mod-cta conflict-open-btn" });
-        openBtn.onClickEvent(async () => {
-          try {
-            const file = this.app.vault.getAbstractFileByPath(conflict.path);
-            if (file instanceof import_obsidian4.TFile) {
-              await this.app.workspace.getLeaf(true).openFile(file);
-            } else if (this.isConfigPath(conflict.path)) {
-              new import_obsidian4.Notice("Cannot open hidden config files directly in the editor. Please use an external editor or a File Explorer plugin to view this file.");
-            } else {
-              await this.app.workspace.openLinkText(conflict.path, "", true);
-            }
-          } catch (e) {
-            console.error("Failed to open conflict file", e);
-            new import_obsidian4.Notice("Failed to open file: " + e.message);
-          }
-        });
-        const delBtn = btnContainer.createEl("button", { text: "Delete", cls: "mod-warning conflict-del-btn" });
-        delBtn.onClickEvent(async () => {
-          if (confirm(`Are you sure you want to delete this conflict file?
-${conflict.path}`)) {
-            try {
-              await this.app.vault.adapter.remove(conflict.path);
-              this.stats.conflicts = this.stats.conflicts.filter((c) => c.path !== conflict.path);
-              this.render();
-              new import_obsidian4.Notice("Conflict file deleted.");
-            } catch (e) {
-              new import_obsidian4.Notice("Failed to delete file: " + e.message);
-            }
-          }
-        });
-      });
-    }
-    if (this.stats.deferred.length > 0) {
-      container.createEl("h4", { text: "Deferred (Active Edits)" });
-      const deferredList = container.createDiv({ cls: "sync-deferred-list" });
-      this.stats.deferred.slice(-10).reverse().forEach((deferred) => {
-        const item = deferredList.createDiv({ cls: "deferred-item" });
-        item.createEl("b", { text: deferred.path.split("/").pop() || deferred.path });
-        item.createEl("p", { text: `${deferred.reason}: ${deferred.path}` });
-      });
-    }
-    if (this.stats.errors.length > 0) {
-      container.createEl("h4", { text: "Recent Errors" });
-      const errorList = container.createDiv({ cls: "sync-error-list" });
-      this.stats.errors.slice(-10).reverse().forEach((err) => {
-        const item = errorList.createDiv({ cls: "error-item" });
-        item.createEl("b", { text: err.path.split("/").pop() || err.path });
-        item.createEl("p", { text: err.message });
-      });
-    }
-  }
-  createStat(parent, label, value, cls = "") {
-    const stat = parent.createDiv({ cls: "sync-stat" });
-    stat.createDiv({ text: label, cls: "stat-label" });
-    stat.createDiv({ text: value, cls: "stat-value " + cls });
-  }
-  createDiagnosticsActions(parent) {
-    const plugin = this.app.plugins.getPlugin("tether");
-    const actions = parent.createDiv({ cls: "sync-diag-row" });
-    const copyButton = actions.createEl("button", { text: "Copy diagnostics" });
-    copyButton.onClickEvent(async () => {
-      var _a, _b;
-      try {
-        const report = syncDiagnostics.formatReport(((_a = plugin == null ? void 0 : plugin.manifest) == null ? void 0 : _a.version) || "unknown", ((_b = plugin == null ? void 0 : plugin.syncEngine) == null ? void 0 : _b.stats) || this.stats);
-        await navigator.clipboard.writeText(report);
-        new import_obsidian4.Notice("Diagnostics copied to clipboard.");
-      } catch (e) {
-        console.error("Failed to copy diagnostics", e);
-        new import_obsidian4.Notice("Failed to copy diagnostics.");
+    const header = container.createDiv({ cls: "tether-dashboard-heading" });
+    header.createEl("h3", { text: "Tether" });
+    if (linked)
+      header.createEl("span", { text: auto ? "Auto sync on" : "Auto sync off", cls: "tether-auto-pill" + (!auto ? " is-paused" : "") });
+    const status = container.createDiv({ cls: "tether-status-overview " + statusClass });
+    const titleRow = status.createDiv({ cls: "tether-status-heading" });
+    titleRow.createEl("h4", { text: title, cls: "tether-status-title" });
+    status.createEl("p", { text: description, cls: "tether-muted tether-status-description" });
+    if (linked) {
+      const connection = container.createDiv({ cls: "tether-dashboard-card tether-connection-card" });
+      for (const [label, value] of [["Drive vault", ((_g = (_f = plugin == null ? void 0 : plugin.stateManager) == null ? void 0 : _f.get("__VAULT_ROOT__")) == null ? void 0 : _g.remoteName) || settings.folderName || "Not selected"], ["Last synced", this.stats.lastSync || "Not yet"]]) {
+        const row = connection.createDiv({ cls: "tether-info-row" });
+        row.createEl("span", { text: label, cls: "tether-info-label" });
+        row.createEl("strong", { text: value, cls: label === "Last synced" ? "tether-last-sync" : "" });
       }
-    });
-    const saveButton = actions.createEl("button", { text: "Save diagnostics" });
-    saveButton.onClickEvent(async () => {
-      var _a, _b;
-      try {
-        const report = syncDiagnostics.formatReport(((_a = plugin == null ? void 0 : plugin.manifest) == null ? void 0 : _a.version) || "unknown", ((_b = plugin == null ? void 0 : plugin.syncEngine) == null ? void 0 : _b.stats) || this.stats);
-        const configDir = this.app.vault.configDir || ".obsidian";
-        const path = (0, import_obsidian4.normalizePath)(`${configDir}/tether-diagnostics.txt`);
-        await this.app.vault.adapter.write(path, report);
-        new import_obsidian4.Notice("Diagnostics saved to .obsidian/tether-diagnostics.txt");
-      } catch (e) {
-        console.error("Failed to save diagnostics", e);
-        new import_obsidian4.Notice("Failed to save diagnostics.");
-      }
-    });
-  }
-  createSyncActions(parent) {
-    var _a, _b;
-    const plugin = this.app.plugins.getPlugin("tether");
-    const actions = parent.createDiv({ cls: "sync-action-row" });
-    const pullButton = actions.createEl("button", { text: "Pull", cls: "mod-cta" });
-    pullButton.onClickEvent(() => {
-      var _a2;
-      return (_a2 = plugin == null ? void 0 : plugin.pullSync) == null ? void 0 : _a2.call(plugin);
-    });
-    const pushButton = actions.createEl("button", { text: "Push" });
-    pushButton.onClickEvent(() => {
-      var _a2;
-      return (_a2 = plugin == null ? void 0 : plugin.pushSync) == null ? void 0 : _a2.call(plugin);
-    });
-    const stopButton = actions.createEl("button", {
-      text: ((_a = plugin == null ? void 0 : plugin.settings) == null ? void 0 : _a.syncPaused) ? "Resume Auto Sync" : "Stop Auto Sync",
-      cls: ((_b = plugin == null ? void 0 : plugin.settings) == null ? void 0 : _b.syncPaused) ? "mod-cta" : "mod-warning"
-    });
-    stopButton.onClickEvent(() => {
-      var _a2, _b2, _c;
-      if ((_a2 = plugin == null ? void 0 : plugin.settings) == null ? void 0 : _a2.syncPaused) {
-        (_b2 = plugin == null ? void 0 : plugin.resumeAutomaticSync) == null ? void 0 : _b2.call(plugin);
+    }
+    if (detailedProgress) {
+      const discovery = this.stats.discovery;
+      const progress = this.stats.totalFiles > 0 ? Math.min(100, Math.round(this.stats.processed / this.stats.totalFiles * 100)) : 0;
+      const card = container.createDiv({ cls: "tether-dashboard-card tether-progress-card" });
+      const row = card.createDiv({ cls: "tether-progress-heading" });
+      row.createEl("span", { text: "Vault progress", cls: "tether-card-label" });
+      if (discovery) {
+        row.createEl("span", { text: "Finding files", cls: "tether-card-label" });
+        const count = discovery.items;
+        card.createEl("p", { text: discovery.folders ? `${count} ${count === 1 ? "item" : "items"} found` : "Opening Drive vault\u2026", cls: "tether-progress-count" });
+        if (discovery.folders)
+          card.createEl("p", { text: `${discovery.folders} ${discovery.folders === 1 ? "folder" : "folders"} scanned \xB7 ${this.stats.processed} checked`, cls: "tether-muted tether-progress-caption" });
       } else {
-        (_c = plugin == null ? void 0 : plugin.stopAutomaticSync) == null ? void 0 : _c.call(plugin);
+        row.createEl("strong", { text: this.stats.totalFiles ? progress + "%" : "Checking", cls: "tether-percent" });
+        card.createEl("p", { text: this.stats.totalFiles ? `${this.stats.processed} / ${this.stats.totalFiles}` : "Looking for changes", cls: "tether-progress-count" });
+        if (this.stats.totalFiles)
+          card.createEl("p", { text: "Items checked", cls: "tether-muted tether-progress-caption" });
       }
-    });
-    if (!plugin) {
-      pullButton.disabled = true;
-      pushButton.disabled = true;
-      stopButton.disabled = true;
+      const bar = card.createEl("progress", { cls: "tether-progress", attr: { max: "100", "aria-label": "Vault progress" } });
+      if (!discovery && this.stats.totalFiles)
+        bar.value = progress;
+      const active = ((_h = this.stats.activeFiles) == null ? void 0 : _h.length) ? this.stats.activeFiles : this.stats.currentFile ? [{ path: this.stats.currentFile, transfer: ((_i = this.stats.transfer) == null ? void 0 : _i.path) === this.stats.currentFile ? this.stats.transfer : void 0 }] : [];
+      if (active.length) {
+        const label = active.length + (active.length === 1 ? " file syncing" : " files syncing");
+        const limit = this.stats.workerLimit;
+        const row2 = container.createDiv({ cls: "tether-active-files-header" });
+        row2.createEl("span", { text: label, cls: "tether-card-label" });
+        if (limit)
+          row2.createEl("span", { text: "Up to " + limit + " at once", cls: "tether-card-label" });
+        if (this.stats.workerLimitReason)
+          container.createEl("p", { text: this.stats.workerLimitReason, cls: "tether-worker-reason tether-muted" });
+      }
+      for (const item of active) {
+        const fileCard = container.createDiv({ cls: "tether-dashboard-card tether-current-card" });
+        const transfer = item.transfer;
+        const label = transfer ? transfer.direction === "upload" ? "Uploading" : "Downloading" : "Checking file";
+        fileCard.createEl("span", { text: label, cls: "tether-card-label" });
+        fileCard.createEl("strong", { text: fileName(item.path), cls: "tether-current-name", attr: { title: item.path } });
+        if (transfer && transfer.total) {
+          const format = (n) => n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KB" : n < 1073741824 ? (n / 1048576).toFixed(1) + " MB" : (n / 1073741824).toFixed(2) + " GB";
+          const transferPct = Math.min(100, Math.round(transfer.transferred / transfer.total * 100));
+          const size = fileCard.createDiv({ cls: "tether-transfer-size" });
+          size.createEl("span", { text: format(transfer.transferred) + " / " + format(transfer.total) });
+          size.createEl("span", { text: transferPct + "%" });
+          const fileBar = fileCard.createEl("progress", { cls: "tether-progress tether-file-progress", attr: { max: "100", "aria-label": "Current file transfer" } });
+          fileBar.value = transferPct;
+        }
+      }
     }
-  }
-  isConfigPath(path) {
-    const configDir = this.app.vault.configDir || ".obsidian";
-    return path === configDir || path.startsWith(`${configDir}/`);
+    if (linked) {
+      const metrics = container.createDiv({ cls: "tether-dashboard-metrics" });
+      for (const [label, value] of [["Pending", pending.size], ["Failed", this.stats.failed]]) {
+        const metric = metrics.createDiv({ cls: "tether-dashboard-metric" + (label === "Pending" ? " tether-pending-metric" : "") + (Number(value) > 0 ? " has-items" : "") });
+        metric.createEl("span", { text: String(label), cls: "tether-card-label" });
+        metric.createEl("strong", { text: String(value), cls: label === "Pending" ? "tether-pending-value" : "" });
+      }
+    }
+    const actions = container.createDiv({ cls: "sync-action-row" });
+    const manual = actions.createEl("button", { text: "Sync now", cls: "mod-cta tether-manual-sync" });
+    manual.disabled = !linked;
+    manual.onClickEvent(() => plugin == null ? void 0 : plugin.manualSync());
+    const review = actions.createEl("button", { text: conflicts ? `Review conflicts (${conflicts})` : "Conflicts" });
+    review.onClickEvent(() => plugin == null ? void 0 : plugin.activateConflictView());
+    const details = container.createEl("details", { cls: "tether-details" });
+    details.open = wasExpanded || !!this.stats.failed || !!deferred.length;
+    details.createEl("summary", { text: "Details and diagnostics" });
+    details.createEl("p", { text: "Automatic sync: " + (auto ? "On" : "Off"), cls: "tether-muted" });
+    for (const item of deferred.slice(0, 20)) {
+      if ((_l = (_k = (_j = plugin == null ? void 0 : plugin.stateManager) == null ? void 0 : _j.get(item.path)) == null ? void 0 : _k.preserved) == null ? void 0 : _l.length)
+        continue;
+      const row = details.createDiv({ cls: "deferred-item" });
+      row.createEl("b", { text: fileName(item.path), attr: { title: item.path } });
+      row.createEl("p", { text: item.reason });
+    }
+    for (const item of this.stats.errors.slice(-10).reverse()) {
+      const row = details.createDiv({ cls: "error-item" });
+      row.createEl("b", { text: fileName(item.path) });
+      row.createEl("p", { text: item.message });
+    }
+    const diag = details.createDiv({ cls: "sync-diag-row" });
+    for (const method of ["Copy", "Save"]) {
+      const button = diag.createEl("button", { text: method + " diagnostics" });
+      button.onClickEvent(async () => {
+        var _a2, _b2;
+        try {
+          const report = syncDiagnostics.formatReport(((_a2 = plugin == null ? void 0 : plugin.manifest) == null ? void 0 : _a2.version) || "unknown", ((_b2 = plugin == null ? void 0 : plugin.syncEngine) == null ? void 0 : _b2.stats) || this.stats);
+          if (method === "Copy")
+            await navigator.clipboard.writeText(report);
+          else
+            await this.app.vault.adapter.write((0, import_obsidian7.normalizePath)((this.app.vault.configDir || ".obsidian") + "/tether-diagnostics.txt"), report);
+          new import_obsidian7.Notice(method === "Copy" ? "Diagnostics copied." : "Diagnostics saved to the vault configuration folder.");
+        } catch (e) {
+          new import_obsidian7.Notice("Could not export diagnostics.");
+        }
+      });
+    }
   }
 };
 
+// sync/scheduling.ts
+var LOCAL_CHANGE_DEBOUNCE_MS = 750;
+var DEFAULT_CLOUD_CHECK_MINUTES = 0.25;
+var POLL_POLICY_VERSION = 1;
+var ACTIVE_WINDOW_MS = 6e4;
+function cloudCheckDelay(maxMinutes, idlePolls, constrained, hidden, failure, active = false) {
+  const idle = Math.max(0, Math.min(8, idlePolls));
+  const normal = Math.max(3e3, Math.min(maxMinutes * 6e4, 3e3 * 2 ** (active && !failure ? 0 : idle)));
+  if (failure)
+    return Math.max(normal, Math.min(3e5, 15e3 * 2 ** idle));
+  if (constrained || hidden)
+    return Math.max(normal, 3e4);
+  return normal;
+}
+function fileWorkerPolicy(mobile, network, rateLimited = false) {
+  if (network == null ? void 0 : network.saveData)
+    return { limit: 1, reason: "Data saver is on" };
+  if (rateLimited)
+    return { limit: 1, reason: "Google Drive is limiting requests" };
+  return { limit: mobile ? 2 : 3 };
+}
+
 // sync/engine.ts
-var RECENT_LOCAL_EDIT_GRACE_MS = 3e4;
-var DRAWING_LOCAL_EDIT_GRACE_MS = 3e4;
+var LOCAL_INVENTORY_INTERVAL_MS = 60 * 60 * 1e3;
 var STATE_SAVE_CHANGE_LIMIT = 40;
 var STATE_SAVE_INTERVAL_MS = 1e4;
 var MOBILE_STATE_SAVE_CHANGE_LIMIT = 120;
 var MOBILE_STATE_SAVE_INTERVAL_MS = 2e4;
 var MANUAL_STATUS_UPDATE_MS = 500;
 var MOBILE_STATUS_UPDATE_MS = 1e3;
-var BACKGROUND_STATUS_UPDATE_MS = 3e3;
 var WORK_YIELD_ITEM_LIMIT = 15;
 var MOBILE_WORK_YIELD_ITEM_LIMIT = 4;
 var MOBILE_WORK_YIELD_MS = 16;
 var CATASTROPHIC_DELETE_RATIO = 0.8;
 var UPLOAD_PROGRESS_DETAIL_BYTES = 256 * 1024;
-var PUSH_PARALLELISM = 3;
-var LARGE_UPLOAD_BYTES = 2 * 1024 * 1024;
 var MOBILE_CHUNKED_DOWNLOAD_BYTES = 4 * 1024 * 1024;
 var MOBILE_DOWNLOAD_CHUNK_BYTES = 2 * 1024 * 1024;
+var AUTO_MERGE_BYTES = 8 * 1024 * 1024;
 var PARTIAL_DOWNLOAD_SUFFIX = ".tether-part";
 var EXCLUDED_PATH_SEGMENTS = /* @__PURE__ */ new Set([
   ".git",
@@ -1146,8 +2613,14 @@ var SyncStoppedError = class extends Error {
     this.name = "SyncStoppedError";
   }
 };
+var parentOf = (path) => path.slice(0, Math.max(0, path.lastIndexOf("/")));
+var nameOf = (path) => path.slice(path.lastIndexOf("/") + 1);
 var SyncEngine = class {
-  constructor(app, client, stateManager, folderId, statusBarItem) {
+  constructor(app, client, stateManager, folderId, statusBarItem, confirmAction = async (message) => window.confirm(message)) {
+    this.confirmAction = confirmAction;
+    this.selectedRootId = "";
+    this.createNewVault = false;
+    this.actualDriveRoot = "";
     this.folderCache = /* @__PURE__ */ new Map();
     this.folderEnsurePromises = /* @__PURE__ */ new Map();
     this.remoteFolderCache = /* @__PURE__ */ new Map();
@@ -1155,10 +2628,11 @@ var SyncEngine = class {
     this.silent = false;
     this.statusUpdateIntervalMs = MANUAL_STATUS_UPDATE_MS;
     this.lastStatusUpdateAt = 0;
+    this.lastStatusBarLabel = "";
     this.processedSinceYield = 0;
     this.stopRequested = false;
-    this.largeUploadTail = Promise.resolve();
-    this.completedPushItems = 0;
+    this.applyingRemotePaths = /* @__PURE__ */ new Set();
+    this.activeFiles = /* @__PURE__ */ new Map();
     this.stats = {
       totalFiles: 0,
       processed: 0,
@@ -1171,26 +2645,53 @@ var SyncEngine = class {
       conflicts: [],
       deferred: []
     };
+    this.lastLocalScanAt = 0;
+    this.blocked = /* @__PURE__ */ new Set();
+    this.checked = /* @__PURE__ */ new Set();
+    this.forceRead = /* @__PURE__ */ new Set();
+    this.cachedConflicts = /* @__PURE__ */ new Map();
+    this.decisions = /* @__PURE__ */ new Map();
+    var _a, _b;
     this.app = app;
     this.client = client;
     this.stateManager = stateManager;
     this.folderId = folderId;
     this.statusBarItem = statusBarItem;
+    const previous = (_a = stateManager.get(ROOT)) == null ? void 0 : _a.lastSuccess;
+    if (previous)
+      this.stats.lastSync = new Date(previous).toLocaleString();
+    if ((_b = stateManager.pending) == null ? void 0 : _b.size)
+      this.stats.status = "Pending";
   }
   requestStop() {
     this.stopRequested = true;
     this.updateStatus("Stopping...", void 0, true);
   }
+  shouldScheduleLocalChange(path, stat) {
+    if (this.isExcluded(path) || this.applyingRemotePaths.has(path))
+      return false;
+    const previous = this.stateManager.get(path);
+    return !stat || !previous || !previous.etag || previous.lastSyncedMtime !== stat.mtime || previous.localCtime !== stat.ctime || previous.localSize !== stat.size;
+  }
   updateStatus(text, partialStats, force = false) {
+    var _a, _b;
     this.stats.status = text;
     if (partialStats)
       Object.assign(this.stats, partialStats);
+    if ((partialStats == null ? void 0 : partialStats.transfer) && this.activeFiles.has(partialStats.transfer.path)) {
+      this.activeFiles.set(partialStats.transfer.path, { path: partialStats.transfer.path, transfer: partialStats.transfer });
+      this.stats.activeFiles = Array.from(this.activeFiles.values());
+    }
     const now = Date.now();
     const shouldRender = force || text === "Idle" || text === "Failed" || now - this.lastStatusUpdateAt >= this.statusUpdateIntervalMs;
     if (!shouldRender)
       return;
     this.lastStatusUpdateAt = now;
-    this.statusBarItem.setText(`GDrive: ${text}`);
+    const label = statusBarLabel(this.stats, (_b = (_a = this.stateManager.pending) == null ? void 0 : _a.size) != null ? _b : 0);
+    if (label !== this.lastStatusBarLabel) {
+      this.lastStatusBarLabel = label;
+      this.statusBarItem.setText(`Tether: ${label}`);
+    }
     const visibleLeaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_SYNC_STATUS);
     if (visibleLeaves.length > 0) {
       const view = visibleLeaves[0].view;
@@ -1198,182 +2699,839 @@ var SyncEngine = class {
         view.updateStats(this.stats);
       }
     }
+    this.refreshConflicts();
+  }
+  refreshConflicts() {
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_CONFLICTS)) {
+      const view = leaf.view;
+      if (typeof view.updateStats === "function")
+        view.updateStats(this.stats);
+    }
   }
   async sync(options = {}) {
-    var _a, _b, _c;
-    if (!this.folderId) {
-      new import_obsidian5.Notice("Google Drive folder ID not set.");
+    if (this.running)
+      return this.running;
+    this.running = this.reconcile(options).finally(() => {
+      this.running = void 0;
+    });
+    return this.running;
+  }
+  async queueChange(path, op) {
+    var _a, _b;
+    if (this.isExcluded(path) || this.applyingRemotePaths.has(path))
+      return;
+    if (((_a = op.from) == null ? void 0 : _a.endsWith(PARTIAL_DOWNLOAD_SUFFIX)) || ((_b = op.from) == null ? void 0 : _b.endsWith(".tether-backup")))
+      return;
+    if (op.from && (this.applyingRemotePaths.has(op.from) || this.isExcluded(op.from))) {
+      if (this.applyingRemotePaths.has(op.from))
+        return;
+      op = { kind: "write", folder: op.folder };
+    }
+    this.cachedConflicts.delete(path);
+    if (op.from)
+      this.cachedConflicts.delete(op.from);
+    const saved = this.stateManager.queue(path, op);
+    if (!this.running)
+      this.updateStatus(typeof navigator !== "undefined" && !navigator.onLine ? "Offline" : "Pending", void 0, this.stats.status !== "Pending" && this.stats.status !== "Offline");
+    await saved;
+  }
+  async readConflictBase(conflict) {
+    const entry = this.stateManager.get(conflict.originalPath);
+    if (!conflict.baseHash || !(entry == null ? void 0 : entry.etag) || entry.etag !== conflict.baseHash || !/^[A-Za-z0-9_-]+$/.test(entry.driveId))
+      return;
+    const adapter = this.app.vault.adapter;
+    const path = `${this.stateManager.localDir}/${entry.driveId}.base`;
+    try {
+      const stat = await adapter.stat(path);
+      if (!stat || stat.size > 512 * 1024)
+        return;
+      const bytes = await adapter.readBinary(path);
+      const latest = this.stateManager.get(conflict.originalPath);
+      if (bytes.byteLength > 512 * 1024 || digest(bytes) !== conflict.baseHash || (latest == null ? void 0 : latest.driveId) !== entry.driveId || (latest == null ? void 0 : latest.etag) !== entry.etag)
+        return;
+      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    } catch (e) {
       return;
     }
-    const previousSilent = this.silent;
-    const previousStatusUpdateIntervalMs = this.statusUpdateIntervalMs;
-    this.silent = (_a = options.silent) != null ? _a : false;
-    this.statusUpdateIntervalMs = (_b = options.statusUpdateIntervalMs) != null ? _b : this.silent ? BACKGROUND_STATUS_UPDATE_MS : import_obsidian5.Platform.isMobileApp ? MOBILE_STATUS_UPDATE_MS : MANUAL_STATUS_UPDATE_MS;
-    this.lastStatusUpdateAt = 0;
-    this.processedSinceYield = 0;
+  }
+  resolveConflict(conflict, choice, draft) {
+    this.decisions.set(conflict.originalPath, { choice, revision: conflict.revision, hash: conflict.hash, draft });
+    return this.queueChange(conflict.originalPath, { kind: "write" });
+  }
+  async reviewedVersions(path) {
+    const entry = this.stateManager.get(path);
+    if (!(entry == null ? void 0 : entry.preserved))
+      return;
+    this.stateManager.set(path, { ...entry, preserved: void 0 });
+    await this.stateManager.save();
+  }
+  async reconcile(options) {
+    var _a, _b, _c, _d, _e;
+    if (!this.folderId)
+      throw new Error("Select a Drive folder in Tether settings.");
+    this.silent = !!options.silent;
+    this.statusUpdateIntervalMs = (_a = options.statusUpdateIntervalMs) != null ? _a : import_obsidian8.Platform.isMobileApp ? MOBILE_STATUS_UPDATE_MS : MANUAL_STATUS_UPDATE_MS;
     this.stopRequested = false;
+    this.activeFiles.clear();
+    this.stats.activeFiles = [];
+    this.refreshWorkerPolicy();
+    this.folderCache.clear();
+    this.remoteFolderCache.clear();
+    this.blocked.clear();
+    this.checked.clear();
+    this.forceRead.clear();
+    syncDiagnostics.startSession("sync");
+    this.updateStatus("Syncing", {
+      automatic: !!options.silent,
+      previousWaiting: visibleDeferred(this.stats).filter(isWaitingForClose),
+      backgroundCheck: !!options.silent && this.stats.status === "Synced" && !this.stateManager.pending.size,
+      processed: 0,
+      totalFiles: 0,
+      failed: 0,
+      errors: [],
+      conflicts: [],
+      deferred: [],
+      detail: "",
+      currentFile: "",
+      transfer: void 0,
+      discovery: this.selectedRootId && this.stateManager.paths.size <= 1 && !((_b = this.stateManager.get(ROOT)) == null ? void 0 : _b.changeToken) ? { folders: 0, items: 0 } : void 0
+    }, true);
+    const state = this.stateManager;
     try {
-      this.stats.processed = 0;
-      this.stats.failed = 0;
-      this.stats.errors = [];
-      this.stats.conflicts = [];
-      this.stats.deferred = [];
-      this.stats.detail = "";
-      this.folderCache.clear();
-      this.folderEnsurePromises.clear();
-      this.remoteFolderCache.clear();
-      this.remoteFolderLoadPromises.clear();
-      const mode = (_c = options.mode) != null ? _c : "push";
-      const modeLabel = mode === "pull" ? "Pull" : "Push";
-      syncDiagnostics.startSession(mode);
-      this.updateStatus("Loading state...", void 0, true);
-      await this.stateManager.load();
-      const vaultName = this.app.vault.getName();
-      this.updateStatus(`Locating vault root...`);
-      const vaultRootDriveId = await this.ensureVaultRoot(vaultName, mode === "push");
-      this.folderCache.set("", vaultRootDriveId);
+      await state.save();
+      const root = await this.ensureVaultRoot(this.app.vault.getName(), options.selectedVault);
+      this.folderCache.set("", root);
+      const operations = new Map(state.pending);
+      const writes = new Set(options.localPaths);
+      for (const [path, op] of operations) {
+        this.forceRead.add(path);
+        if (op.kind === "write")
+          writes.add(path);
+      }
+      await this.applyMoves(operations, root, writes);
+      await this.applyDeletes(operations);
+      await state.save();
       this.throwIfStopped();
-      if (mode === "pull") {
-        await this.pullFromRemote(vaultRootDriveId);
-      } else {
-        await this.pushToRemote(vaultRootDriveId);
+      await this.pullFromRemote(root);
+      for (const [path, op] of operations) {
+        if (!op.id || op.kind === "delete")
+          continue;
+        const moved = state.paths.get(op.id);
+        if (moved && moved !== path) {
+          this.forceRead.add(moved);
+          writes.add(moved);
+        }
       }
-      this.stats.lastSync = new Date().toLocaleTimeString();
-      this.stats.currentFile = "";
-      this.stats.detail = "";
-      await this.flushStateIfNeeded(true);
-      this.updateStatus("Idle", void 0, true);
-      syncDiagnostics.endSession("completed", this.stats);
-      if (!this.silent && this.stats.failed > 0) {
-        new import_obsidian5.Notice(`${modeLabel} complete with ${this.stats.failed} errors. Check sidebar.`);
-      } else if (!this.silent && this.stats.deferred.length > 0) {
-        new import_obsidian5.Notice(`${modeLabel} complete. Deferred ${this.stats.deferred.length} active file${this.stats.deferred.length === 1 ? "" : "s"} until editing stops.`);
-      } else if (!this.silent) {
-        new import_obsidian5.Notice(`${modeLabel} complete successfully!`);
+      if (!this.stats.failed) {
+        const scan = !this.lastLocalScanAt || Date.now() - this.lastLocalScanAt >= LOCAL_INVENTORY_INTERVAL_MS || options.scan || Array.from(operations.values()).some((op) => op.folder && op.kind !== "delete");
+        await this.pushToRemote(root, scan ? void 0 : writes);
+        if (scan && !this.stats.failed)
+          this.lastLocalScanAt = Date.now();
       }
+      this.throwIfStopped();
+      if (!this.stats.failed) {
+        for (const [path, op] of operations) {
+          if (!this.blocked.has(path) && !this.blocked.has(op.from || path))
+            state.ack(path, op);
+        }
+      }
+      for (const { path } of this.stats.deferred) {
+        if (!state.pending.has(path) && ((_c = state.get(path)) == null ? void 0 : _c.preserved))
+          await state.queue(path, { kind: "write", retry: true });
+      }
+      const success = !this.stats.failed && !this.stats.conflicts.length && !this.stats.deferred.length && !state.pending.size;
+      if (success) {
+        const lastSuccess = new Date().toISOString();
+        if (this.stats.processed || !((_d = state.get(ROOT)) == null ? void 0 : _d.lastSuccess))
+          state.set(ROOT, { ...state.get(ROOT), lastSuccess });
+      }
+      await state.save();
+      const status = this.stats.failed ? "Failed" : this.stats.conflicts.length ? "Conflict" : this.stats.deferred.length || state.pending.size ? "Pending" : "Synced";
+      if (status === "Synced") {
+        const lastSuccess = (_e = state.get(ROOT)) == null ? void 0 : _e.lastSuccess;
+        if (lastSuccess)
+          this.stats.lastSync = new Date(lastSuccess).toLocaleString();
+      }
+      this.updateStatus(status, { currentFile: "", detail: "", transfer: void 0, previousWaiting: this.stats.failed ? this.stats.previousWaiting : void 0 }, true);
+      syncDiagnostics.endSession(status, this.stats);
+      if (!this.silent)
+        new import_obsidian8.Notice(status === "Synced" ? "Vault synced." : "Check the Tether sidebar for files that need attention.");
     } catch (error) {
-      if (error instanceof SyncStoppedError) {
-        this.updateStatus("Stopped", { currentFile: "" }, true);
-        syncDiagnostics.endSession("stopped", this.stats);
-        throw error;
+      const stopped = error instanceof SyncStoppedError;
+      const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+      const message = error instanceof GoogleDriveApiError && error.hint ? error.hint : this.getErrorMessage(error);
+      if (!stopped) {
+        this.stats.failed++;
+        this.stats.errors.push({ path: this.stats.currentFile || "Sync", message });
+        syncDiagnostics.error(message, this.stats.currentFile);
       }
-      this.updateStatus("Failed", void 0, true);
-      syncDiagnostics.error(error instanceof Error ? error.message : String(error), this.stats.currentFile || void 0, error instanceof GoogleDriveApiError ? error.status : void 0, error instanceof GoogleDriveApiError ? error.reason : void 0);
-      syncDiagnostics.endSession("failed", this.stats);
-      console.error("Critical sync failure", error);
+      this.updateStatus(stopped ? "Pending" : offline ? "Offline" : "Failed", { discovery: void 0 }, true);
       throw error;
     } finally {
-      this.silent = previousSilent;
-      this.statusUpdateIntervalMs = previousStatusUpdateIntervalMs;
+      this.activeFiles.clear();
+      this.stats.activeFiles = [];
+      this.decisions.clear();
+      this.remoteFolderCache.clear();
+      this.checked.clear();
+      this.forceRead.clear();
     }
   }
-  async pullFromRemote(vaultRootDriveId) {
-    this.stats.processed = 0;
-    this.stats.totalFiles = 0;
-    this.updateStatus("Pulling changes...");
-    const pendingDeletionPaths = /* @__PURE__ */ new Set();
-    for (const path of Object.keys(this.stateManager.state)) {
-      if (path !== "__VAULT_ROOT__" && !this.isExcluded(path)) {
-        pendingDeletionPaths.add(path);
+  async pullFromRemote(root) {
+    var _a, _b;
+    const token = (_a = this.stateManager.get(ROOT)) == null ? void 0 : _a.changeToken;
+    if (token) {
+      try {
+        const next = await this.pullChanges(root, token);
+        if (next) {
+          await this.saveChangeToken(root, next);
+          return;
+        }
+      } catch (error) {
+        if (!(error instanceof GoogleDriveApiError) || error.status !== 410 && error.reason !== "invalidPageToken" && error.reason !== "pageTokenExpired")
+          throw error;
       }
     }
-    const tracker = {
-      seenCount: 0,
-      trackedCount: pendingDeletionPaths.size,
-      pendingDeletionPaths
-    };
-    await this.processRemoteTree(vaultRootDriveId, tracker);
-    if (tracker.seenCount === 0) {
-      const msg = "Pull found an empty Drive vault root. No local files were changed. Check the selected Google Drive folder/account, or use Push if this is a new empty Drive setup.";
-      console.error(msg);
-      new import_obsidian5.Notice(msg);
-      this.stats.failed++;
-      this.stats.errors.push({ path: "Google Drive vault root", message: msg });
+    const start = await this.client.getStartPageToken();
+    if (!token && root === this.selectedRootId && this.stateManager.paths.size === 1) {
+      await this.restoreVault(root);
+      await this.saveChangeToken(root, start);
       return;
     }
-    await this.handleRemoteDeletions(tracker);
+    this.stats.discovery = void 0;
+    const missing = /* @__PURE__ */ new Set();
+    for (const key in this.stateManager.state) {
+      const entry = this.stateManager.get(key);
+      if (key !== ROOT && !entry.deletedAt && !entry.pendingCreate && !this.isExcluded(key))
+        missing.add(entry.driveId);
+    }
+    const items = /* @__PURE__ */ new Map();
+    await this.collectTree(root, "", items);
+    for (const id of items.keys())
+      missing.delete(id);
+    for (const id of missing) {
+      const current = await this.lookup(id);
+      if (current == null ? void 0 : current.trashed)
+        items.set(id, current);
+      else
+        this.addDeferredFile(((_b = this.stateManager.paths) == null ? void 0 : _b.get(id)) || "Drive", "Missing from the Drive listing. Check access and the folder.");
+    }
+    if (!items.size && missing.size)
+      throw new Error("Drive returned an empty inventory. Check the linked folder.");
+    await this.applyRemote(root, items);
+    await this.saveChangeToken(root, start);
   }
-  async pushToRemote(vaultRootDriveId) {
-    this.updateStatus("Scanning local items...");
-    const localPathSet = await this.collectLocalPathSet("");
-    this.stats.totalFiles = localPathSet.size;
-    this.throwIfStopped();
-    this.updateStatus("Scanning Drive items...");
-    const remoteItems = await this.collectRemoteMirrorItems(vaultRootDriveId);
-    const deletionCandidates = this.prepareRemoteMirrorDeletions(localPathSet, remoteItems);
-    this.throwIfStopped();
-    this.updateStatus("Pushing changes...", void 0, true);
-    this.completedPushItems = 0;
-    const paths = Array.from(localPathSet);
-    let nextIndex = 0;
-    const worker = async () => {
-      while (true) {
-        this.throwIfStopped();
-        const index = nextIndex++;
-        if (index >= paths.length)
-          return;
-        const path = paths[index];
-        this.stats.currentFile = path;
-        this.reportPushProgress("Checking");
-        try {
-          await this.processLocalPath(path, vaultRootDriveId);
-        } catch (e) {
-          if (isSessionExpiredError(e) || e instanceof SyncStoppedError)
-            throw e;
-          console.error(`Failed to push ${path}`, e);
-          const message = this.getErrorMessage(e);
-          syncDiagnostics.error(message, path, e instanceof GoogleDriveApiError ? e.status : void 0, e instanceof GoogleDriveApiError ? e.reason : void 0);
-          if (this.isNotFound(e)) {
-            this.stateManager.remove(path);
-          } else {
-            this.stats.failed++;
-            this.stats.errors.push({ path, message });
-          }
-        }
-        this.completedPushItems++;
-        this.stats.processed = this.completedPushItems;
-        this.stats.detail = "";
-        this.reportPushProgress();
-        await this.afterWorkItem();
+  async restoreVault(root) {
+    var _a;
+    const folders = [{ id: root, path: "" }];
+    const seen = /* @__PURE__ */ new Set([root]);
+    const attachments = /* @__PURE__ */ new Map();
+    const listings = /* @__PURE__ */ new Map();
+    let next = 0;
+    let found = 0;
+    const prefetch = () => {
+      const limit = this.refreshWorkerPolicy();
+      while (next < folders.length && listings.size < limit) {
+        const { id } = folders[next++];
+        const cached = this.remoteFolderCache.get(id);
+        const request = cached ? Promise.resolve(cached) : this.client.listFiles(id);
+        listings.set(id, request.then((files) => ({ files }), (error) => ({ error })));
       }
     };
-    const workers = Array.from({ length: Math.min(PUSH_PARALLELISM, Math.max(1, paths.length)) }, () => worker());
-    const results = await Promise.allSettled(workers);
-    for (const result of results) {
-      if (result.status === "rejected") {
-        throw result.reason;
+    try {
+      prefetch();
+      for (let i = 0; i < folders.length; i++) {
+        this.throwIfStopped();
+        const { id, path, file } = folders[i];
+        const result = await listings.get(id);
+        listings.delete(id);
+        if ("error" in result)
+          throw result.error;
+        this.throwIfStopped();
+        const children = await this.listCanonicalRemoteItems(id, path, result.files);
+        const notes = /* @__PURE__ */ new Map();
+        if (file)
+          notes.set(id, file);
+        for (const child of children) {
+          if (seen.has(child.id) || !((_a = child.parents) == null ? void 0 : _a.includes(id)))
+            throw new Error("The Drive folder changed during setup. Retry sync.");
+          seen.add(child.id);
+          if (child.mimeType === GOOGLE_FOLDER_MIME_TYPE) {
+            folders.push({ id: child.id, path: this.remotePath(path, child.name), file: child });
+          } else if (this.markdown(child.name))
+            notes.set(child.id, child);
+          else
+            attachments.set(child.id, child);
+        }
+        found += children.length;
+        this.updateStatus("Syncing", { discovery: { folders: i + 1, items: found } }, i === 0);
+        prefetch();
+        if (notes.size)
+          await this.applyRemote(root, notes);
+      }
+      this.stats.discovery = void 0;
+      await this.applyRemote(root, attachments);
+    } finally {
+      await Promise.all(listings.values());
+      this.stats.discovery = void 0;
+    }
+  }
+  async saveChangeToken(rootId, token) {
+    if (this.stats.failed || this.stats.deferred.length || this.stats.conflicts.some((item) => {
+      var _a;
+      return !((_a = this.stateManager.pending) == null ? void 0 : _a.has(item.originalPath));
+    }))
+      return;
+    const root = this.stateManager.get(ROOT);
+    if ((root == null ? void 0 : root.driveId) !== rootId)
+      throw new Error("Drive vault folder changed during sync.");
+    if (root.changeToken === token)
+      return;
+    this.stateManager.set(ROOT, { ...root, changeToken: token });
+    try {
+      await this.stateManager.save();
+    } catch (error) {
+      this.stateManager.set(ROOT, root);
+      throw error;
+    }
+  }
+  async pullChanges(root, pageToken) {
+    var _a, _b;
+    const items = /* @__PURE__ */ new Map();
+    const paths = this.stateManager.paths;
+    const seen = /* @__PURE__ */ new Set();
+    for (; ; ) {
+      this.throwIfStopped();
+      if (seen.has(pageToken))
+        throw new Error("Drive repeated a change page.");
+      seen.add(pageToken);
+      const page = await this.client.listChangesPage(pageToken);
+      for (const change of page.changes) {
+        const file = change.file;
+        const tracked = paths == null ? void 0 : paths.has(change.fileId);
+        if (change.fileId === root) {
+          if (!file || file.trashed || change.removed)
+            throw new Error("The linked vault folder is unavailable.");
+          continue;
+        }
+        if (!file || change.removed) {
+          if (tracked && !((_a = this.stateManager.get(paths.get(change.fileId))) == null ? void 0 : _a.deletedAt))
+            return void 0;
+          continue;
+        }
+        const parent = (_b = file.parents) == null ? void 0 : _b[0];
+        if (!tracked && parent !== root && (!parent || !(paths == null ? void 0 : paths.has(parent))))
+          continue;
+        if (file.mimeType === GOOGLE_FOLDER_MIME_TYPE && !tracked && !file.trashed) {
+          const folder = this.remotePath(parent === root ? "" : paths.get(parent), file.name);
+          if (this.isExcluded(folder))
+            continue;
+          await this.collectTree(file.id, folder, items);
+        }
+        items.set(file.id, file);
+      }
+      if (!page.nextPageToken) {
+        if (!page.newStartPageToken)
+          throw new Error("Drive did not finish the change listing.");
+        await this.applyRemote(root, items);
+        return page.newStartPageToken;
+      }
+      pageToken = page.nextPageToken;
+    }
+  }
+  async collectTree(folder, path, items) {
+    const children = await this.listCanonicalRemoteItems(folder, path);
+    for (const file of children) {
+      this.throwIfStopped();
+      items.set(file.id, file);
+      if (file.mimeType === GOOGLE_FOLDER_MIME_TYPE) {
+        await this.collectTree(file.id, this.remotePath(path, file.name), items);
       }
     }
-    if (this.stats.failed === 0 && deletionCandidates.length > 0) {
-      await this.deleteRemoteMirrorItems(deletionCandidates, remoteItems);
-    } else if (this.stats.failed > 0 && deletionCandidates.length > 0) {
-      const msg = `Push skipped ${deletionCandidates.length} remote deletion${deletionCandidates.length === 1 ? "" : "s"} because one or more local items failed to upload.`;
-      console.error(msg);
-      this.stats.errors.push({ path: "Remote deletions", message: msg });
+  }
+  async applyRemote(root, items) {
+    var _a, _b, _c;
+    const tombstones = /* @__PURE__ */ new Set();
+    const paths = this.stateManager.paths;
+    const order = (file) => file.mimeType === GOOGLE_FOLDER_MIME_TYPE ? 0 : /\.md$/i.test(file.name) ? 1 : 2;
+    const changes = Array.from(items.values()).sort((a, b) => order(a) - order(b));
+    this.stats.totalFiles += changes.length;
+    const visiting = /* @__PURE__ */ new Set();
+    const apply = async (file) => {
+      var _a2;
+      if (!items.has(file.id))
+        return;
+      if (visiting.has(file.id))
+        throw new Error("Drive returned a circular folder path.");
+      visiting.add(file.id);
+      const parent = (_a2 = file.parents) == null ? void 0 : _a2[0];
+      if (parent && items.has(parent))
+        await apply(items.get(parent));
+      items.delete(file.id);
+      const applyItem = async () => {
+        var _a3;
+        const old = paths == null ? void 0 : paths.get(file.id);
+        const previous = old ? this.stateManager.get(old) : void 0;
+        if (file.trashed) {
+          if (old && !(previous == null ? void 0 : previous.deletedAt))
+            tombstones.add(old);
+          return;
+        }
+        if (previous == null ? void 0 : previous.deletedAt) {
+          file = await this.client.getFile(file.id);
+          if (file.trashed)
+            return;
+        }
+        const folder = parent === root ? "" : parent && (paths == null ? void 0 : paths.get(parent));
+        if (folder === void 0 || !parent || folder && !((_a3 = this.stateManager.get(folder)) == null ? void 0 : _a3.folder)) {
+          if (old)
+            this.addDeferredFile(old, "Drive moved this item outside the synced folder.");
+          return;
+        }
+        const path = this.remotePath(folder, file.name);
+        if (this.isExcluded(path) || this.blocked.has(path) || old && this.blocked.has(old))
+          return;
+        const target = this.stateManager.get(path);
+        if (target && target.driveId !== file.id && !target.deletedAt) {
+          this.addDeferredFile(path, "Two Drive items have the same path. Rename one in Drive.");
+          return;
+        }
+        if (old && old !== path && !(previous == null ? void 0 : previous.deletedAt))
+          await this.moveLocal(old, path);
+        this.stats.currentFile = path;
+        await this.processRemoteFile(path, file);
+        this.checked.add(path);
+      };
+      await applyItem();
+      this.stats.processed++;
+      await this.afterWorkItem();
+    };
+    for (const file of changes)
+      if (file.mimeType === GOOGLE_FOLDER_MIME_TYPE || file.trashed)
+        await apply(file);
+    const leafPath = (file) => {
+      var _a2;
+      const parent = (_a2 = file.parents) == null ? void 0 : _a2[0];
+      const folder = parent === root ? "" : parent ? paths == null ? void 0 : paths.get(parent) : void 0;
+      return folder === void 0 || !parent ? void 0 : this.remotePath(folder, file.name);
+    };
+    const counts = /* @__PURE__ */ new Map();
+    for (const file of changes) {
+      if (!items.has(file.id))
+        continue;
+      const path = (_a = leafPath(file)) == null ? void 0 : _a.toLowerCase();
+      if (path !== void 0)
+        counts.set(path, ((_b = counts.get(path)) != null ? _b : 0) + 1);
+    }
+    const independent = [];
+    for (const file of changes) {
+      if (!items.has(file.id))
+        continue;
+      const path = leafPath(file);
+      const old = paths == null ? void 0 : paths.get(file.id);
+      const previous = old ? this.stateManager.get(old) : void 0;
+      const target = path === void 0 ? void 0 : this.stateManager.get(path);
+      if (path === void 0 || counts.get(path.toLowerCase()) !== 1 || old && old !== path || (previous == null ? void 0 : previous.deletedAt) || target && target.driveId !== file.id || items.has(((_c = file.parents) == null ? void 0 : _c[0]) || "")) {
+        await apply(file);
+      } else
+        independent.push(file);
+    }
+    for (let offset = 0; offset < independent.length; offset += 64) {
+      await this.runFileWorkers(independent.slice(offset, offset + 64), (file) => leafPath(file) || file.name, apply);
+    }
+    if (tombstones.size)
+      await this.applyTrash(tombstones);
+  }
+  async pushToRemote(root, changed) {
+    var _a, _b;
+    const local = changed != null ? changed : await this.collectLocalPathSet("");
+    if (!changed && this.stateManager.paths) {
+      const missing = /* @__PURE__ */ new Map();
+      for (const path in this.stateManager.state) {
+        const entry = this.stateManager.get(path);
+        if (path === ROOT || entry.deletedAt || entry.pendingCreate || this.isExcluded(path) || local.has(path) || this.blocked.has(path) || this.stateManager.pending.has(path))
+          continue;
+        const file = await this.lookup(entry.driveId);
+        if (file)
+          missing.set(file.id, file);
+        else
+          this.addDeferredFile(path, "Missing on both sides. Check Drive access and backups.");
+      }
+      if (missing.size)
+        await this.applyRemote(root, missing);
+    }
+    const paths = Array.from(local).filter((path) => !this.checked.has(path) && !this.blocked.has(path));
+    const priority = (path) => {
+      var _a2;
+      return (((_a2 = this.stateManager.pending) == null ? void 0 : _a2.has(path)) ? 2 : 0) + (/\.md$/i.test(path) ? 1 : 0);
+    };
+    paths.sort((a, b) => priority(b) - priority(a));
+    this.stats.totalFiles += paths.length;
+    const process = async (path, parallel = false) => {
+      this.throwIfStopped();
+      if (this.isExcluded(path) || this.blocked.has(path)) {
+        this.stats.processed++;
+        await this.afterWorkItem();
+        return true;
+      }
+      this.stats.currentFile = path;
+      if (await this.processLocalPath(path, root, parallel) === false)
+        return false;
+      if (this.blocked.has(path) && this.stateManager.pending && !this.stateManager.pending.has(path)) {
+        await this.stateManager.queue(path, { kind: "write", retry: true });
+      }
+      this.stats.processed++;
+      await this.afterWorkItem();
+      return true;
+    };
+    const counts = /* @__PURE__ */ new Map();
+    for (const path of paths) {
+      const key = path.toLowerCase();
+      counts.set(key, ((_a = counts.get(key)) != null ? _a : 0) + 1);
+    }
+    for (let offset = 0; offset < paths.length; offset += 64) {
+      const candidates = [];
+      for (const path of paths.slice(offset, offset + 64)) {
+        this.throwIfStopped();
+        if (this.isExcluded(path) || this.blocked.has(path)) {
+          await process(path);
+          continue;
+        }
+        const stat = await this.safeStat(path);
+        const entry = this.stateManager.get(path);
+        if (!stat || stat.type === "folder" || (entry == null ? void 0 : entry.deletedAt) || counts.get(path.toLowerCase()) !== 1 || entry && this.stateManager.paths && this.stateManager.paths.get(entry.driveId) !== path) {
+          await process(path);
+          continue;
+        }
+        let parent = parentOf(path) ? this.folderCache.get(parentOf(path)) : root;
+        if (!((entry == null ? void 0 : entry.etag) && !entry.upload && !entry.preserved && !this.forceRead.has(path) && this.unchanged(entry, stat))) {
+          parent = await this.ensureRemotePathByPath(parentOf(path), root);
+          if (!entry)
+            await this.listCanonicalRemoteItems(parent, parentOf(path));
+        }
+        candidates.push({ path, key: parent ? parent + "/" + nameOf(path).toLowerCase() : path.toLowerCase() });
+      }
+      const remoteKeys = /* @__PURE__ */ new Map();
+      for (const item of candidates)
+        remoteKeys.set(item.key, ((_b = remoteKeys.get(item.key)) != null ? _b : 0) + 1);
+      const deferred = [];
+      await this.runFileWorkers(candidates.filter((item) => remoteKeys.get(item.key) === 1), (item) => item.path, async (item) => {
+        if (!await process(item.path, true))
+          deferred.push(item.path);
+      });
+      for (const item of candidates)
+        if (remoteKeys.get(item.key) !== 1)
+          deferred.push(item.path);
+      for (const path of deferred)
+        await process(path);
     }
   }
-  async withLargeUploadGate(size, fn) {
-    if (size < LARGE_UPLOAD_BYTES) {
-      return fn();
+  refreshWorkerPolicy() {
+    const network = typeof navigator === "undefined" ? void 0 : navigator.connection;
+    const policy = fileWorkerPolicy(import_obsidian8.Platform.isMobileApp, network, !!this.client.recentRateLimit);
+    this.stats.workerLimit = policy.limit;
+    this.stats.workerLimitReason = policy.reason;
+    return policy.limit;
+  }
+  async runFileWorkers(items, pathOf, work) {
+    if (!items.length)
+      return;
+    const limit = this.refreshWorkerPolicy();
+    let next = 0;
+    let failure;
+    const worker = async () => {
+      while (!failure && next < items.length) {
+        const item = items[next++];
+        const path = pathOf(item);
+        try {
+          this.throwIfStopped();
+          this.activeFiles.set(path, { path });
+          this.stats.activeFiles = Array.from(this.activeFiles.values());
+          await Promise.resolve();
+          this.updateStatus("Syncing", { currentFile: path });
+          await work(item);
+        } catch (error) {
+          failure != null ? failure : failure = { path, error };
+        } finally {
+          this.activeFiles.delete(path);
+          this.stats.activeFiles = Array.from(this.activeFiles.values());
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+    if (failure) {
+      this.stats.currentFile = failure.path;
+      throw failure.error;
     }
-    const previous = this.largeUploadTail;
-    let release;
-    this.largeUploadTail = new Promise((resolve) => {
-      release = resolve;
-    });
-    await previous;
+    this.stats.currentFile = "";
+    this.stats.transfer = void 0;
+  }
+  async lookup(id) {
     try {
-      return await fn();
-    } finally {
-      release();
+      return await this.client.getFile(id);
+    } catch (error) {
+      if (this.isNotFound(error))
+        return void 0;
+      throw error;
     }
   }
-  reportPushProgress(detailPrefix, force = false) {
-    const failedSuffix = this.stats.failed ? ` (${this.stats.failed} failed)` : "";
-    const status = `Pushing ${this.stats.processed}/${this.stats.totalFiles}${failedSuffix}`;
-    const fileName = this.stats.currentFile.split("/").pop() || this.stats.currentFile;
-    const detail = detailPrefix ? this.stats.currentFile ? `${detailPrefix}: ${fileName}` : detailPrefix : this.stats.detail;
-    this.updateStatus(status, { currentFile: this.stats.currentFile, detail }, force);
+  async moveLocal(from, to) {
+    const adapter = this.app.vault.adapter;
+    if (await adapter.exists(from)) {
+      if (await adapter.exists(to) && from.toLowerCase() !== to.toLowerCase()) {
+        throw new Error(`Cannot move ${from} over ${to}. Rename the local copy first.`);
+      }
+      await this.ensureLocalPath(parentOf(to));
+      this.applyingRemotePaths.add(from);
+      this.applyingRemotePaths.add(to);
+      try {
+        await adapter.rename(from, to);
+      } finally {
+        this.applyingRemotePaths.delete(from);
+        this.applyingRemotePaths.delete(to);
+      }
+    }
+    this.stateManager.move(from, to);
+    if (this.forceRead.has(from))
+      this.forceRead.add(to);
+    this.folderCache.clear();
+    this.remoteFolderCache.clear();
+  }
+  async applyMoves(operations, root, writes) {
+    var _a, _b, _c;
+    const state = this.stateManager;
+    const moves = Array.from(operations).filter(([, op]) => op.kind === "move");
+    moves.sort(([a], [b]) => a.split("/").length - b.split("/").length);
+    for (const [path, op] of moves) {
+      if (!op.from || !op.id)
+        continue;
+      this.throwIfStopped();
+      const original = state.paths.get(op.id);
+      if (original === path) {
+        writes.add(path);
+        continue;
+      }
+      if (!original || !await this.safeStat(path)) {
+        this.addDeferredFile(path, "The moved file is unavailable. Check the local folder.");
+        continue;
+      }
+      const existing = state.get(path);
+      if (existing && !existing.deletedAt && existing.driveId !== op.id)
+        throw new Error(`Move blocked. Check both files at ${path}.`);
+      let remote = await this.client.getFile(op.id);
+      const oldParent = (_a = remote.parents) == null ? void 0 : _a[0];
+      if (oldParent && !state.paths.has(oldParent)) {
+        const parents = /* @__PURE__ */ new Map();
+        let next = oldParent;
+        while (next && !state.paths.has(next)) {
+          if (parents.has(next))
+            throw new Error("Drive returned a circular folder path.");
+          const item = await this.client.getFile(next);
+          if (item.trashed || item.mimeType !== GOOGLE_FOLDER_MIME_TYPE)
+            throw new Error("The Drive parent folder is unavailable.");
+          parents.set(next, item);
+          next = (_b = item.parents) == null ? void 0 : _b[0];
+        }
+        if (!next)
+          throw new Error("Drive moved this file outside the synced folder.");
+        await this.applyRemote(root, parents);
+      }
+      const folder = oldParent && state.paths.get(oldParent);
+      if (folder === void 0 || !oldParent)
+        throw new Error("The original Drive folder is unavailable.");
+      const remotePath = this.remotePath(folder, remote.name);
+      if (remote.trashed)
+        remote = await this.client.patchFile(op.id, { trashed: false });
+      if (remotePath !== path && remotePath !== original) {
+        if (this.isExcluded(remotePath))
+          throw new Error("The Drive name points to an excluded folder.");
+        await this.moveLocal(path, remotePath);
+        state.move(original, remotePath);
+        writes.add(remotePath);
+        syncDiagnostics.warn(`Both devices renamed ${original}. Kept the Drive name ${remotePath}.`, path);
+        continue;
+      }
+      if (remotePath !== path) {
+        const target = await this.ensureRemotePathByPath(parentOf(path), root);
+        const name = nameOf(path);
+        const siblings = await this.listCanonicalRemoteItems(target, parentOf(path));
+        if (siblings.some((file) => file.id !== op.id && file.name.toLowerCase() === name.toLowerCase())) {
+          throw new Error(`A Drive item already exists at ${path}. Rename the local file first.`);
+        }
+        this.throwIfStopped();
+        const current = await this.client.getFile(op.id);
+        if (!this.sameDriveRevision(remote, current))
+          throw new Error("Drive changed during the move. Retry sync.");
+        if (target === oldParent)
+          await this.client.renameFile(op.id, name);
+        else
+          await this.client.moveFile(op.id, oldParent, target, name);
+        const moved = await this.client.getFile(op.id);
+        if (moved.trashed || moved.name !== name || !((_c = moved.parents) == null ? void 0 : _c.includes(target)))
+          throw new Error("Drive did not confirm the move.");
+      }
+      state.move(original, path);
+      this.folderCache.clear();
+      this.remoteFolderCache.clear();
+      writes.add(path);
+    }
+  }
+  async applyDeletes(operations) {
+    var _a, _b, _c, _d, _e, _f, _g;
+    const state = this.stateManager;
+    const candidates = /* @__PURE__ */ new Set();
+    for (const [path, op] of operations) {
+      if (op.kind !== "delete" || !op.id)
+        continue;
+      const source = state.paths.get(op.id);
+      if (!source || ((_a = state.get(source)) == null ? void 0 : _a.deletedAt) || await this.safeStat(path))
+        continue;
+      candidates.add(source);
+      if (op.folder) {
+        for (const child in state.state) {
+          if (child.startsWith(source + "/") && !((_b = state.get(child)) == null ? void 0 : _b.deletedAt))
+            candidates.add(child);
+        }
+      }
+    }
+    if (!candidates.size)
+      return;
+    if (!await this.allowTrash(candidates.size)) {
+      for (const path of candidates)
+        this.addDeferredFile(path, "Run a manual sync to review the trash batch.");
+      for (const [path, op] of operations)
+        if (op.kind === "delete")
+          this.blocked.add(path);
+      return;
+    }
+    for (const path of candidates) {
+      const entry = state.get(path);
+      if (!entry.folder)
+        continue;
+      const current = await this.client.getFile(entry.driveId);
+      if (current.name !== nameOf(path) || !((_c = current.parents) == null ? void 0 : _c.includes(state.get(parentOf(path) || ROOT).driveId))) {
+        for (const child of candidates) {
+          if (child === path || child.startsWith(path + "/"))
+            candidates.delete(child);
+        }
+        const subtree = /* @__PURE__ */ new Map([[current.id, current]]);
+        if (!current.trashed)
+          await this.collectTree(current.id, path, subtree);
+        await this.applyRemote(state.get(ROOT).driveId, subtree);
+      }
+    }
+    for (const path of Array.from(candidates).sort((a, b) => b.length - a.length)) {
+      this.throwIfStopped();
+      const entry = state.get(path);
+      if (this.isExcluded(path) || entry.deletedAt || await this.safeStat(path))
+        continue;
+      const current = await this.client.getFile(entry.driveId);
+      const parent = (_d = state.get(parentOf(path) || ROOT)) == null ? void 0 : _d.driveId;
+      if (!current.trashed) {
+        if (current.name !== nameOf(path) || !((_e = current.parents) == null ? void 0 : _e.includes(parent))) {
+          await this.applyRemote(state.get(ROOT).driveId, /* @__PURE__ */ new Map([[current.id, current]]));
+          continue;
+        }
+        if (entry.folder) {
+          if ((await this.client.listFiles(current.id)).length) {
+            await this.ensureLocalPath(path);
+            continue;
+          }
+        } else if (!entry.etag || entry.etag !== current.sha256Checksum) {
+          await this.download(path, current);
+          this.checked.add(path);
+          continue;
+        }
+        if (await this.safeStat(path))
+          continue;
+        this.throwIfStopped();
+        await this.client.trashFile(current.id);
+        const after = await this.client.getFile(current.id);
+        if (!after.trashed)
+          throw new Error("Drive did not confirm the trash operation.");
+        if (after.sha256Checksum !== current.sha256Checksum || after.name !== current.name || ((_f = after.parents) == null ? void 0 : _f[0]) !== ((_g = current.parents) == null ? void 0 : _g[0]) || entry.folder && (await this.client.listFiles(current.id)).length) {
+          await this.client.patchFile(current.id, { trashed: false });
+          throw new Error("Drive changed during deletion. Restored the item for review.");
+        }
+      }
+      state.set(path, { ...entry, deletedAt: Date.now() });
+      await this.afterWorkItem();
+    }
+  }
+  async allowTrash(count) {
+    const tracked = Object.values(this.stateManager.state).filter((item) => !item.deletedAt).length - 1;
+    if (count < 20 && (count === 1 || count < tracked * CATASTROPHIC_DELETE_RATIO))
+      return true;
+    return !this.silent && this.confirmAction(`Move ${count} synced items to trash? Review recent deletions on your other devices first.`);
+  }
+  async applyTrash(candidates) {
+    var _a, _b;
+    const state = this.stateManager;
+    for (const path of candidates) {
+      if ((_a = state.get(path)) == null ? void 0 : _a.folder) {
+        for (const child in state.state) {
+          if (child.startsWith(path + "/") && !((_b = state.get(child)) == null ? void 0 : _b.deletedAt))
+            candidates.add(child);
+        }
+      }
+    }
+    if (!await this.allowTrash(candidates.size)) {
+      for (const path of candidates)
+        this.addDeferredFile(path, "Run a manual sync to review the trash batch.");
+      return;
+    }
+    for (const path of Array.from(candidates).sort((a, b) => b.length - a.length)) {
+      this.throwIfStopped();
+      const entry = state.get(path);
+      if (!entry || entry.deletedAt || this.isExcluded(path))
+        continue;
+      const remote = await this.client.getFile(entry.driveId);
+      if (!remote.trashed)
+        continue;
+      const stat = await this.safeStat(path);
+      if (stat) {
+        if (stat.type === "folder") {
+          const contents = await this.app.vault.adapter.list(path);
+          if (contents.files.length || contents.folders.length) {
+            await this.client.patchFile(remote.id, { trashed: false });
+            continue;
+          }
+        } else {
+          const local = await this.readStableLocalFile(path, stat);
+          if (!local)
+            continue;
+          if (!entry.etag || local.checksum !== entry.etag || remote.sha256Checksum !== entry.etag) {
+            const parents = [];
+            for (let parent = parentOf(path); parent && candidates.has(parent); parent = parentOf(parent))
+              parents.push(parent);
+            for (const parent of parents.reverse()) {
+              await this.client.patchFile(state.get(parent).driveId, { trashed: false });
+            }
+            const restored = await this.client.patchFile(remote.id, { trashed: false });
+            if (restored.trashed)
+              throw new Error("Restore the parent folder from Drive Trash before syncing.");
+            await this.reconcileFile(path, restored, stat, local);
+            continue;
+          }
+          if (this.isOpenFilePath(path)) {
+            this.addDeferredFile(path, "Close this note tab before moving the file to trash.", "close-note");
+            continue;
+          }
+        }
+        const latest = await this.client.getFile(entry.driveId);
+        if (!latest.trashed || !this.sameDriveRevision(remote, latest) || !this.sameLocalFile(stat, await this.safeStat(path))) {
+          this.addDeferredFile(path, "File changed during trash review. Retry sync.");
+          continue;
+        }
+        this.applyingRemotePaths.add(path);
+        try {
+          await this.app.vault.adapter.trashLocal(path);
+        } finally {
+          this.applyingRemotePaths.delete(path);
+        }
+      }
+      state.set(path, { ...entry, deletedAt: Date.now() });
+      await this.afterWorkItem();
+    }
   }
   formatBytes(bytes) {
     if (bytes < 1024)
@@ -1385,40 +3543,39 @@ var SyncEngine = class {
     return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   }
   createUploadProgressHandler(path) {
-    const fileName = path.split("/").pop() || path;
+    const fileName2 = path.split("/").pop() || path;
     return (uploadedBytes, totalBytes) => {
+      this.throwIfStopped();
       const pct = totalBytes > 0 ? Math.min(100, Math.round(uploadedBytes / totalBytes * 100)) : 0;
-      const detail = totalBytes > UPLOAD_PROGRESS_DETAIL_BYTES ? `Uploading ${fileName}: ${this.formatBytes(uploadedBytes)} / ${this.formatBytes(totalBytes)} (${pct}%)` : `Uploading ${fileName}: ${this.formatBytes(totalBytes)}`;
+      const detail = totalBytes > UPLOAD_PROGRESS_DETAIL_BYTES ? `Uploading ${fileName2}: ${this.formatBytes(uploadedBytes)} / ${this.formatBytes(totalBytes)} (${pct}%)` : `Uploading ${fileName2}: ${this.formatBytes(totalBytes)}`;
       this.stats.detail = detail;
-      const failedSuffix = this.stats.failed ? ` (${this.stats.failed} failed)` : "";
-      const shortName = fileName.length > 24 ? `${fileName.slice(0, 21)}...` : fileName;
-      const status = totalBytes > UPLOAD_PROGRESS_DETAIL_BYTES ? `Pushing ${this.stats.processed}/${this.stats.totalFiles} \xB7 ${shortName} ${pct}%${failedSuffix}` : `Pushing ${this.stats.processed}/${this.stats.totalFiles} \xB7 ${shortName}${failedSuffix}`;
-      this.updateStatus(status, { currentFile: path, detail }, true);
+      this.updateStatus("Syncing", { currentFile: path, detail, transfer: { direction: "upload", path, transferred: uploadedBytes, total: totalBytes } });
     };
   }
   isExcluded(path) {
-    const statePath = this.stateManager.getStatePath();
+    const statePath = this.stateManager.getStatePath().toLowerCase();
+    path = path.toLowerCase();
     const segments = path.split("/");
-    if (path === statePath || path.startsWith(`${statePath}/`))
+    if (path === "__vault_root__" || path === statePath || path.startsWith(`${statePath}.`) || path.startsWith(`${statePath}/`))
       return true;
-    if (path.endsWith(PARTIAL_DOWNLOAD_SUFFIX))
+    if (path.endsWith(PARTIAL_DOWNLOAD_SUFFIX) || path.endsWith(PARTIAL_DOWNLOAD_SUFFIX + ".json") || path.endsWith(".tether-backup"))
       return true;
-    for (const segment of segments) {
-      if (EXCLUDED_PATH_SEGMENTS.has(segment))
+    if (segments.some((segment) => segment.includes(" (tether recovery ")))
+      return true;
+    const configDir = (this.app.vault.configDir || ".obsidian").toLowerCase();
+    if (configDir !== ".obsidian" && (path === ".obsidian" || path.startsWith(".obsidian/")))
+      return true;
+    if (segments.some((part) => /^\.env($|\.)|^\.ssh$|^\.aws$|^credentials\.json$|^\.npmrc$/.test(part)))
+      return true;
+    if (path.startsWith(`${configDir}/`)) {
+      const relative = path.slice(configDir.length + 1);
+      if (relative === "workspace.json" || relative === "workspace-mobile.json" || relative === "tether-diagnostics.txt" || relative === "plugins/tether" || relative === "workspaces.json" || relative.startsWith("plugins/tether/"))
+        return true;
+      if (/^plugins\/[^/]+\/data\.json(?:\.|$)/i.test(relative) && relative !== "plugins/handwriting/data.json")
         return true;
     }
-    return false;
-  }
-  isConfigPath(path) {
-    const configDir = this.app.vault.configDir || ".obsidian";
-    return path === configDir || path.startsWith(`${configDir}/`);
-  }
-  isSameOrChildPath(path, parentPath) {
-    return path === parentPath || path.startsWith(`${parentPath}/`);
-  }
-  isLocallyDeletedPath(path, locallyDeletedPaths) {
-    for (const deletedPath of locallyDeletedPaths) {
-      if (this.isSameOrChildPath(path, deletedPath))
+    for (const segment of segments) {
+      if (EXCLUDED_PATH_SEGMENTS.has(segment))
         return true;
     }
     return false;
@@ -1438,20 +3595,22 @@ var SyncEngine = class {
     return isOpen;
   }
   async flushStateIfNeeded(force = false) {
-    const changeLimit = import_obsidian5.Platform.isMobileApp ? MOBILE_STATE_SAVE_CHANGE_LIMIT : STATE_SAVE_CHANGE_LIMIT;
-    const intervalMs = import_obsidian5.Platform.isMobileApp ? MOBILE_STATE_SAVE_INTERVAL_MS : STATE_SAVE_INTERVAL_MS;
+    const changeLimit = import_obsidian8.Platform.isMobileApp ? MOBILE_STATE_SAVE_CHANGE_LIMIT : STATE_SAVE_CHANGE_LIMIT;
+    const intervalMs = import_obsidian8.Platform.isMobileApp ? MOBILE_STATE_SAVE_INTERVAL_MS : STATE_SAVE_INTERVAL_MS;
     if (force || this.stateManager.shouldSave(changeLimit, intervalMs)) {
       await this.stateManager.save();
     }
   }
   async afterWorkItem() {
+    this.stats.transfer = void 0;
+    this.stats.detail = "";
     await this.flushStateIfNeeded();
     this.throwIfStopped();
     this.processedSinceYield++;
-    const yieldItemLimit = import_obsidian5.Platform.isMobileApp ? MOBILE_WORK_YIELD_ITEM_LIMIT : WORK_YIELD_ITEM_LIMIT;
+    const yieldItemLimit = import_obsidian8.Platform.isMobileApp ? MOBILE_WORK_YIELD_ITEM_LIMIT : WORK_YIELD_ITEM_LIMIT;
     if (this.processedSinceYield >= yieldItemLimit) {
       this.processedSinceYield = 0;
-      const delayMs = import_obsidian5.Platform.isMobileApp ? MOBILE_WORK_YIELD_MS : 0;
+      const delayMs = import_obsidian8.Platform.isMobileApp ? MOBILE_WORK_YIELD_MS : 0;
       await new Promise((resolve) => window.setTimeout(resolve, delayMs));
       this.throwIfStopped();
     }
@@ -1481,24 +3640,8 @@ var SyncEngine = class {
       throw error;
     }
   }
-  shouldProceedWithLargeDeletion(mode, count, trackedCount) {
-    const percent = Math.round(count / trackedCount * 100);
-    const target = mode === "pull" ? "local" : "remote";
-    const source = mode === "pull" ? "Google Drive" : "this device";
-    const staleDeviceNote = mode === "pull" ? "\n\nThis can be normal when this device has not pulled changes for a while and the other device moved or deleted many files." : "";
-    const msg = `${mode === "pull" ? "Pull" : "Push"} wants to delete ${count} of ${trackedCount} ${target} items (${percent}%) because they are missing from ${source}.${staleDeviceNote}
-
-Continue only if this matches what you expect.`;
-    if (this.silent) {
-      return false;
-    }
-    return window.confirm(msg);
-  }
   getErrorMessage(error) {
     return error instanceof Error ? error.message : String(error);
-  }
-  async listAllLocalItems(folderPath) {
-    return Array.from(await this.collectLocalPathSet(folderPath));
   }
   async collectLocalPathSet(folderPath, items = /* @__PURE__ */ new Set()) {
     this.throwIfStopped();
@@ -1528,65 +3671,339 @@ Continue only if this matches what you expect.`;
     }
     return items;
   }
-  async processLocalPath(path, vaultRootId) {
+  async processLocalPath(path, root, parallel = false) {
+    var _a, _b, _c;
     const stat = await this.safeStat(path);
     if (!stat)
       return;
-    if (stat.type === "folder") {
-      await this.ensureRemotePathByPath(path, vaultRootId);
+    if (parallel && (stat.type !== "file" || ((_a = this.stateManager.get(path)) == null ? void 0 : _a.deletedAt)))
+      return false;
+    const cached = this.cachedConflicts.get(path);
+    if (cached && this.sameLocalFile(cached.stat, stat) && await this.app.vault.adapter.exists(cached.conflict.path)) {
+      this.blocked.add(path);
+      this.stats.conflicts.push(cached.conflict);
+      this.refreshConflicts();
       return;
     }
-    if (await this.shouldDeferActiveLocalFile(path, stat)) {
-      return;
-    }
-    const extension = path.includes(".") ? path.split(".").pop() || "" : "";
-    const mimeType = this.getMimeType(extension);
-    const fileName = path.split("/").pop() || path;
-    const parentPath = path.includes("/") ? path.split("/").slice(0, -1).join("/") : "";
-    const driveParentId = await this.ensureRemotePathByPath(parentPath, vaultRootId);
-    let state = this.stateManager.get(path);
-    const existingRemote = await this.findRemoteFileByName(driveParentId, parentPath, fileName);
-    if (state && (!existingRemote || state.driveId !== existingRemote.id)) {
+    let entry = this.stateManager.get(path);
+    if (entry == null ? void 0 : entry.deletedAt) {
+      if (!this.forceRead.has(path) || ((_b = this.stateManager.pending.get(path)) == null ? void 0 : _b.retry)) {
+        this.addDeferredFile(path, "A previously deleted file reappeared. Rename it to restore it as a new file.");
+        return;
+      }
       this.stateManager.remove(path);
-      state = void 0;
-      await this.flushStateIfNeeded();
+      entry = void 0;
     }
-    if (state && stat.mtime <= state.lastSyncedMtime)
+    if (stat.type === "folder") {
+      if (!(entry == null ? void 0 : entry.folder) || entry.pendingCreate)
+        await this.ensureRemotePathByPath(path, root);
       return;
-    if (!state) {
-      await this.withLargeUploadGate(stat.size, async () => {
-        const upload = await this.readStableLocalFile(path, stat);
-        if (!upload)
-          return;
-        const onProgress = this.createUploadProgressHandler(path);
-        const remoteFile = existingRemote ? await this.client.updateFile(existingRemote.id, upload.content, mimeType, onProgress) : await this.client.uploadFile(fileName, driveParentId, upload.content, mimeType, onProgress);
-        this.updateCachedRemoteFile(driveParentId, remoteFile);
-        this.stateManager.set(path, {
-          driveId: remoteFile.id,
-          lastSyncedMtime: upload.stat.mtime,
-          remoteMtime: remoteFile.modifiedTime,
-          etag: ""
-        });
-        await this.deferIfChangedAfterUpload(path, upload.stat);
-        await this.flushStateIfNeeded();
-      });
-    } else if (stat.mtime > state.lastSyncedMtime) {
-      await this.withLargeUploadGate(stat.size, async () => {
-        const upload = await this.readStableLocalFile(path, stat);
-        if (!upload)
-          return;
-        const onProgress = this.createUploadProgressHandler(path);
-        const remoteFile = await this.client.updateFile(state.driveId, upload.content, mimeType, onProgress);
-        this.updateCachedRemoteFile(driveParentId, remoteFile);
-        this.stateManager.set(path, {
-          ...state,
-          lastSyncedMtime: upload.stat.mtime,
-          remoteMtime: remoteFile.modifiedTime
-        });
-        await this.deferIfChangedAfterUpload(path, upload.stat);
-        await this.flushStateIfNeeded();
-      });
     }
+    if ((entry == null ? void 0 : entry.etag) && !entry.upload && !entry.preserved && !this.forceRead.has(path) && this.unchanged(entry, stat))
+      return;
+    if (parallel && parentOf(path) && !this.folderCache.has(parentOf(path)))
+      return false;
+    const parent = await this.ensureRemotePathByPath(parentOf(path), root);
+    if (parallel && !entry && !this.remoteFolderCache.has(parent))
+      return false;
+    const remote = entry ? await this.lookup(entry.driveId) : await this.findRemoteFileByName(parent, parentOf(path), nameOf(path));
+    if (!remote && entry && !entry.pendingCreate) {
+      this.addDeferredFile(path, "Drive file unavailable. Check access or rename your local file to keep a new copy.");
+      return;
+    }
+    if (remote == null ? void 0 : remote.trashed) {
+      if (parallel)
+        return false;
+      await this.applyTrash(/* @__PURE__ */ new Set([path]));
+      return;
+    }
+    if (remote && (remote.name !== nameOf(path) || !((_c = remote.parents) == null ? void 0 : _c.includes(parent)))) {
+      this.addDeferredFile(path, "Drive moved this file. Check its location and retry.");
+      return;
+    }
+    const local = await this.readStableLocalFile(path, stat);
+    if (!local)
+      return;
+    if (remote)
+      await this.reconcileFile(path, remote, stat, local);
+    else
+      await this.upload(path, local, parent);
+  }
+  async processRemoteFile(path, remote) {
+    var _a, _b;
+    this.cachedConflicts.delete(path);
+    const entry = this.stateManager.get(path);
+    if (remote.mimeType === GOOGLE_FOLDER_MIME_TYPE) {
+      await this.ensureLocalPath(path);
+      this.stateManager.set(path, { driveId: remote.id, remoteMtime: remote.modifiedTime, lastSyncedMtime: 0, etag: "", folder: true });
+      this.folderCache.set(path, remote.id);
+      return;
+    }
+    const adapter = this.app.vault.adapter;
+    let stat = await this.safeStat(path);
+    if (!stat && entry && !entry.deletedAt && await adapter.exists(path + ".tether-backup")) {
+      this.applyingRemotePaths.add(path);
+      try {
+        await adapter.rename(path + ".tether-backup", path);
+        stat = await this.safeStat(path);
+      } finally {
+        this.applyingRemotePaths.delete(path);
+      }
+    }
+    if (!stat) {
+      if (((_b = (_a = this.stateManager.pending) == null ? void 0 : _a.get(path)) == null ? void 0 : _b.kind) === "delete") {
+        this.addDeferredFile(path, "A local deletion is pending.");
+        return;
+      }
+      await this.download(path, remote);
+      return;
+    }
+    if (stat.type !== "file")
+      throw new Error(`A local folder already exists at ${path}.`);
+    if ((entry == null ? void 0 : entry.etag) && !entry.upload && !entry.preserved && entry.etag === remote.sha256Checksum && entry.driveId === remote.id && !entry.deletedAt && !this.forceRead.has(path) && this.unchanged(entry, stat) && (!this.markdown(path) || entry.revision))
+      return;
+    const local = await this.readStableLocalFile(path, stat);
+    if (local)
+      await this.reconcileFile(path, remote, stat, local);
+  }
+  async reconcileFile(path, remote, stat, local) {
+    var _a, _b, _c;
+    if (!remote.sha256Checksum) {
+      this.addDeferredFile(path, "Drive did not provide a file checksum.");
+      return;
+    }
+    const entry = this.stateManager.get(path);
+    const decision = this.decisions.get(path);
+    if (decision && (decision.revision !== this.revision(remote) || decision.hash !== local.checksum)) {
+      this.addDeferredFile(path, "The file changed during review. Sync again and compare both copies.");
+      return;
+    }
+    if (entry == null ? void 0 : entry.preserved) {
+      this.addDeferredFile(path, "A concurrent edit is saved in Drive. Review Manage versions before continuing.");
+      return;
+    }
+    if ((entry == null ? void 0 : entry.upload) && remote.headRevisionId) {
+      await this.auditUpload(path, remote);
+      if (this.blocked.has(path) && local.checksum !== remote.sha256Checksum)
+        return;
+    }
+    if (local.checksum === remote.sha256Checksum) {
+      await this.recordAgreement(path, remote, stat, local.content, ((_a = entry == null ? void 0 : entry.upload) == null ? void 0 : _a.hash) === local.checksum ? entry.upload.base : void 0);
+      return;
+    }
+    const agreed = (entry == null ? void 0 : entry.driveId) === remote.id && !entry.deletedAt ? entry.etag : void 0;
+    const choice = decision == null ? void 0 : decision.choice;
+    if (choice === "merged" && this.markdown(path) && (decision == null ? void 0 : decision.draft) !== void 0) {
+      if (this.isOpenFilePath(path)) {
+        this.addDeferredFile(path, "Close the original note tab before applying the merged version.", "close-note");
+        return;
+      }
+      await this.backupLocal(path);
+      await this.applyMerged(path, remote, local, decision.draft);
+      return;
+    }
+    if (choice === "local" || agreed === remote.sha256Checksum) {
+      await this.upload(path, local, remote.parents[0], remote);
+      return;
+    }
+    const baseRevision = ((_b = remote.properties) == null ? void 0 : _b.tetherBaseRevision) || ((_c = remote.appProperties) == null ? void 0 : _c.tetherBaseRevision);
+    const race = (entry == null ? void 0 : entry.pushedFrom) && entry.pushedFrom === baseRevision;
+    if (race && remote.headRevisionId && !choice) {
+      await this.client.preserveIntervening(remote.id, baseRevision, remote.headRevisionId);
+    }
+    if (choice === "remote" || agreed === local.checksum && !race) {
+      if (this.isOpenFilePath(path)) {
+        this.addDeferredFile(path, "A newer Drive copy is waiting. Close this note tab so Tether can apply it without interrupting your edits.", "close-note");
+        return;
+      }
+      if (choice === "remote")
+        await this.backupLocal(path);
+      await this.download(path, remote, stat);
+      return;
+    }
+    if (agreed && !race && this.markdown(path) && local.content instanceof ArrayBuffer && !this.isOpenFilePath(path) && await this.merge(path, remote, agreed, local))
+      return;
+    await this.preserveConflict(path, remote, local.checksum, stat);
+  }
+  revision(file) {
+    return file.headRevisionId || file.version || file.sha256Checksum || "";
+  }
+  async auditUpload(path, result) {
+    const state = this.stateManager;
+    const entry = state.get(path);
+    const upload = entry.upload;
+    if (!result.headRevisionId)
+      throw new Error("Drive did not confirm the uploaded revision.");
+    const retained = await this.client.preserveIntervening(result.id, upload.base, result.headRevisionId);
+    if (retained.length) {
+      state.set(path, { ...entry, preserved: retained, upload: void 0 });
+      await state.save();
+      this.addDeferredFile(path, "A concurrent edit is saved in Drive. Review Manage versions before continuing.");
+      return;
+    }
+    state.set(path, { ...entry, upload: void 0 });
+  }
+  async upload(path, local, parent, remote) {
+    var _a, _b, _c, _d;
+    const state = this.stateManager;
+    let id = (remote == null ? void 0 : remote.id) || ((_a = state.get(path)) == null ? void 0 : _a.driveId);
+    if (!id) {
+      id = await this.client.generateFileId();
+      state.set(path, { driveId: id, lastSyncedMtime: 0, remoteMtime: "", etag: "", pendingCreate: true });
+      await state.save();
+    }
+    if (remote) {
+      if (remote.headRevisionId) {
+        const entry = (_b = state.get(path)) != null ? _b : { driveId: id, etag: "", remoteMtime: "", lastSyncedMtime: 0 };
+        state.set(path, { ...entry, upload: { base: remote.headRevisionId, hash: local.checksum } });
+        await state.save();
+      }
+      const current = await this.client.getFile(id);
+      if (!remote.headRevisionId || current.trashed || !this.sameDriveRevision(remote, current)) {
+        this.addDeferredFile(path, "Drive changed during sync. Retry to compare both copies.");
+        return;
+      }
+    }
+    this.throwIfStopped();
+    const mime = this.getMimeType(path.split(".").pop().toLowerCase());
+    const progress = this.createUploadProgressHandler(path);
+    const base = (remote == null ? void 0 : remote.headRevisionId) || "";
+    const key = { hash: local.checksum, base, size: local.stat.size, parent, name: nameOf(path) };
+    const saved = (_c = state.get(path)) == null ? void 0 : _c.transfer;
+    const checkpoint = local.stat.size > 1024 * 1024 ? {
+      url: saved && Object.entries(key).every(([k, v]) => saved[k] === v) ? saved.url : void 0,
+      async save(url) {
+        const entry = state.get(path);
+        if (!entry || entry.driveId !== id)
+          throw new Error("File identity changed during upload.");
+        state.set(path, { ...entry, transfer: url ? { ...key, url } : void 0 });
+        await state.save();
+      }
+    } : void 0;
+    const result = remote ? await this.client.updateFile(id, local.content, mime, progress, remote.headRevisionId, checkpoint) : await this.client.uploadFile(nameOf(path), parent, local.content, mime, progress, id, checkpoint);
+    if (result.id !== id || result.sha256Checksum !== local.checksum)
+      throw new Error("Drive did not confirm the uploaded checksum.");
+    if (remote && ((_d = state.get(path)) == null ? void 0 : _d.upload))
+      await this.auditUpload(path, result);
+    const head = await this.client.getFile(id);
+    if (head.trashed || !this.sameDriveRevision(result, head)) {
+      this.addDeferredFile(path, "Drive changed after upload. Retry to compare versions.");
+      return;
+    }
+    this.updateCachedRemoteFile(parent, head);
+    await this.recordAgreement(path, head, local.stat, local.content, remote == null ? void 0 : remote.headRevisionId);
+    await this.deferIfChangedAfterUpload(path, local.stat);
+  }
+  sameDriveRevision(expected, current) {
+    var _a, _b;
+    return expected.id === current.id && (!!expected.headRevisionId || expected.version === current.version) && expected.headRevisionId === current.headRevisionId && expected.name === current.name && ((_a = expected.parents) == null ? void 0 : _a[0]) === ((_b = current.parents) == null ? void 0 : _b[0]) && expected.sha256Checksum === current.sha256Checksum && expected.modifiedTime === current.modifiedTime;
+  }
+  unchanged(entry, stat) {
+    return entry.lastSyncedMtime === stat.mtime && entry.localCtime === stat.ctime && entry.localSize === stat.size;
+  }
+  markdown(path) {
+    return /\.md$/i.test(path);
+  }
+  async recordAgreement(path, remote, stat, content, pushedFrom) {
+    const state = this.stateManager;
+    const existing = state.get(path);
+    const etag = remote.sha256Checksum;
+    if (this.markdown(path) && state.localDir) {
+      const adapter = this.app.vault.adapter;
+      const base = `${state.localDir}/${remote.id}.base`;
+      await this.ensureLocalPath(state.localDir);
+      if (content instanceof ArrayBuffer)
+        await adapter.writeBinary(base, content);
+      else if (typeof adapter.copy === "function") {
+        if (await adapter.exists(base))
+          await adapter.remove(base);
+        await adapter.copy(path, base);
+      }
+    }
+    state.set(path, {
+      driveId: remote.id,
+      lastSyncedMtime: stat.mtime,
+      remoteMtime: remote.modifiedTime,
+      etag,
+      localCtime: stat.ctime,
+      localSize: stat.size,
+      revision: this.revision(remote),
+      preserved: existing == null ? void 0 : existing.preserved,
+      pushedFrom: pushedFrom != null ? pushedFrom : (existing == null ? void 0 : existing.etag) === etag ? existing == null ? void 0 : existing.pushedFrom : void 0
+    });
+  }
+  async merge(path, remote, agreed, local) {
+    const adapter = this.app.vault.adapter;
+    const base = `${this.stateManager.localDir}/${remote.id}.base`;
+    if (!this.stateManager.localDir || !await adapter.exists(base))
+      return false;
+    const baseStat = await adapter.stat(base);
+    if (!baseStat || baseStat.size > AUTO_MERGE_BYTES || local.stat.size > AUTO_MERGE_BYTES || !remote.size || Number(remote.size) < 0 || Number(remote.size) > AUTO_MERGE_BYTES)
+      return false;
+    const original = await adapter.readBinary(base);
+    if (digest(original) !== agreed)
+      return false;
+    const theirs = await this.client.downloadFile(remote.id);
+    if (digest(theirs) !== remote.sha256Checksum)
+      throw new Error("The Drive note failed checksum verification.");
+    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    let merged;
+    try {
+      merged = mergeMarkdown(decoder.decode(original), decoder.decode(local.content), decoder.decode(theirs));
+    } catch (e) {
+      return false;
+    }
+    if (merged === null)
+      return false;
+    await this.applyMerged(path, remote, local, merged);
+    return true;
+  }
+  async applyMerged(path, remote, local, merged) {
+    const adapter = this.app.vault.adapter;
+    if (await this.app.vault.adapter.exists(path + ".tether-backup"))
+      throw new Error("Restore the previous backup before merging.");
+    const bytes = new TextEncoder().encode(merged).buffer;
+    const temp = path + PARTIAL_DOWNLOAD_SUFFIX;
+    if (!await this.stage(path, remote, local.stat, () => adapter.writeBinary(temp, bytes)))
+      return;
+    const stat = await this.safeStat(path);
+    if (!stat)
+      throw new Error("The merged note was moved before upload.");
+    const checksum = digest(bytes);
+    if (checksum === remote.sha256Checksum)
+      await this.recordAgreement(path, remote, stat, bytes);
+    else
+      await this.upload(path, { stat, checksum, content: bytes }, remote.parents[0], remote);
+  }
+  recoveryName(path, suffix) {
+    const dot = path.lastIndexOf(".");
+    const extension = dot > path.lastIndexOf("/") + 1 ? path.slice(dot) : "";
+    const name = extension ? path.slice(0, dot) : path;
+    return `${name} (Tether recovery ${suffix})${extension}`;
+  }
+  async backupLocal(path) {
+    const backup = this.recoveryName(path, "local " + Date.now());
+    await this.app.vault.adapter.copy(path, backup);
+  }
+  async preserveConflict(path, remote, hash, stat) {
+    var _a;
+    const revision = this.revision(remote);
+    const recoveryPath = this.recoveryName(path, remote.sha256Checksum.slice(0, 12));
+    if (this.blocked.has(path))
+      return;
+    if (!await this.app.vault.adapter.exists(recoveryPath)) {
+      if (!await this.downloadAndWrite(recoveryPath, remote))
+        return;
+    }
+    this.blocked.add(path);
+    if (this.stateManager.pending && !this.stateManager.pending.has(path)) {
+      await this.stateManager.queue(path, { kind: "write" });
+    }
+    const conflict = { path: recoveryPath, originalPath: path, timestamp: remote.modifiedTime, revision, hash, baseHash: ((_a = this.stateManager.get(path)) == null ? void 0 : _a.etag) || void 0 };
+    this.cachedConflicts.set(path, { stat, conflict });
+    this.stats.conflicts.push(conflict);
+    this.refreshConflicts();
+    syncDiagnostics.warn("Kept the local file and saved a separate Drive copy.", path);
   }
   async ensureRemotePathByPath(path, vaultRootId) {
     if (!path || path === "." || path === "/")
@@ -1608,15 +4025,27 @@ Continue only if this matches what you expect.`;
     }
   }
   async resolveRemotePathByPath(path, vaultRootId) {
+    var _a, _b;
     const parts = path.split("/");
     const folderName = parts.pop() || "";
     const parentPath = parts.join("/");
+    const known = this.stateManager.get(path);
+    if ((known == null ? void 0 : known.folder) && !known.pendingCreate && !known.deletedAt) {
+      const current = await this.client.getFile(known.driveId);
+      const parent = (_a = this.stateManager.get(parentPath || ROOT)) == null ? void 0 : _a.driveId;
+      if (current.trashed || current.name !== folderName || !((_b = current.parents) == null ? void 0 : _b.includes(parent))) {
+        throw new Error(`Drive folder changed: ${path}. Retry sync.`);
+      }
+      this.folderCache.set(path, known.driveId);
+      return known.driveId;
+    }
     const parentDriveId = await this.ensureRemotePathByPath(parentPath, vaultRootId);
     const existingItems = await this.listCanonicalRemoteItems(parentDriveId, parentPath);
     const existing = existingItems.find((f) => f.mimeType === GOOGLE_FOLDER_MIME_TYPE && f.name.toLowerCase() === folderName.toLowerCase());
     if (existing) {
       this.stateManager.set(path, {
         driveId: existing.id,
+        folder: true,
         lastSyncedMtime: 0,
         remoteMtime: existing.modifiedTime,
         etag: ""
@@ -1625,10 +4054,11 @@ Continue only if this matches what you expect.`;
       await this.flushStateIfNeeded();
       return existing.id;
     }
-    const remoteFolder = await this.client.createFolder(folderName, parentDriveId);
+    const remoteFolder = await this.createFolder(path, folderName, parentDriveId);
     this.updateCachedRemoteFile(parentDriveId, remoteFolder);
     this.stateManager.set(path, {
       driveId: remoteFolder.id,
+      folder: true,
       lastSyncedMtime: 0,
       remoteMtime: remoteFolder.modifiedTime,
       etag: ""
@@ -1637,12 +4067,12 @@ Continue only if this matches what you expect.`;
     await this.flushStateIfNeeded();
     return remoteFolder.id;
   }
-  async findRemoteFileByName(folderId, parentPath, fileName) {
+  async findRemoteFileByName(folderId, parentPath, fileName2) {
     const items = await this.listCanonicalRemoteItems(folderId, parentPath);
-    const normalizedFileName = fileName.toLowerCase();
+    const normalizedFileName = fileName2.toLowerCase();
     return items.find((item) => item.mimeType !== GOOGLE_FOLDER_MIME_TYPE && item.name.toLowerCase() === normalizedFileName);
   }
-  async listCanonicalRemoteItems(folderId, parentPath) {
+  async listCanonicalRemoteItems(folderId, parentPath, listed) {
     if (this.remoteFolderCache.has(folderId)) {
       return this.remoteFolderCache.get(folderId);
     }
@@ -1650,7 +4080,7 @@ Continue only if this matches what you expect.`;
     if (pending)
       return pending;
     const loadPromise = (async () => {
-      const items = await this.client.listFiles(folderId);
+      const items = (listed != null ? listed : await this.client.listFiles(folderId)).filter((item) => !this.isExcluded(this.remotePath(parentPath, item.name)));
       const canonicalItems = await this.consolidateDuplicateRemoteItems(folderId, parentPath, items);
       this.remoteFolderCache.set(folderId, canonicalItems);
       return canonicalItems;
@@ -1688,6 +4118,10 @@ Continue only if this matches what you expect.`;
       } else {
         canonicalItems.push(item);
       }
+    }
+    const extras = items.length - canonicalItems.length - itemGroups.size;
+    if (extras >= 20 && (this.silent || !await this.confirmAction(`Review ${extras} duplicate items in Drive first. Consolidate matching copies and keep different files under new names?`))) {
+      throw new Error("Run a manual sync to review duplicate Drive items.");
     }
     for (const group of itemGroups.values()) {
       if (group.length === 1) {
@@ -1855,392 +4289,162 @@ Continue only if this matches what you expect.`;
   sameRemoteContent(a, b) {
     return a.mimeType === b.mimeType && !!a.size && !!b.size && a.size === b.size && !!a.md5Checksum && !!b.md5Checksum && a.md5Checksum === b.md5Checksum;
   }
-  async processRemoteTree(folderId, tracker, parentPath = "", depth = 0, locallyDeletedPaths = /* @__PURE__ */ new Set()) {
-    if (depth > 50)
-      throw new Error("Maximum folder depth reached.");
-    this.throwIfStopped();
-    this.updateStatus(`Scanning Drive: ${parentPath || "root"}...`);
-    try {
-      const items = await this.listCanonicalRemoteItems(folderId, parentPath);
-      for (const item of items) {
-        this.throwIfStopped();
-        const path = parentPath ? `${parentPath}/${item.name}` : item.name;
-        if (this.isLocallyDeletedPath(path, locallyDeletedPaths)) {
-          continue;
-        }
-        tracker.seenCount++;
-        tracker.pendingDeletionPaths.delete(path);
-        if (this.isExcluded(path))
-          continue;
-        try {
-          this.stats.processed++;
-          this.stats.totalFiles = Math.max(this.stats.totalFiles, this.stats.processed);
-          this.stats.currentFile = path;
-          await this.processRemoteFile(path, item);
-        } catch (e) {
-          if (isSessionExpiredError(e))
-            throw e;
-          console.error(`Failed to pull ${path}`, e);
-          const message = this.getErrorMessage(e);
-          syncDiagnostics.error(message, path, e instanceof GoogleDriveApiError ? e.status : void 0, e instanceof GoogleDriveApiError ? e.reason : void 0);
-          if (this.isNotFound(e)) {
-            this.stateManager.remove(path);
-          } else {
-            this.stats.failed++;
-            this.stats.errors.push({ path, message });
-          }
-        }
-        this.updateStatus(this.stats.status);
-        await this.afterWorkItem();
-        if (item.mimeType === GOOGLE_FOLDER_MIME_TYPE) {
-          await this.processRemoteTree(item.id, tracker, path, depth + 1, locallyDeletedPaths);
-        }
-      }
-    } catch (error) {
-      console.error(`Failed to scan Drive folder ${folderId}`, error);
-      throw error;
-    } finally {
-      this.remoteFolderCache.delete(folderId);
+  remotePath(parent, name) {
+    if (!name || name === "." || name === ".." || /[\\/:\x00-\x1f]/.test(name)) {
+      throw new Error("Drive contains an item with a name that cannot be used as a vault path.");
     }
+    return parent ? `${parent}/${name}` : name;
   }
-  async ensureVaultRoot(name, createIfMissing = true) {
-    const stateKey = `__VAULT_ROOT__`;
-    const state = this.stateManager.get(stateKey);
-    const folders = await this.client.listFolders(this.folderId);
-    let candidates = folders.filter((f) => f.name.toLowerCase() === name.toLowerCase());
-    if (candidates.length > 1) {
-      const canonical = await this.mergeDuplicateRemoteFolders(candidates, "");
-      candidates = [canonical];
-    }
-    if (!createIfMissing) {
-      const selected = await this.selectPullVaultRoot(name, candidates, state == null ? void 0 : state.driveId);
-      if (!selected) {
-        throw new Error(`Drive vault folder "${name}" was not found with files inside the selected sync folder. Pull stopped before changing local files. Check the selected Google Drive folder and account, then try again. If this is a new empty Drive setup, use Push first.`);
+  async ensureVaultRoot(name, selectedVault) {
+    var _a, _b;
+    const state = this.stateManager;
+    const entry = state.get(ROOT);
+    let root;
+    let created = false;
+    const parent = this.folderId === "root" ? this.actualDriveRoot || (this.actualDriveRoot = (await this.client.getFile("root")).id) : this.folderId;
+    if (entry && !entry.pendingCreate) {
+      if (this.selectedRootId && entry.driveId !== this.selectedRootId) {
+        throw new Error("The selected Drive vault does not match this device\u2019s index. Reconnect the correct vault.");
       }
-      await this.saveVaultRootState(selected);
-      return selected.id;
+      root = await this.client.getFile(entry.driveId);
+    } else if (this.selectedRootId) {
+      root = (selectedVault == null ? void 0 : selectedVault.id) === this.selectedRootId ? selectedVault : await this.client.getFile(this.selectedRootId);
+    } else {
+      const folders = await this.client.listFolders(parent);
+      const matches = folders.filter((folder) => folder.name.toLowerCase() === name.toLowerCase());
+      if (matches.length > 1)
+        throw new Error("Several Drive folders match this vault. Choose an existing vault explicitly.");
+      if (this.createNewVault && matches.some((folder) => folder.id !== (entry == null ? void 0 : entry.driveId))) {
+        throw new Error("A vault with this name already exists in this folder. Choose Use existing vault instead.");
+      }
+      root = (entry == null ? void 0 : entry.pendingCreate) ? matches.find((folder) => folder.id === entry.driveId) : matches[0];
+      if (!root) {
+        root = await this.createFolder(ROOT, name, parent);
+        created = true;
+      }
     }
-    const stateCandidate = candidates.find((folder) => folder.id === (state == null ? void 0 : state.driveId));
-    if (stateCandidate)
-      return stateCandidate.id;
-    const existing = candidates[0];
-    if (existing) {
-      await this.saveVaultRootState(existing);
-      return existing.id;
+    if (root.trashed || root.mimeType !== GOOGLE_FOLDER_MIME_TYPE || !((_a = root.parents) == null ? void 0 : _a.includes(parent))) {
+      throw new Error("The linked vault folder changed. Check your Drive folder and account.");
     }
-    const newFolder = await this.client.createFolder(name, this.folderId);
-    await this.saveVaultRootState(newFolder);
-    return newFolder.id;
+    const protocol = (_b = root.properties) == null ? void 0 : _b.tetherSync;
+    if (protocol && protocol !== "2" || !protocol && (entry == null ? void 0 : entry.protocol)) {
+      throw new Error("Incompatible Drive vault. Check the Tether version on all devices.");
+    }
+    if (!protocol) {
+      if (!created && !(entry == null ? void 0 : entry.pendingCreate) && (this.silent || !await this.confirmAction(this.selectedRootId ? "This folder is not marked as a Tether vault. Confirm that it contains your vault files and that every device is updated to v2. Link this exact folder?" : "Update Tether on every device first. Switch this Drive vault to two-way sync?"))) {
+        throw new Error("Update all devices, then run a manual sync to upgrade this vault.");
+      }
+      root = await this.client.patchFile(root.id, { properties: { tetherSync: "2" } });
+    }
+    if (!(entry == null ? void 0 : entry.protocol) || entry.pendingCreate) {
+      state.set(ROOT, { driveId: root.id, lastSyncedMtime: 0, remoteMtime: root.modifiedTime, etag: "", folder: true, protocol: "2", remoteName: root.name });
+      await state.save();
+    } else if (entry.remoteName !== root.name) {
+      state.set(ROOT, { ...entry, remoteName: root.name });
+      await state.save();
+    }
+    return root.id;
   }
-  async saveVaultRootState(folder) {
-    const stateKey = `__VAULT_ROOT__`;
-    const entry = { driveId: folder.id, lastSyncedMtime: 0, remoteMtime: folder.modifiedTime, etag: "" };
-    this.stateManager.set(stateKey, entry);
-    await this.flushStateIfNeeded(true);
+  async createFolder(path, name, parent) {
+    const state = this.stateManager;
+    const previous = state.get(path);
+    if (previous && !previous.pendingCreate && !previous.deletedAt)
+      throw new Error(`Missing Drive folder: ${path}. Check access before retrying.`);
+    let reserved = (previous == null ? void 0 : previous.pendingCreate) ? previous.driveId : void 0;
+    if (!reserved && this.client.generateFileId) {
+      reserved = await this.client.generateFileId();
+      state.set(path, { driveId: reserved, folder: true, etag: "", lastSyncedMtime: 0, remoteMtime: "", pendingCreate: true });
+      await state.save();
+    }
+    return this.client.createFolder(name, parent, reserved);
   }
-  async selectPullVaultRoot(name, candidates, stateDriveId) {
-    const stateCandidate = candidates.find((folder) => folder.id === stateDriveId);
-    const scoredCandidates = await Promise.all(candidates.map(async (folder) => ({
-      folder,
-      childCount: await this.getImmediateRemoteChildCount(folder.id)
-    })));
-    const nonEmptyCandidates = scoredCandidates.filter((candidate) => candidate.childCount > 0);
-    const scoredStateCandidate = nonEmptyCandidates.find((candidate) => candidate.folder.id === stateDriveId);
-    if (scoredStateCandidate)
-      return scoredStateCandidate.folder;
-    if (nonEmptyCandidates.length > 0) {
-      const selected = nonEmptyCandidates.sort((a, b) => {
-        if (b.childCount !== a.childCount)
-          return b.childCount - a.childCount;
-        return new Date(b.folder.modifiedTime).getTime() - new Date(a.folder.modifiedTime).getTime();
-      })[0].folder;
-      if (stateCandidate && selected.id !== stateCandidate.id) {
-        new import_obsidian5.Notice(`Tether switched Pull from an empty "${name}" Drive folder to a matching folder that contains files.`);
-      }
-      return selected;
-    }
-    if (stateDriveId && !stateCandidate) {
-      const stateChildCount = await this.getImmediateRemoteChildCount(stateDriveId).catch(() => 0);
-      if (stateChildCount > 0) {
-        return {
-          id: stateDriveId,
-          name,
-          mimeType: GOOGLE_FOLDER_MIME_TYPE,
-          modifiedTime: new Date().toISOString()
-        };
-      }
-    }
-    return void 0;
-  }
-  async getImmediateRemoteChildCount(folderId) {
-    const page = await this.client.listFilesPage(folderId);
-    return page.files.length + (page.nextPageToken ? 1 : 0);
-  }
-  async processRemoteFile(path, remoteFile) {
-    if (remoteFile.mimeType === "application/vnd.google-apps.folder") {
-      await this.ensureLocalPath(path);
-      const state2 = this.stateManager.get(path);
-      this.stateManager.set(path, {
-        driveId: remoteFile.id,
-        lastSyncedMtime: state2 ? state2.lastSyncedMtime : 0,
-        remoteMtime: remoteFile.modifiedTime,
-        etag: ""
-      });
-      await this.flushStateIfNeeded();
-      return;
-    }
-    let state = this.stateManager.get(path);
-    if (state && state.driveId !== remoteFile.id) {
-      state = { ...state, driveId: remoteFile.id };
-      this.stateManager.set(path, state);
-      await this.flushStateIfNeeded();
-    }
-    const existsLocal = await this.app.vault.adapter.exists(path);
-    const localStat = existsLocal ? await this.safeStat(path) : null;
-    if ((localStat == null ? void 0 : localStat.type) === "file" && await this.shouldDeferActiveLocalFile(path, localStat)) {
-      return;
-    }
-    if (!state) {
-      if (existsLocal) {
-        if (this.isConfigPath(path) && localStat) {
-          const remoteTime = new Date(remoteFile.modifiedTime).getTime();
-          if (remoteTime > localStat.mtime) {
-            await this.download(path, remoteFile);
-          } else {
-            this.stateManager.set(path, {
-              driveId: remoteFile.id,
-              lastSyncedMtime: localStat.mtime,
-              remoteMtime: remoteFile.modifiedTime,
-              etag: ""
-            });
-            await this.flushStateIfNeeded();
-          }
-        } else {
-          await this.download(path, remoteFile);
-        }
-      } else {
-        await this.download(path, remoteFile);
-      }
-    } else if (remoteFile.modifiedTime !== state.remoteMtime) {
-      if (localStat && localStat.mtime > state.lastSyncedMtime) {
-        if (this.isConfigPath(path)) {
-          const remoteTime = new Date(remoteFile.modifiedTime).getTime();
-          if (remoteTime > localStat.mtime) {
-            await this.download(path, remoteFile);
-          } else {
-            this.stateManager.set(path, {
-              ...state,
-              remoteMtime: remoteFile.modifiedTime
-            });
-            await this.flushStateIfNeeded();
-          }
-        } else {
-          await this.download(path, remoteFile);
-        }
-      } else {
-        await this.download(path, remoteFile);
-      }
-    }
-  }
-  async collectRemoteMirrorItems(folderId, parentPath = "", depth = 0, items = []) {
-    if (depth > 50)
-      throw new Error("Maximum folder depth reached.");
-    this.throwIfStopped();
-    const children = await this.listCanonicalRemoteItems(folderId, parentPath);
-    for (const child of children) {
-      this.throwIfStopped();
-      const path = parentPath ? `${parentPath}/${child.name}` : child.name;
-      items.push({ path, file: child });
-      if (child.mimeType === GOOGLE_FOLDER_MIME_TYPE && !this.isExcluded(path)) {
-        await this.collectRemoteMirrorItems(child.id, path, depth + 1, items);
-      }
-      await this.afterWorkItem();
-    }
-    return items;
-  }
-  prepareRemoteMirrorDeletions(localPathSet, remoteItems) {
-    this.updateStatus("Checking for deletions...");
-    this.throwIfStopped();
-    const localPaths = new Set(Array.from(localPathSet, (path) => path.toLowerCase()));
-    const comparableRemoteItems = remoteItems.filter((item) => !this.isExcluded(item.path));
-    const staleItems = comparableRemoteItems.filter((item) => !localPaths.has(item.path.toLowerCase()));
-    if (staleItems.length === 0)
-      return [];
-    if (localPathSet.size === 0) {
-      const remoteCount2 = comparableRemoteItems.length;
-      const msg = `Push paused remote deletions: this device returned no local files or folders, but Drive has ${remoteCount2} item${remoteCount2 === 1 ? "" : "s"}. No remote files were deleted.`;
-      console.error(msg);
-      new import_obsidian5.Notice(msg);
-      this.stats.failed++;
-      this.stats.errors.push({ path: "Remote deletions", message: msg });
-      return [];
-    }
-    const remoteCount = comparableRemoteItems.length;
-    if (remoteCount > 0 && staleItems.length / remoteCount >= CATASTROPHIC_DELETE_RATIO) {
-      if (!this.shouldProceedWithLargeDeletion("push", staleItems.length, remoteCount)) {
-        const msg = `Push paused remote deletions: would delete ${staleItems.length} of ${remoteCount} remote items (>=${Math.round(CATASTROPHIC_DELETE_RATIO * 100)}%). No remote files were deleted.`;
-        console.error(msg);
-        new import_obsidian5.Notice(msg);
-        this.stats.failed++;
-        this.stats.errors.push({ path: "Remote deletions", message: msg });
-        return [];
-      }
-      new import_obsidian5.Notice(`Confirmed large push deletion batch: deleting ${staleItems.length} remote items.`);
-    }
-    const stalePaths = new Set(staleItems.map((item) => item.path.toLowerCase()));
-    return staleItems.filter((item) => {
-      const parts = item.path.toLowerCase().split("/");
-      for (let i = 1; i < parts.length; i++) {
-        if (stalePaths.has(parts.slice(0, i).join("/")))
-          return false;
-      }
-      return true;
-    }).sort((a, b) => a.path.localeCompare(b.path));
-  }
-  async deleteRemoteMirrorItems(deletionRoots, remoteItems) {
-    for (const root of deletionRoots) {
-      this.throwIfStopped();
-      const deletedItems = remoteItems.filter((item) => this.isSameOrChildPath(item.path.toLowerCase(), root.path.toLowerCase()));
-      const deletedDriveIds = new Set(deletedItems.map((item) => item.file.id));
-      try {
-        this.updateStatus(`Deleting remote: ${root.path}`);
-        await this.client.deleteFile(root.file.id);
-        this.removeDeletedRemoteState(root.path, deletedDriveIds);
-        await this.flushStateIfNeeded();
-      } catch (e) {
-        if (isSessionExpiredError(e))
-          throw e;
-        if (this.isNotFound(e)) {
-          this.removeDeletedRemoteState(root.path, deletedDriveIds);
-          await this.flushStateIfNeeded();
-        } else {
-          console.error(`Failed to delete remote ${root.path}`, e);
-          this.stats.failed++;
-          this.stats.errors.push({ path: root.path, message: this.getErrorMessage(e) });
-        }
-      }
-      await this.afterWorkItem();
-    }
-  }
-  removeDeletedRemoteState(rootPath, deletedDriveIds) {
-    const normalizedRoot = rootPath.toLowerCase();
-    for (const [path, entry] of Object.entries(this.stateManager.state)) {
-      if (path === "__VAULT_ROOT__")
-        continue;
-      const normalizedPath = path.toLowerCase();
-      if (this.isSameOrChildPath(normalizedPath, normalizedRoot) || deletedDriveIds.has(entry.driveId)) {
-        this.stateManager.remove(path);
-      }
-    }
-  }
-  async handleRemoteDeletions(tracker) {
-    const deletionCandidates = [];
-    for (const path of tracker.pendingDeletionPaths) {
-      const entry = this.stateManager.get(path);
-      if (entry)
-        deletionCandidates.push([path, entry]);
-    }
-    deletionCandidates.sort((a, b) => b[0].length - a[0].length);
-    const trackedCount = tracker.trackedCount;
-    if (deletionCandidates.length === 0)
-      return;
-    if (tracker.seenCount === 0 || deletionCandidates.length === trackedCount) {
-      const msg = tracker.seenCount === 0 ? `Pull paused local deletions: the Drive vault root returned no files or folders, but this device has ${trackedCount} tracked local item${trackedCount === 1 ? "" : "s"}. No local files were deleted. Check the selected Google Drive folder/account before pulling again.` : `Pull paused local deletions: every tracked local item is missing from Drive (${trackedCount}/${trackedCount}). No local files were deleted. Check the selected Google Drive folder/account before pulling again.`;
-      console.error(msg);
-      new import_obsidian5.Notice(msg);
-      this.stats.failed++;
-      this.stats.errors.push({ path: "Local deletions", message: msg });
-      return;
-    }
-    if (trackedCount > 0 && deletionCandidates.length / trackedCount >= CATASTROPHIC_DELETE_RATIO) {
-      if (!this.shouldProceedWithLargeDeletion("pull", deletionCandidates.length, trackedCount)) {
-        const msg = `Pull paused local deletions: would delete ${deletionCandidates.length} of ${trackedCount} local files (>=${Math.round(CATASTROPHIC_DELETE_RATIO * 100)}%). No local files were deleted.`;
-        console.error(msg);
-        new import_obsidian5.Notice(msg);
-        this.stats.failed++;
-        this.stats.errors.push({ path: "Local deletions", message: msg });
-        return;
-      }
-      new import_obsidian5.Notice(`Confirmed large pull deletion batch: deleting ${deletionCandidates.length} local files.`);
-    }
-    for (const [path, entry] of deletionCandidates) {
-      this.throwIfStopped();
-      try {
-        if (await this.app.vault.adapter.exists(path)) {
-          this.updateStatus(`Deleting local: ${path}`);
-          const stat = await this.safeStat(path);
-          if ((stat == null ? void 0 : stat.type) === "file" && this.isOpenFilePath(path)) {
-            this.addDeferredFile(path, "open in Obsidian");
-            continue;
-          }
-          if ((stat == null ? void 0 : stat.type) === "file" && stat.mtime > entry.lastSyncedMtime) {
-            if (await this.shouldDeferActiveLocalFile(path, stat)) {
-              this.stateManager.remove(path);
-              continue;
-            }
-            this.stateManager.remove(path);
-            continue;
-          }
-          if ((stat == null ? void 0 : stat.type) === "folder") {
-            if (await this.hasUnsyncedLocalDescendant(path)) {
-              this.stateManager.remove(path);
-              continue;
-            }
-            await this.app.vault.adapter.rmdir(path, false).catch(async () => {
-              if (!this.isConfigPath(path)) {
-                await this.app.vault.adapter.rmdir(path, true);
-              }
-            });
-          } else {
-            await this.app.vault.adapter.remove(path);
-          }
-        }
-        this.stateManager.remove(path);
-        await this.flushStateIfNeeded();
-      } catch (e) {
-        console.error(`Failed to delete local ${path}`, e);
-        this.stats.failed++;
-        this.stats.errors.push({ path, message: this.getErrorMessage(e) });
-      }
-      await this.afterWorkItem();
-    }
-  }
-  async download(path, remoteFile) {
+  async download(path, remoteFile, expectedLocal = null) {
     const parts = path.split("/");
     if (parts.length > 1) {
       const folderPath = parts.slice(0, -1).join("/");
       await this.ensureLocalPath(folderPath);
     }
-    const downloaded = await this.downloadAndWrite(path, remoteFile);
+    const downloaded = await this.downloadAndWrite(path, remoteFile, expectedLocal);
     if (!downloaded)
       return;
     const stat = await this.safeStat(path);
-    this.stateManager.set(path, {
-      driveId: remoteFile.id,
-      lastSyncedMtime: stat ? stat.mtime : Date.now(),
-      remoteMtime: remoteFile.modifiedTime,
-      etag: ""
-    });
+    if (stat)
+      await this.recordAgreement(path, remoteFile, stat);
     const remoteSize = this.getRemoteFileSize(remoteFile);
-    const wasChunked = import_obsidian5.Platform.isMobileApp && remoteSize !== null && remoteSize > MOBILE_CHUNKED_DOWNLOAD_BYTES;
+    const wasChunked = import_obsidian8.Platform.isMobileApp && remoteSize !== null && remoteSize > MOBILE_CHUNKED_DOWNLOAD_BYTES;
     await this.flushStateIfNeeded(wasChunked);
     this.stats.detail = "";
   }
-  async downloadAndWrite(path, remoteFile) {
+  async downloadAndWrite(path, remoteFile, expectedLocal = null) {
     const remoteSize = this.getRemoteFileSize(remoteFile);
-    if (import_obsidian5.Platform.isMobileApp && remoteSize !== null && remoteSize > MOBILE_CHUNKED_DOWNLOAD_BYTES) {
-      if (typeof this.app.vault.adapter.appendBinary !== "function") {
-        const reason = `large mobile download (${this.formatBytes(remoteSize)}); update Obsidian to download it safely in chunks`;
-        this.addDeferredFile(path, reason);
-        syncDiagnostics.warn(`Deferred ${reason}`, path);
-        return false;
-      }
-      await this.downloadLargeMobileFile(path, remoteFile.id, remoteSize);
-      return true;
+    const adapter = this.app.vault.adapter;
+    const backupPath = `${path}.tether-backup`;
+    const tempPath = `${path}${PARTIAL_DOWNLOAD_SUFFIX}`;
+    if (!remoteFile.sha256Checksum) {
+      this.addDeferredFile(path, "Drive did not provide a checksum for this file.");
+      return false;
     }
-    const content = await this.client.downloadFile(remoteFile.id);
-    await this.app.vault.adapter.writeBinary(path, content);
+    if (await adapter.exists(backupPath)) {
+      throw new Error(`A previous download left a backup at "${backupPath}". Restore or move it before retrying.`);
+    }
+    const chunked = remoteSize !== null && remoteSize > MOBILE_CHUNKED_DOWNLOAD_BYTES && typeof adapter.appendBinary === "function";
+    if (remoteSize === null) {
+      this.addDeferredFile(path, "Drive did not provide a file size. Retry sync.");
+      return false;
+    }
+    return this.stage(path, remoteFile, expectedLocal, async () => {
+      if (chunked) {
+        return this.downloadLargeMobileFile(path, remoteFile, remoteSize);
+      }
+      this.updateStatus("Syncing", { currentFile: path, transfer: { direction: "download", path, transferred: 0, total: remoteSize || 0 } });
+      const content = await this.client.downloadFile(remoteFile.id);
+      if (remoteSize !== null && remoteSize !== content.byteLength) {
+        throw new Error("Drive returned a different file size than expected.");
+      }
+      if (digest(content) !== remoteFile.sha256Checksum) {
+        throw new Error("The downloaded file failed checksum verification.");
+      }
+      await adapter.writeBinary(tempPath, content);
+    }, chunked);
+  }
+  async stage(path, remote, expected, write, retainPartial = false) {
+    const adapter = this.app.vault.adapter;
+    const temp = path + PARTIAL_DOWNLOAD_SUFFIX;
+    const marker = temp + ".json";
+    let promoted = false;
+    try {
+      if (!retainPartial && await adapter.exists(marker))
+        await adapter.remove(marker);
+      await write();
+      promoted = await this.promote(path, remote, expected);
+      return promoted;
+    } finally {
+      if (!promoted && !retainPartial && await adapter.exists(temp))
+        await adapter.remove(temp);
+      if ((promoted || !retainPartial) && await adapter.exists(marker))
+        await adapter.remove(marker);
+    }
+  }
+  async promote(path, remoteFile, expectedLocal) {
+    const tempPath = path + PARTIAL_DOWNLOAD_SUFFIX;
+    const current = await this.client.getFile(remoteFile.id);
+    this.throwIfStopped();
+    if (current.trashed || !this.sameDriveRevision(remoteFile, current) || expectedLocal && this.isOpenFilePath(path) || !this.sameLocalFile(expectedLocal, await this.safeStat(path))) {
+      this.addDeferredFile(path, "File changed during download. Retry to compare both copies.");
+      return false;
+    }
+    this.applyingRemotePaths.add(path);
+    try {
+      await this.replaceWithCompletedDownload(tempPath, path, expectedLocal !== null);
+    } finally {
+      this.applyingRemotePaths.delete(path);
+    }
     return true;
+  }
+  sameLocalFile(expected, current) {
+    if (!expected || !current)
+      return expected === current;
+    return expected.type === current.type && expected.mtime === current.mtime && expected.ctime === current.ctime && expected.size === current.size;
   }
   getRemoteFileSize(remoteFile) {
     if (!remoteFile.size)
@@ -2248,29 +4452,61 @@ Continue only if this matches what you expect.`;
     const size = Number(remoteFile.size);
     return Number.isFinite(size) && size >= 0 ? size : null;
   }
-  async downloadLargeMobileFile(path, driveId, totalBytes) {
+  async downloadLargeMobileFile(path, remoteFile, totalBytes) {
     const tempPath = `${path}${PARTIAL_DOWNLOAD_SUFFIX}`;
-    if (await this.app.vault.adapter.exists(tempPath)) {
-      await this.app.vault.adapter.remove(tempPath);
-    }
-    syncDiagnostics.info(`Chunked mobile download started (${this.formatBytes(totalBytes)})`, path);
+    const adapter = this.app.vault.adapter;
+    const marker = tempPath + ".json";
+    const identity = JSON.stringify({ id: remoteFile.id, revision: this.revision(remoteFile), size: totalBytes, hash: remoteFile.sha256Checksum });
     let offset = 0;
-    let firstChunk = true;
+    let checksum = sha2562.create();
+    if (await adapter.exists(tempPath) && await adapter.exists(marker)) {
+      try {
+        const partial = await adapter.stat(tempPath);
+        if ((partial == null ? void 0 : partial.type) === "file" && partial.size <= totalBytes && (partial.size === totalBytes || partial.size % MOBILE_DOWNLOAD_CHUNK_BYTES === 0) && await adapter.read(marker) === identity) {
+          const source = await openRangeSource(adapter, tempPath, partial.size);
+          if (source)
+            for (let start = 0; start < partial.size; start += 1024 * 1024) {
+              this.throwIfStopped();
+              checksum.update(new Uint8Array(await source.read(start, Math.min(start + 1024 * 1024, partial.size))));
+              await new Promise((resolve) => window.setTimeout(resolve, 0));
+            }
+          if (source)
+            offset = partial.size;
+        }
+      } catch (error) {
+        if (error instanceof SyncStoppedError)
+          throw error;
+        checksum = sha2562.create();
+      }
+    }
+    if (!offset) {
+      if (await adapter.exists(tempPath))
+        await adapter.remove(tempPath);
+      await adapter.write(marker, identity);
+    }
+    syncDiagnostics.info(`Chunked download starting at ${this.formatBytes(offset)} of ${this.formatBytes(totalBytes)}`, path);
+    let firstChunk = offset === 0;
     while (offset < totalBytes) {
       this.throwIfStopped();
       const end = Math.min(totalBytes - 1, offset + MOBILE_DOWNLOAD_CHUNK_BYTES - 1);
-      const bytesWritten = await this.downloadAndWriteChunk(tempPath, driveId, offset, end, firstChunk);
+      const bytesWritten = await this.downloadAndWriteChunk(tempPath, remoteFile.id, offset, end, firstChunk, checksum);
       offset += bytesWritten;
       firstChunk = false;
-      const fileName = path.split("/").pop() || path;
+      const fileName2 = path.split("/").pop() || path;
       const pct = Math.min(100, Math.round(offset / totalBytes * 100));
-      this.updateStatus(`Pulling ${this.stats.processed}/${this.stats.totalFiles} \xB7 ${fileName} ${pct}%`, { currentFile: path, detail: `Downloading ${this.formatBytes(offset)} / ${this.formatBytes(totalBytes)} in low-memory chunks` });
+      this.updateStatus(`Pulling ${this.stats.processed}/${this.stats.totalFiles} \xB7 ${fileName2} ${pct}%`, { currentFile: path, detail: `Downloading ${this.formatBytes(offset)} / ${this.formatBytes(totalBytes)} in low-memory chunks`, transfer: { direction: "download", path, transferred: offset, total: totalBytes } });
       await new Promise((resolve) => window.setTimeout(resolve, MOBILE_WORK_YIELD_MS));
     }
-    await this.replaceWithCompletedDownload(tempPath, path);
-    syncDiagnostics.info(`Chunked mobile download completed (${this.formatBytes(totalBytes)})`, path);
+    if (bytesToHex(checksum.digest()) !== remoteFile.sha256Checksum) {
+      if (await adapter.exists(tempPath))
+        await adapter.remove(tempPath);
+      if (await adapter.exists(marker))
+        await adapter.remove(marker);
+      throw new Error("The downloaded file failed checksum verification.");
+    }
+    syncDiagnostics.info(`Chunked mobile download verified (${this.formatBytes(totalBytes)})`, path);
   }
-  async downloadAndWriteChunk(tempPath, driveId, start, end, firstChunk) {
+  async downloadAndWriteChunk(tempPath, driveId, start, end, firstChunk, checksum) {
     const expectedBytes = end - start + 1;
     const chunk = await this.client.downloadFileRange(driveId, start, end);
     if (chunk.status !== 206) {
@@ -2279,6 +4515,7 @@ Continue only if this matches what you expect.`;
     if (chunk.content.byteLength !== expectedBytes) {
       throw new Error(`Drive returned ${chunk.content.byteLength} bytes for a ${expectedBytes}-byte download range.`);
     }
+    checksum.update(new Uint8Array(chunk.content));
     if (firstChunk) {
       await this.app.vault.adapter.writeBinary(tempPath, chunk.content);
     } else {
@@ -2286,20 +4523,20 @@ Continue only if this matches what you expect.`;
     }
     return chunk.content.byteLength;
   }
-  async replaceWithCompletedDownload(tempPath, path) {
+  async replaceWithCompletedDownload(tempPath, path, replacing) {
+    const adapter = this.app.vault.adapter;
+    const backupPath = `${path}.tether-backup`;
+    if (replacing)
+      await adapter.rename(path, backupPath);
     try {
-      await this.app.vault.adapter.rename(tempPath, path);
-      return;
+      await adapter.rename(tempPath, path);
     } catch (error) {
-      const tempExists = await this.app.vault.adapter.exists(tempPath);
-      const destinationExists = await this.app.vault.adapter.exists(path);
-      if (!tempExists && destinationExists)
-        return;
-      if (!tempExists || !destinationExists)
-        throw error;
+      if (replacing && !await adapter.exists(path))
+        await adapter.rename(backupPath, path);
+      throw error;
     }
-    await this.app.vault.adapter.remove(path);
-    await this.app.vault.adapter.rename(tempPath, path);
+    if (replacing)
+      await adapter.remove(backupPath);
   }
   async ensureLocalPath(path) {
     if (!path || path === ".")
@@ -2314,79 +4551,41 @@ Continue only if this matches what you expect.`;
       await this.app.vault.adapter.mkdir(path);
     } catch (e) {
       const msg = this.getErrorMessage(e).toLowerCase();
-      if (!msg.includes("already exists")) {
+      if (!msg.includes("already exists") && !await this.app.vault.adapter.exists(path)) {
         throw e;
       }
     }
   }
-  async hasUnsyncedLocalDescendant(folderPath) {
-    const descendants = await this.listAllLocalItems(folderPath);
-    for (const path of descendants) {
-      const stat = await this.safeStat(path);
-      if (!stat || stat.type !== "file")
-        continue;
-      const state = this.stateManager.get(path);
-      if (!state || stat.mtime > state.lastSyncedMtime) {
-        await this.shouldDeferActiveLocalFile(path, stat);
-        return true;
-      }
-    }
-    return false;
-  }
-  async shouldDeferActiveLocalFile(path, stat) {
-    const localStat = stat != null ? stat : await this.safeStat(path);
-    if (!localStat || localStat.type !== "file")
-      return false;
-    const graceMs = this.getLocalEditGraceMs(path);
-    const ageMs = Date.now() - localStat.mtime;
-    if (ageMs < graceMs) {
-      const reason = this.isOpenFilePath(path) ? "open and recently edited" : "recent local edit";
-      this.addDeferredFile(path, reason);
-      return true;
-    }
-    return false;
-  }
   async readStableLocalFile(path, stat) {
-    let content;
+    let local;
     try {
-      content = await this.app.vault.adapter.readBinary(path);
+      local = await localContent(this.app.vault.adapter, path, stat, () => this.throwIfStopped());
     } catch (error) {
-      if (this.isENOENT(error)) {
-        syncDiagnostics.warn(`Skipped missing file during read: ${path}`, path);
-        return null;
-      }
-      throw error;
-    }
-    const latestStat = await this.safeStat(path);
-    if (!latestStat || latestStat.type !== "file") {
-      this.addDeferredFile(path, "changed while syncing");
+      if (!(error instanceof RangeError))
+        throw error;
+      this.addDeferredFile(path, "This device could not allocate memory for the file. Free memory and retry sync.");
       return null;
     }
-    if (latestStat.mtime !== stat.mtime || latestStat.size !== stat.size) {
-      this.addDeferredFile(path, "changed while syncing");
+    if (!this.sameLocalFile(stat, await this.safeStat(path))) {
+      this.addDeferredFile(path, "File changed while reading. Tether will retry.");
       return null;
     }
-    return { content, stat: latestStat };
+    return { ...local, stat };
   }
   async deferIfChangedAfterUpload(path, syncedStat) {
     const latestStat = await this.safeStat(path);
-    if (!latestStat || latestStat.type !== "file")
-      return;
-    if (latestStat.mtime !== syncedStat.mtime || latestStat.size !== syncedStat.size) {
+    if (!this.sameLocalFile(syncedStat, latestStat)) {
       this.addDeferredFile(path, "changed while syncing");
     }
   }
-  addDeferredFile(path, reason) {
-    if (this.stats.deferred.some((item) => item.path === path))
+  addDeferredFile(path, reason, action) {
+    var _a, _b;
+    if (this.blocked.has(path))
       return;
-    this.stats.deferred.push({ path, reason });
-  }
-  getLocalEditGraceMs(path) {
-    return this.isDrawingPath(path) ? DRAWING_LOCAL_EDIT_GRACE_MS : RECENT_LOCAL_EDIT_GRACE_MS;
-  }
-  isDrawingPath(path) {
-    const normalized = path.toLowerCase();
-    return normalized.endsWith(".drawing") || normalized.startsWith("assets/ink/") || normalized.includes("/ink/");
+    this.blocked.add(path);
+    this.stats.deferred.push(action ? { path, reason, action } : { path, reason });
+    if ((_b = (_a = this.stateManager.get(path)) == null ? void 0 : _a.preserved) == null ? void 0 : _b.length)
+      this.refreshConflicts();
   }
   getMimeType(extension) {
     const mimes = {
@@ -2405,10 +4604,12 @@ Continue only if this matches what you expect.`;
 };
 
 // ui/folder-modal.ts
-var import_obsidian6 = require("obsidian");
-var FolderSuggestModal = class extends import_obsidian6.Modal {
-  constructor(app, client, onSelect) {
+var import_obsidian9 = require("obsidian");
+var FolderSuggestModal = class extends import_obsidian9.Modal {
+  constructor(app, client, onSelect, mode = "new") {
     super(app);
+    this.mode = mode;
+    this.selecting = false;
     this.currentFolderId = "root";
     this.currentFolderName = "My Drive";
     this.pathStack = [];
@@ -2419,55 +4620,102 @@ var FolderSuggestModal = class extends import_obsidian6.Modal {
     await this.render();
   }
   async render() {
+    var _a;
     const { contentEl } = this;
     contentEl.empty();
-    contentEl.createEl("h2", { text: "Select Google Drive Folder" });
-    const navPath = this.pathStack.map((f) => f.name).join(" > ");
-    contentEl.createEl("div", { text: `Path: My Drive ${navPath ? "> " + navPath : ""}`, cls: "gdrive-folder-path" });
-    const listEl = contentEl.createDiv({ cls: "gdrive-folder-list" });
-    listEl.createEl("p", { text: "Loading folders..." });
-    try {
-      const folders = await this.client.listFolders(this.currentFolderId);
-      listEl.empty();
-      new import_obsidian6.Setting(listEl).setName(`\u{1F3AF} Select "${this.currentFolderName}"`).setDesc("Click to use this folder for syncing.").addButton((btn) => btn.setButtonText("Select This Folder").setCta().onClick(() => {
-        this.onSelect({ id: this.currentFolderId, name: this.currentFolderName, mimeType: "", modifiedTime: "" });
+    contentEl.createEl("h2", { text: this.mode === "existing" ? "Choose your Drive vault" : "Choose where to store your vault" });
+    contentEl.createEl("p", { text: this.mode === "existing" ? "Open the folder that contains your notes, then select it. Tether will use this exact folder, not create another one." : "Choose a parent folder. Tether will create a new subfolder named after your local vault." });
+    const navPath = this.pathStack.map((f) => f.name).join(" / ");
+    contentEl.createEl("div", { text: "My Drive" + (navPath ? " / " + navPath : ""), cls: "gdrive-folder-path" });
+    const actions = contentEl.createDiv({ cls: "tether-picker-actions" });
+    if (this.pathStack.length > 0) {
+      actions.createEl("button", { text: "Back" }).onClickEvent(async () => {
+        if (this.selecting)
+          return;
+        this.pathStack.pop();
+        const prev = this.pathStack[this.pathStack.length - 1];
+        this.currentFolderId = (prev == null ? void 0 : prev.id) || "root";
+        this.currentFolderName = (prev == null ? void 0 : prev.name) || "My Drive";
+        await this.render();
+      });
+    }
+    const select = actions.createEl("button", { text: this.mode === "existing" ? "Use this vault" : "Create vault here", cls: "mod-cta" });
+    select.disabled = this.mode === "existing" && this.currentFolderId === "root";
+    select.onClickEvent(async () => {
+      if (this.selecting)
+        return;
+      this.selecting = true;
+      select.disabled = true;
+      select.setText("Connecting\u2026");
+      try {
+        await this.onSelect({ id: this.currentFolderId, name: this.currentFolderName, mimeType: "", modifiedTime: "" });
         this.close();
-      }));
-      if (this.pathStack.length > 0) {
-        new import_obsidian6.Setting(listEl).setName("\u2B05 Back").addButton((btn) => btn.setButtonText("Go Up").onClick(async () => {
-          const parent = this.pathStack.pop();
-          if (this.pathStack.length === 0) {
-            this.currentFolderId = "root";
-            this.currentFolderName = "My Drive";
-          } else {
-            const prev = this.pathStack[this.pathStack.length - 1];
-            this.currentFolderId = prev.id;
-            this.currentFolderName = prev.name;
-          }
-          await this.render();
+      } catch (error) {
+        new import_obsidian9.Notice(error instanceof Error ? error.message : String(error), 7e3);
+        select.disabled = false;
+        select.setText(this.mode === "existing" ? "Use this vault" : "Create vault here");
+      } finally {
+        this.selecting = false;
+      }
+    });
+    const searchBar = contentEl.createDiv({ cls: "tether-folder-search-bar" });
+    const search = searchBar.createEl("input", { cls: "tether-folder-search", attr: {
+      type: "search",
+      placeholder: "Search folders in this location\u2026",
+      "aria-label": "Search folders in this location"
+    } });
+    const count = searchBar.createEl("small", { cls: "tether-folder-search-count", attr: { "aria-live": "polite" } });
+    const rows = [];
+    const filter = () => {
+      const query = search.value.trim().toLocaleLowerCase();
+      let matches = 0;
+      for (const row of rows) {
+        row.element.hidden = !row.name.includes(query);
+        if (!row.element.hidden)
+          matches++;
+      }
+      count.setText(query ? matches ? `${matches} matching ${matches === 1 ? "folder" : "folders"}` : "No matching folders in this location" : "");
+    };
+    search.addEventListener("input", filter);
+    const listEl = contentEl.createDiv({ cls: "gdrive-folder-list" });
+    listEl.createEl("p", { text: "Loading folders\u2026" });
+    const folderId = this.currentFolderId;
+    try {
+      const folders = await this.client.listFolders(folderId);
+      if (folderId !== this.currentFolderId || !listEl.isConnected)
+        return;
+      listEl.empty();
+      if (this.mode === "new")
+        new import_obsidian9.Setting(listEl).setName("New folder").addButton((b) => b.setButtonText("Create").onClick(() => {
+          new CreateFolderModal(this.app, this.client, folderId, () => {
+            void this.render();
+          }).open();
         }));
-      }
-      new import_obsidian6.Setting(listEl).setName("++ Create New Sub-Folder ++").addButton((btn) => btn.setButtonText("Create").onClick(() => {
-        new CreateFolderModal(this.app, this.client, this.currentFolderId, async (newFolder) => {
-          await this.render();
-        }).open();
-      }));
-      if (folders.length === 0) {
-        listEl.createEl("p", { text: "No sub-folders found here.", style: "opacity: 0.6; text-align: center; margin: 20px 0;" });
-      }
-      folders.forEach((folder) => {
-        new import_obsidian6.Setting(listEl).setName(`\u{1F4C1} ${folder.name}`).addButton((btn) => btn.setButtonText("Open").onClick(async () => {
+      if (!folders.length)
+        listEl.createEl("p", { text: "No subfolders in this folder." });
+      for (const folder of [...folders].sort((a, b) => {
+        var _a2, _b;
+        return Number(!!((_a2 = b.properties) == null ? void 0 : _a2.tetherSync)) - Number(!!((_b = a.properties) == null ? void 0 : _b.tetherSync)) || a.name.localeCompare(b.name);
+      })) {
+        const row = new import_obsidian9.Setting(listEl).setName(folder.name);
+        rows.push({ name: folder.name.toLocaleLowerCase(), element: row.settingEl });
+        if ((_a = folder.properties) == null ? void 0 : _a.tetherSync)
+          row.setDesc("Tether vault");
+        row.addButton((b) => b.setButtonText("Open").onClick(async () => {
+          if (this.selecting)
+            return;
           this.pathStack.push({ id: folder.id, name: folder.name });
           this.currentFolderId = folder.id;
           this.currentFolderName = folder.name;
           await this.render();
         }));
-      });
+      }
+      filter();
     } catch (error) {
+      if (folderId !== this.currentFolderId || !listEl.isConnected)
+        return;
       listEl.empty();
       this.renderFolderFetchError(listEl, error);
-      new import_obsidian6.Notice("Failed to fetch Google Drive folders. Check the folder picker for setup steps.");
-      console.error("Folder fetch failed", error);
     }
   }
   renderFolderFetchError(parent, error) {
@@ -2477,7 +4725,7 @@ var FolderSuggestModal = class extends import_obsidian6.Modal {
     const steps = this.getFolderFetchSteps(error);
     const list = parent.createEl("ol", { cls: "gdrive-folder-error-steps" });
     steps.forEach((step) => list.createEl("li", { text: step }));
-    new import_obsidian6.Setting(parent).setName("Try again").setDesc("If you changed OAuth settings or permissions, sign in to Tether again before retrying.").addButton((btn) => btn.setButtonText("Retry").setCta().onClick(() => this.render()));
+    new import_obsidian9.Setting(parent).setName("Try again").setDesc("If you changed OAuth settings or permissions, sign in to Tether again before retrying.").addButton((btn) => btn.setButtonText("Retry").setCta().onClick(() => this.render()));
   }
   getFolderFetchSteps(error) {
     if (error instanceof GoogleDriveApiError && error.status === 403) {
@@ -2502,7 +4750,7 @@ var FolderSuggestModal = class extends import_obsidian6.Modal {
     contentEl.empty();
   }
 };
-var CreateFolderModal = class extends import_obsidian6.Modal {
+var CreateFolderModal = class extends import_obsidian9.Modal {
   constructor(app, client, parentId, onCreated) {
     super(app);
     this.folderName = "";
@@ -2513,19 +4761,19 @@ var CreateFolderModal = class extends import_obsidian6.Modal {
   onOpen() {
     const { contentEl } = this;
     contentEl.createEl("h2", { text: "Create New Sub-Folder" });
-    new import_obsidian6.Setting(contentEl).setName("Folder Name").addText((text) => text.setPlaceholder("Enter folder name...").onChange((value) => this.folderName = value));
-    new import_obsidian6.Setting(contentEl).addButton((btn) => btn.setButtonText("Create").setCta().onClick(async () => {
+    new import_obsidian9.Setting(contentEl).setName("Folder Name").addText((text) => text.setPlaceholder("Enter folder name...").onChange((value) => this.folderName = value));
+    new import_obsidian9.Setting(contentEl).addButton((btn) => btn.setButtonText("Create").setCta().onClick(async () => {
       if (!this.folderName) {
-        new import_obsidian6.Notice("Please enter a folder name");
+        new import_obsidian9.Notice("Please enter a folder name");
         return;
       }
       try {
         const folder = await this.client.createFolder(this.folderName, this.parentId);
-        new import_obsidian6.Notice(`Folder "${this.folderName}" created`);
+        new import_obsidian9.Notice(`Folder "${this.folderName}" created`);
         this.onCreated(folder);
         this.close();
       } catch (error) {
-        new import_obsidian6.Notice("Failed to create folder: " + error.message);
+        new import_obsidian9.Notice("Failed to create folder: " + error.message);
       }
     }));
   }
@@ -2536,10 +4784,10 @@ var CreateFolderModal = class extends import_obsidian6.Modal {
 };
 
 // ui/setup-guide.ts
-var import_obsidian7 = require("obsidian");
+var import_obsidian10 = require("obsidian");
 var PERSONAL_MODE_SETUP_URL = "https://console.cloud.google.com/auth/overview/personal";
 var TETHER_REDIRECT_URI = "https://llewellyn500.github.io/obsidian-tether/oauth/callback.html";
-var SetupGuideModal = class extends import_obsidian7.Modal {
+var SetupGuideModal = class extends import_obsidian10.Modal {
   constructor(app) {
     super(app);
   }
@@ -2572,7 +4820,7 @@ var SetupGuideModal = class extends import_obsidian7.Modal {
       "Paste your credentials into Tether settings and select Continue.",
       "Select Open Login Page, sign in with the same Google account, and grant the requested Drive permissions.",
       "Copy the full URL from the callback page, paste it into Authorization URL, and select Verify Login.",
-      "Select a Drive folder. Tether starts by pushing this local vault into a subfolder named after the vault."
+      "Choose Create vault to create a new Drive folder, or Choose vault to use an existing Drive vault. The local vault name can differ."
     ];
     remainingSteps.forEach((text) => steps.createEl("li", { text }));
     guide.createEl("h3", { text: "If you already have an External project" });
@@ -2590,8 +4838,37 @@ var SetupGuideModal = class extends import_obsidian7.Modal {
   }
 };
 
+// ui/vault-settings.ts
+var import_obsidian11 = require("obsidian");
+function renderVaultSettings(section, state, choose, openDrive) {
+  section.empty();
+  section.createEl("h3", { text: "Your vault" });
+  if (state.selected && state.syncing) {
+    const row = new import_obsidian11.Setting(section).setName(state.name || "Syncing your vault").setDesc("Sync in progress. Open the Tether sidebar to see the progress.");
+    if (state.linked && state.driveId)
+      row.addButton((button) => button.setButtonText("Open in Drive").onClick(() => {
+        openDrive(state.driveId);
+      }));
+  } else if (state.linked && state.driveId) {
+    new import_obsidian11.Setting(section).setName(state.name || "Connected vault").setDesc(state.failed ? "The last sync needs attention. Open the Tether sidebar for details." : "Connected to Google Drive. This device can have a different vault name.").addButton((button) => button.setButtonText("Open in Drive").onClick(() => {
+      openDrive(state.driveId);
+    }));
+    section.createEl("p", { text: "To link a different Drive vault, open a new empty Obsidian vault and set up Tether there.", cls: "tether-muted tether-vault-note" });
+  } else {
+    if (state.selected && state.failed) {
+      new import_obsidian11.Setting(section).setName("Vault sync needs attention").setDesc("Open the Tether sidebar for details, or use Sync now below to retry.");
+    }
+    new import_obsidian11.Setting(section).setName("Start a new vault").setDesc("Create a new folder in Google Drive using this vault's name.").addButton((button) => button.setButtonText("Create vault").onClick(() => {
+      choose("new");
+    }));
+    new import_obsidian11.Setting(section).setName("Use an existing vault").setDesc("Choose a vault folder in Drive and download it into this device. Its local name can be different.").addButton((button) => button.setButtonText("Choose vault").setCta().onClick(() => {
+      choose("existing");
+    }));
+  }
+}
+
 // sync/handwriting-layout.ts
-var import_obsidian8 = require("obsidian");
+var import_obsidian12 = require("obsidian");
 function handwritingLayout(data) {
   var _a, _b;
   const page = data;
@@ -2613,12 +4890,14 @@ function handwritingLayout(data) {
   return (_b = (_a = [...groups.values()].sort((a, b) => b.count - a.count)[0]) == null ? void 0 : _a.layout) != null ? _b : null;
 }
 var HandwritingLayoutSupport = class {
-  constructor(plugin) {
+  constructor(plugin, onChange) {
     this.plugin = plugin;
+    this.onChange = onChange;
     this.running = false;
     this.disposed = false;
     this.styles = /* @__PURE__ */ new Map();
     this.nextId = 0;
+    this.pages = /* @__PURE__ */ new WeakMap();
   }
   start() {
     this.plugin.app.workspace.onLayoutReady(() => {
@@ -2643,18 +4922,20 @@ var HandwritingLayoutSupport = class {
     });
   }
   async refresh() {
-    var _a, _b, _c;
-    if (this.running || this.disposed)
+    var _a, _b, _c, _d;
+    if (this.running || this.disposed || document.visibilityState === "hidden")
       return;
     this.running = true;
     try {
       const { app } = this.plugin;
       const live = /* @__PURE__ */ new Set();
       for (const leaf of app.workspace.getLeavesOfType("markdown")) {
-        if (!(leaf.view instanceof import_obsidian8.MarkdownView) || !leaf.view.file)
-          continue;
         const view = leaf.view;
+        if (!(view instanceof import_obsidian12.MarkdownView))
+          continue;
         const file = view.file;
+        if (!file)
+          continue;
         const el = view.contentEl;
         live.add(el);
         const pageId = (_b = (_a = app.metadataCache.getFileCache(file)) == null ? void 0 : _a.frontmatter) == null ? void 0 : _b["handwriting-page-id"];
@@ -2664,12 +4945,23 @@ var HandwritingLayoutSupport = class {
         }
         let layout = null;
         try {
-          const settings = JSON.parse(await app.vault.adapter.read((0, import_obsidian8.normalizePath)(`${app.vault.configDir || ".obsidian"}/plugins/handwriting/data.json`)).catch(() => "{}"));
+          const settings = JSON.parse(await app.vault.adapter.read((0, import_obsidian12.normalizePath)(`${app.vault.configDir || ".obsidian"}/plugins/handwriting/data.json`)).catch(() => "{}"));
           const folder = typeof settings.inkFolder === "string" ? settings.inkFolder : ".handwriting";
           if (folder.split(/[\\/]/).includes("..") || folder.startsWith("/") || folder.includes(":"))
             continue;
-          const page = JSON.parse(await app.vault.adapter.read((0, import_obsidian8.normalizePath)(`${folder}/${pageId}.json`)));
-          layout = handwritingLayout(page);
+          const path = (0, import_obsidian12.normalizePath)(`${folder}/${pageId}.json`);
+          const stat = await app.vault.adapter.stat(path);
+          if (!stat)
+            continue;
+          const signature = `${path}:${stat.mtime}:${stat.size}`;
+          const previous = this.pages.get(el);
+          if ((previous == null ? void 0 : previous.signature) === signature) {
+            layout = previous.layout;
+          } else {
+            layout = handwritingLayout(JSON.parse(await app.vault.adapter.read(path)));
+            this.pages.set(el, { signature, layout });
+            (_c = this.onChange) == null ? void 0 : _c.call(this, path, stat);
+          }
         } catch (e) {
           continue;
         }
@@ -2682,7 +4974,7 @@ var HandwritingLayoutSupport = class {
           continue;
         }
         const key = `${file.path}:${layout.width}:${layout.fontPx}`;
-        if (((_c = this.styles.get(el)) == null ? void 0 : _c.key) === key)
+        if (((_d = this.styles.get(el)) == null ? void 0 : _d.key) === key)
           continue;
         this.clear(el);
         const id = `ink-${++this.nextId}`;
@@ -2723,8 +5015,8 @@ ${selector} .cm-content { font-size: ${layout.fontPx}px !important; }
 };
 
 // main.ts
-var STARTUP_PULL_DELAY_MS = 5e3;
-var BACKGROUND_SYNC_IDLE_DELAY_MS = 6e4;
+var STARTUP_PULL_DELAY_MS = 1800;
+var BACKGROUND_SYNC_IDLE_DELAY_MS = LOCAL_CHANGE_DEBOUNCE_MS;
 var ACCESS_TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1e3;
 var DEFAULT_ACCESS_TOKEN_TTL_MS = 55 * 60 * 1e3;
 var DEFAULT_SETTINGS = {
@@ -2738,38 +5030,84 @@ var DEFAULT_SETTINGS = {
   userEmail: "",
   folderId: "",
   folderName: "",
-  syncInterval: 15,
+  vaultRootId: "",
+  vaultMode: "legacy",
+  syncInterval: DEFAULT_CLOUD_CHECK_MINUTES,
+  pollPolicyVersion: POLL_POLICY_VERSION,
   syncOnStartup: true,
   syncPaused: false,
   initialPullComplete: false,
   lastPluginVersion: ""
 };
-var GoogleDriveSyncPlugin = class extends import_obsidian9.Plugin {
+var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
   constructor() {
     super(...arguments);
     this.isSyncing = false;
     this.lastLocalChangeAt = 0;
     this.startupPullTimeoutId = null;
     this.backgroundSyncIntervalId = null;
-    this.startupPullRanThisSession = false;
+    this.localSyncTimeoutId = null;
+    this.idlePolls = 0;
+    this.lastActivityAt = Date.now();
+    this.disposed = false;
     this.folderIdReservations = /* @__PURE__ */ new Map();
   }
   async onload() {
     await this.loadSettings();
-    new HandwritingLayoutSupport(this).start();
     this.registerView(VIEW_TYPE_SYNC_STATUS, (leaf) => new SyncStatusView(leaf));
+    this.registerView(VIEW_TYPE_CONFLICTS, (leaf) => new ConflictView(leaf));
+    this.registerView(VIEW_TYPE_CONFLICT_FILE, (leaf) => new ConflictFileView(leaf));
     this.statusBarItem = this.addStatusBarItem();
-    this.statusBarItem.setText("GDrive: Idle");
+    this.statusBarItem.setText("Tether: Ready");
     this.statusBarItem.onClickEvent(() => this.activateView());
     this.stateManager = new StateManager(this);
     await this.stateManager.load();
-    const markLocalChange = () => {
+    const enqueue = (path, kind, folder, from) => {
+      var _a;
+      if (!this.settings.folderId || !((_a = this.syncEngine) == null ? void 0 : _a.shouldScheduleLocalChange(path)))
+        return;
+      void this.syncEngine.queueChange(path, { kind, from, folder }).catch((error) => {
+        this.syncEngine.updateStatus("Failed", { failed: 1, errors: [{ path, message: String(error) }] }, true);
+      });
       this.lastLocalChangeAt = Date.now();
+      this.scheduleLocalSync();
     };
-    this.registerEvent(this.app.vault.on("create", markLocalChange));
-    this.registerEvent(this.app.vault.on("modify", markLocalChange));
-    this.registerEvent(this.app.vault.on("delete", markLocalChange));
-    this.registerEvent(this.app.vault.on("rename", markLocalChange));
+    new HandwritingLayoutSupport(this, (path, stat) => {
+      var _a;
+      if ((_a = this.syncEngine) == null ? void 0 : _a.shouldScheduleLocalChange(path, stat))
+        enqueue(path, "write", false);
+    }).start();
+    const markLocalChange = (file, kind, from) => enqueue(file.path, kind, !(file instanceof import_obsidian13.TFile), from);
+    this.app.workspace.onLayoutReady(() => {
+      if (this.disposed)
+        return;
+      this.registerEvent(this.app.vault.on("create", (file) => markLocalChange(file, "write")));
+      this.registerEvent(this.app.vault.on("modify", (file) => markLocalChange(file, "write")));
+      this.registerEvent(this.app.vault.on("delete", (file) => markLocalChange(file, "delete")));
+      this.registerEvent(this.app.vault.on("rename", (file, old) => markLocalChange(file, "move", old)));
+    });
+    this.registerDomEvent(window, "offline", () => {
+      var _a;
+      this.clearBackgroundSyncInterval();
+      (_a = this.syncEngine) == null ? void 0 : _a.updateStatus("Offline", void 0, true);
+    });
+    this.registerDomEvent(window, "online", () => this.wakeSync());
+    const activity = () => {
+      const wasIdle = Date.now() - this.lastActivityAt > ACTIVE_WINDOW_MS;
+      this.lastActivityAt = Date.now();
+      if (wasIdle)
+        this.wakeSync();
+    };
+    this.registerDomEvent(window, "focus", activity);
+    this.registerDomEvent(document, "pointerdown", activity);
+    this.registerDomEvent(document, "keydown", activity);
+    this.registerDomEvent(document, "visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        this.lastActivityAt = Date.now();
+        this.wakeSync();
+      } else
+        this.scheduleBackgroundSync();
+    });
     const pluginVersionChanged = this.settings.lastPluginVersion !== this.manifest.version;
     let shouldScheduleStartupPull = false;
     if (this.settings.accessToken) {
@@ -2784,51 +5122,22 @@ var GoogleDriveSyncPlugin = class extends import_obsidian9.Plugin {
       this.settings.lastPluginVersion = this.manifest.version;
       await this.saveSettings();
     }
-    const pullRibbonIconEl = this.addRibbonIcon("cloud-download", "Pull from Google Drive", (evt) => {
-      this.pullSync();
-    });
-    pullRibbonIconEl.addClass("gdrive-sync-ribbon-icon");
-    const pushRibbonIconEl = this.addRibbonIcon("cloud-upload", "Push to Google Drive", (evt) => {
-      this.pushSync();
-    });
-    pushRibbonIconEl.addClass("gdrive-sync-ribbon-icon");
-    const stopRibbonIconEl = this.addRibbonIcon("pause", "Stop Tether auto sync", (evt) => {
-      this.stopAutomaticSync();
-    });
-    stopRibbonIconEl.addClass("gdrive-sync-ribbon-icon");
-    this.addCommand({
-      id: "sync-google-drive",
-      name: "Run Tether Push Sync",
-      callback: () => this.manualSync()
-    });
-    this.addCommand({
-      id: "pull-google-drive",
-      name: "Pull from Google Drive",
-      callback: () => this.pullSync()
-    });
-    this.addCommand({
-      id: "push-google-drive",
-      name: "Push to Google Drive",
-      callback: () => this.pushSync()
-    });
-    this.addCommand({
-      id: "stop-google-drive-auto-sync",
-      name: "Stop Tether Auto Sync",
-      callback: () => this.stopAutomaticSync()
-    });
-    this.addCommand({
-      id: "resume-google-drive-auto-sync",
-      name: "Resume Tether Auto Sync",
-      callback: () => this.resumeAutomaticSync()
-    });
+    if (!this.syncEngine && this.settings.folderId) {
+      this.initializeClient();
+      this.setupSyncEngine();
+    }
+    this.addRibbonIcon("cloud", "Tether sync status", () => this.activateView()).addClass("gdrive-sync-ribbon-icon");
+    this.addCommand({ id: "sync-google-drive", name: "Sync now", callback: () => this.manualSync() });
+    this.addCommand({ id: "open-tether-conflicts", name: "Review conflicts", callback: () => this.activateConflictView() });
     this.addCommand({
       id: "open-gdrive-sync-status",
       name: "Open Sync Status Sidebar",
       callback: () => this.activateView()
     });
-    this.addSettingTab(new GoogleDriveSyncSettingTab(this.app, this));
+    this.settingTab = new GoogleDriveSyncSettingTab(this.app, this);
+    this.addSettingTab(this.settingTab);
     if (shouldScheduleStartupPull) {
-      this.scheduleStartupPullSync(pluginVersionChanged);
+      this.scheduleStartupPullSync();
     } else {
       this.scheduleBackgroundSync();
     }
@@ -2848,12 +5157,37 @@ var GoogleDriveSyncPlugin = class extends import_obsidian9.Plugin {
     }
     workspace.revealLeaf(leaf);
   }
+  async activateConflictView() {
+    var _a, _b, _c;
+    const workspace = this.app.workspace;
+    if (import_obsidian13.Platform.isMobileApp)
+      workspace.rightSplit.collapse();
+    let leaf = workspace.getLeavesOfType(VIEW_TYPE_CONFLICTS)[0];
+    if (!leaf) {
+      leaf = workspace.getLeaf(true);
+      await leaf.setViewState({ type: VIEW_TYPE_CONFLICTS, active: true });
+    }
+    await workspace.revealLeaf(leaf);
+    (_c = (_b = leaf.view).updateStats) == null ? void 0 : _c.call(_b, ((_a = this.syncEngine) == null ? void 0 : _a.stats) || {});
+  }
   async onunload() {
+    var _a;
+    this.disposed = true;
     this.clearAutomaticSyncTimers();
+    if (this.isSyncing)
+      (_a = this.syncEngine) == null ? void 0 : _a.requestStop();
+    await this.stateManager.save();
     console.log("Google Drive Sync plugin unloaded");
   }
   async loadSettings() {
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    const saved = await this.loadData();
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, saved);
+    if (saved && saved.pollPolicyVersion !== POLL_POLICY_VERSION) {
+      if (this.settings.syncInterval > 0)
+        this.settings.syncInterval = DEFAULT_CLOUD_CHECK_MINUTES;
+      this.settings.pollPolicyVersion = POLL_POLICY_VERSION;
+      await this.saveData(this.settings);
+    }
   }
   initializeClient() {
     this.client = new GoogleDriveClient(this.settings.accessToken, async (tokens) => {
@@ -2869,35 +5203,99 @@ var GoogleDriveSyncPlugin = class extends import_obsidian9.Plugin {
     if (!this.settings.folderId)
       return;
     if (!this.syncEngine) {
-      this.syncEngine = new SyncEngine(this.app, this.client, this.stateManager, this.settings.folderId, this.statusBarItem);
+      this.syncEngine = new SyncEngine(this.app, this.client, this.stateManager, this.settings.folderId, this.statusBarItem, (message) => new Promise((resolve) => {
+        const modal = new import_obsidian13.Modal(this.app);
+        modal.contentEl.createEl("h3", { text: "Review sync" });
+        modal.contentEl.createEl("p", { text: message });
+        new import_obsidian13.Setting(modal.contentEl).addButton((b) => b.setButtonText("Cancel").onClick(() => modal.close())).addButton((b) => b.setButtonText("Continue").setWarning().onClick(() => {
+          resolve(true);
+          modal.close();
+        }));
+        modal.onClose = () => resolve(false);
+        modal.open();
+      }));
     } else {
       this.syncEngine.client = this.client;
       this.syncEngine.folderId = this.settings.folderId;
     }
+    this.syncEngine.selectedRootId = this.settings.vaultRootId;
+    this.syncEngine.createNewVault = this.settings.vaultMode === "new";
   }
   async saveSettings() {
-    var _a, _b, _c, _d;
+    var _a, _b, _c;
     const hadStartupPullPending = this.startupPullTimeoutId !== null;
-    const oldFolderId = (_a = await this.loadData()) == null ? void 0 : _a.folderId;
-    const folderChanged = !!this.settings.folderId && this.settings.folderId !== oldFolderId;
+    const old = await this.loadData();
+    const folderChanged = !!this.settings.folderId && (this.settings.folderId !== (old == null ? void 0 : old.folderId) || this.settings.vaultRootId !== ((old == null ? void 0 : old.vaultRootId) || "") || this.settings.vaultMode !== ((old == null ? void 0 : old.vaultMode) || "legacy"));
     if (folderChanged) {
       this.settings.initialPullComplete = false;
     }
-    await this.saveData(this.settings);
     if (folderChanged) {
-      new import_obsidian9.Notice("Sync folder changed. Resetting local sync state...");
-      const statePath = (_d = (_c = (_b = this.stateManager) == null ? void 0 : _b.getStatePath) == null ? void 0 : _c.call(_b)) != null ? _d : `${this.app.vault.configDir || ".obsidian"}/gdrive-sync.json`;
-      await this.app.vault.adapter.remove(statePath).catch(() => {
-      });
-      if (this.stateManager)
+      new import_obsidian13.Notice("Sync folder changed. Resetting local sync state...");
+      const statePath = (_c = (_b = (_a = this.stateManager) == null ? void 0 : _a.getStatePath) == null ? void 0 : _b.call(_a)) != null ? _c : `${this.app.vault.configDir || ".obsidian"}/gdrive-sync.json`;
+      if (this.stateManager) {
+        await this.stateManager.archiveConnection();
         this.stateManager.clear();
+        await this.stateManager.save();
+        const backup = `${statePath}.tether-backup`;
+        if (await this.app.vault.adapter.exists(backup))
+          await this.app.vault.adapter.remove(backup);
+      }
+      this.syncEngine = void 0;
     }
+    await this.saveData(this.settings);
     if (this.settings.accessToken) {
       this.initializeClient();
       this.setupSyncEngine();
     }
     const shouldKeepStartupPullPending = hadStartupPullPending && (this.settings.syncOnStartup || this.settings.lastPluginVersion !== this.manifest.version);
     this.refreshAutomaticSyncTimers(shouldKeepStartupPullPending);
+  }
+  async selectVault(folder, mode) {
+    var _a, _b;
+    if (this.isSyncing)
+      throw new Error("Wait for the current sync to finish.");
+    if (this.settings.folderId && this.stateManager.pending.size)
+      throw new Error("Resolve or sync all pending changes before changing vaults.");
+    const selected = await this.client.getFile(folder.id);
+    if (selected.trashed || selected.mimeType !== "application/vnd.google-apps.folder")
+      throw new Error("Choose an available Drive folder.");
+    if (mode === "existing" && !((_a = selected.parents) == null ? void 0 : _a.length))
+      throw new Error("Choose the folder containing the vault, not My Drive itself.");
+    if (mode === "existing" && ((_b = selected.properties) == null ? void 0 : _b.tetherSync) && selected.properties.tetherSync !== "2") {
+      throw new Error("This vault uses an incompatible Tether version.");
+    }
+    if (mode === "new") {
+      const children = await this.client.listFolders(selected.id);
+      if (children.some((item) => item.name.toLowerCase() === this.app.vault.getName().toLowerCase())) {
+        throw new Error("A vault with this name already exists here. Choose Use existing vault instead.");
+      }
+    }
+    if (this.isSyncing || this.settings.folderId && this.stateManager.pending.size)
+      throw new Error("Sync or edits started during selection. Try again after saving.");
+    const entry = this.stateManager.get(ROOT);
+    const currentRoot = this.settings.folderId && !(entry == null ? void 0 : entry.pendingCreate) ? entry == null ? void 0 : entry.driveId : void 0;
+    if (currentRoot && (mode !== "existing" || currentRoot !== selected.id)) {
+      throw new Error("This local vault is already linked. Create an empty Obsidian vault to connect to a different Drive vault.");
+    }
+    if (currentRoot && mode === "existing" && currentRoot === selected.id)
+      return;
+    this.clearAutomaticSyncTimers();
+    const previousSettings = { ...this.settings };
+    this.settings.folderId = mode === "existing" ? selected.parents[0] : selected.id;
+    this.settings.folderName = selected.name;
+    this.settings.vaultRootId = mode === "existing" ? selected.id : "";
+    this.settings.vaultMode = mode;
+    this.settings.syncPaused = false;
+    this.settings.syncOnStartup = true;
+    if (this.settings.syncInterval <= 0)
+      this.settings.syncInterval = DEFAULT_CLOUD_CHECK_MINUTES;
+    try {
+      await this.saveSettings();
+    } catch (error) {
+      this.settings = previousSettings;
+      throw error;
+    }
+    void this.initialSync(mode === "existing" ? selected : void 0);
   }
   applyTokenResponse(tokens) {
     this.settings.accessToken = tokens.access_token;
@@ -2917,7 +5315,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian9.Plugin {
   async ensureValidSession(showNotice = true) {
     if (!this.settings.accessToken) {
       if (showNotice) {
-        new import_obsidian9.Notice("Please log in to Google Drive first in settings.");
+        new import_obsidian13.Notice("Please log in to Google Drive first in settings.");
       }
       return false;
     }
@@ -2940,7 +5338,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian9.Plugin {
       } else {
         console.error("Session refresh failed", error);
         if (showNotice) {
-          new import_obsidian9.Notice("Could not refresh Google session: " + (error instanceof Error ? error.message : String(error)));
+          new import_obsidian13.Notice("Could not refresh Google session: " + (error instanceof Error ? error.message : String(error)));
         }
       }
       return false;
@@ -2962,17 +5360,20 @@ var GoogleDriveSyncPlugin = class extends import_obsidian9.Plugin {
       }, true);
     }
     if (showNotice) {
-      new import_obsidian9.Notice("Google session expired. Please log in again in Tether settings.");
+      new import_obsidian13.Notice("Google session expired. Please log in again in Tether settings.");
     }
   }
-  async manualSync() {
-    await this.runSync("push");
+  async manualSync(options = {}) {
+    await this.runSync("sync", { revealStatus: options.revealStatus });
   }
   async pullSync() {
     await this.runSync("pull");
   }
   async pushSync() {
     await this.runSync("push");
+  }
+  async initialSync(selectedVault) {
+    await this.runSync("sync", { selectedVault });
   }
   async stopAutomaticSync() {
     const wasSyncing = this.isSyncing;
@@ -2986,7 +5387,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian9.Plugin {
       this.syncEngine.updateStatus("Auto sync stopped", { currentFile: "" }, true);
     }
     this.refreshStatusViews();
-    new import_obsidian9.Notice(wasSyncing ? "Tether auto sync stopped. Current sync is stopping..." : "Tether auto sync stopped.");
+    new import_obsidian13.Notice(wasSyncing ? "Tether auto sync stopped. Current sync is stopping..." : "Tether auto sync stopped.");
   }
   async resumeAutomaticSync() {
     this.settings.syncPaused = false;
@@ -2994,44 +5395,48 @@ var GoogleDriveSyncPlugin = class extends import_obsidian9.Plugin {
     if (this.syncEngine && !this.isSyncing) {
       this.syncEngine.updateStatus("Idle", { currentFile: "" }, true);
     }
-    this.refreshAutomaticSyncTimers(this.settings.syncOnStartup && !this.startupPullRanThisSession);
+    await this.backgroundSync();
     this.refreshStatusViews();
-    new import_obsidian9.Notice("Tether auto sync resumed.");
+    new import_obsidian13.Notice("Tether auto sync resumed.");
   }
   async runSync(mode, options = {}) {
-    var _a, _b;
+    var _a, _b, _c, _d;
     if (this.isSyncing) {
-      new import_obsidian9.Notice("Sync is already in progress.");
+      if (!options.silent)
+        new import_obsidian13.Notice("Tether is already checking or syncing your changes.");
       return;
     }
     if (!this.settings.accessToken) {
-      new import_obsidian9.Notice("Please log in to Google Drive first in settings.");
+      new import_obsidian13.Notice("Please log in to Google Drive first in settings.");
       return;
     }
     if (!this.settings.folderId) {
-      new import_obsidian9.Notice("Please select a Google Drive folder in settings.");
-      return;
-    }
-    if (!await this.ensureValidSession(!options.silent)) {
+      new import_obsidian13.Notice("Please select a Google Drive folder in settings.");
       return;
     }
     this.isSyncing = true;
-    if ((_a = options.revealStatus) != null ? _a : true) {
-      await this.activateView();
-    }
-    this.setupSyncEngine();
-    if (!options.silent && ((_b = options.showStartNotice) != null ? _b : true)) {
-      new import_obsidian9.Notice(`Starting Tether ${mode}...`);
-    }
+    (_a = this.settingTab) == null ? void 0 : _a.refreshVaultSection();
+    const started = Date.now();
     try {
-      await this.syncEngine.sync({ mode, silent: options.silent });
-      const syncCompleted = this.syncEngine.stats.failed === 0 && this.syncEngine.stats.deferred.length === 0;
+      if (!await this.ensureValidSession(!options.silent)) {
+        if (this.settings.accessToken)
+          (_b = this.syncEngine) == null ? void 0 : _b.updateStatus("Failed", { failed: 1, errors: [{ path: "Google Drive", message: "Check your connection and retry sign-in." }] }, true);
+        return;
+      }
+      if ((_c = options.revealStatus) != null ? _c : true)
+        await this.activateView();
+      this.setupSyncEngine();
+      if (!options.silent && ((_d = options.showStartNotice) != null ? _d : true)) {
+        new import_obsidian13.Notice("Syncing vault\u2026");
+      }
+      await this.syncEngine.sync({ mode, silent: options.silent, selectedVault: options.selectedVault });
+      const syncCompleted = this.syncEngine.stats.status === "Synced";
       let settingsChanged = false;
       if (!this.settings.initialPullComplete && syncCompleted) {
         this.settings.initialPullComplete = true;
         settingsChanged = true;
       }
-      if (mode === "pull" && syncCompleted && this.settings.lastPluginVersion !== this.manifest.version) {
+      if (syncCompleted && this.settings.lastPluginVersion !== this.manifest.version) {
         this.settings.lastPluginVersion = this.manifest.version;
         settingsChanged = true;
       }
@@ -3042,34 +5447,63 @@ var GoogleDriveSyncPlugin = class extends import_obsidian9.Plugin {
       if (error instanceof SyncStoppedError) {
         this.syncEngine.updateStatus("Stopped", { currentFile: "" }, true);
         if (!options.silent) {
-          new import_obsidian9.Notice("Sync stopped.");
+          new import_obsidian13.Notice("Sync stopped.");
         }
       } else if (isSessionExpiredError(error)) {
         await this.handleExpiredSession(true);
       } else if (!options.silent) {
         console.error(`${mode} failed`, error);
-        new import_obsidian9.Notice(`${mode === "pull" ? "Pull" : "Push"} failed: ${error instanceof Error ? error.message : String(error)}`);
+        new import_obsidian13.Notice(`Sync failed: ${error instanceof Error ? error.message : String(error)}`);
       } else {
         console.error(`${mode} failed`, error);
       }
     } finally {
       this.isSyncing = false;
+      this.refreshStatusViews();
+      if (this.lastLocalChangeAt > started && this.stateManager.pending.size)
+        this.scheduleLocalSync();
     }
   }
   async startupPullSync() {
     if (this.settings.syncPaused || this.isSyncing || !this.settings.accessToken || !this.settings.folderId)
       return;
-    this.startupPullRanThisSession = true;
-    await this.runSync("pull", { revealStatus: false, showStartNotice: false });
+    await this.runSync("sync", { silent: true, revealStatus: false, showStartNotice: false });
   }
   async backgroundSync() {
-    if (this.settings.syncPaused || this.isSyncing || !this.settings.accessToken || !this.settings.folderId)
+    var _a, _b;
+    if (!this.backgroundSyncEnabled() || this.isSyncing || this.startupPullTimeoutId !== null || import_obsidian13.Platform.isMobileApp && document.visibilityState === "hidden")
       return;
+    if (!navigator.onLine) {
+      (_a = this.syncEngine) == null ? void 0 : _a.updateStatus("Offline", void 0, true);
+      return;
+    }
     if (Date.now() - this.lastLocalChangeAt < BACKGROUND_SYNC_IDLE_DELAY_MS)
       return;
-    await this.runSync("push", { silent: true, revealStatus: false });
+    await this.runSync("sync", { silent: true, revealStatus: false });
+    const stats = (_b = this.syncEngine) == null ? void 0 : _b.stats;
+    this.idlePolls = (stats == null ? void 0 : stats.processed) && stats.status === "Synced" ? 0 : Math.min(6, this.idlePolls + 1);
+    this.scheduleBackgroundSync();
   }
-  scheduleStartupPullSync(pluginVersionChanged = false) {
+  wakeSync() {
+    this.idlePolls = 0;
+    this.scheduleBackgroundSync();
+    void this.backgroundSync();
+  }
+  backgroundSyncEnabled() {
+    return !this.disposed && !this.settings.syncPaused && !!this.settings.accessToken && !!this.settings.folderId && this.settings.syncInterval > 0;
+  }
+  scheduleLocalSync() {
+    if (this.localSyncTimeoutId !== null)
+      window.clearTimeout(this.localSyncTimeoutId);
+    this.localSyncTimeoutId = null;
+    if (!this.backgroundSyncEnabled())
+      return;
+    this.localSyncTimeoutId = window.setTimeout(() => {
+      this.localSyncTimeoutId = null;
+      void this.backgroundSync();
+    }, BACKGROUND_SYNC_IDLE_DELAY_MS);
+  }
+  scheduleStartupPullSync() {
     this.clearStartupPullTimeout();
     this.clearBackgroundSyncInterval();
     if (this.settings.syncPaused || !this.settings.accessToken || !this.settings.folderId)
@@ -3078,7 +5512,6 @@ var GoogleDriveSyncPlugin = class extends import_obsidian9.Plugin {
       this.startupPullTimeoutId = null;
       if (this.settings.syncPaused)
         return;
-      new import_obsidian9.Notice(pluginVersionChanged ? "Google Drive: Pulling changes after plugin update..." : "Google Drive: Pulling startup changes...");
       try {
         await this.startupPullSync();
       } finally {
@@ -3087,18 +5520,26 @@ var GoogleDriveSyncPlugin = class extends import_obsidian9.Plugin {
     }, STARTUP_PULL_DELAY_MS);
   }
   scheduleBackgroundSync() {
+    var _a, _b;
     this.clearBackgroundSyncInterval();
-    if (this.settings.syncPaused || !this.settings.accessToken || !this.settings.folderId || this.settings.syncInterval <= 0)
+    if (!this.backgroundSyncEnabled() || !navigator.onLine || import_obsidian13.Platform.isMobileApp && document.visibilityState === "hidden")
       return;
-    this.backgroundSyncIntervalId = window.setInterval(() => this.backgroundSync(), this.settings.syncInterval * 60 * 1e3);
-    this.registerInterval(this.backgroundSyncIntervalId);
+    const constrained = (_a = navigator.connection) == null ? void 0 : _a.saveData;
+    const failed = ((_b = this.syncEngine) == null ? void 0 : _b.stats.status) === "Failed";
+    const delay = cloudCheckDelay(this.settings.syncInterval, this.idlePolls, !!constrained, document.visibilityState === "hidden", failed, Date.now() - this.lastActivityAt <= ACTIVE_WINDOW_MS);
+    this.backgroundSyncIntervalId = window.setTimeout(async () => {
+      this.backgroundSyncIntervalId = null;
+      await this.backgroundSync();
+      if (!this.backgroundSyncIntervalId)
+        this.scheduleBackgroundSync();
+    }, delay);
   }
   refreshAutomaticSyncTimers(runStartupPull = false) {
     if (!this.statusBarItem)
       return;
     this.clearAutomaticSyncTimers();
     if (runStartupPull) {
-      this.scheduleStartupPullSync(this.settings.lastPluginVersion !== this.manifest.version);
+      this.scheduleStartupPullSync();
     } else {
       this.scheduleBackgroundSync();
     }
@@ -3106,6 +5547,9 @@ var GoogleDriveSyncPlugin = class extends import_obsidian9.Plugin {
   clearAutomaticSyncTimers() {
     this.clearStartupPullTimeout();
     this.clearBackgroundSyncInterval();
+    if (this.localSyncTimeoutId !== null)
+      window.clearTimeout(this.localSyncTimeoutId);
+    this.localSyncTimeoutId = null;
   }
   clearStartupPullTimeout() {
     if (this.startupPullTimeoutId !== null) {
@@ -3115,22 +5559,26 @@ var GoogleDriveSyncPlugin = class extends import_obsidian9.Plugin {
   }
   clearBackgroundSyncInterval() {
     if (this.backgroundSyncIntervalId !== null) {
-      window.clearInterval(this.backgroundSyncIntervalId);
+      window.clearTimeout(this.backgroundSyncIntervalId);
       this.backgroundSyncIntervalId = null;
     }
   }
   refreshStatusViews() {
+    var _a, _b, _c, _d;
+    (_a = this.settingTab) == null ? void 0 : _a.refreshVaultSection();
     const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_SYNC_STATUS);
     for (const leaf of leaves) {
       const view = leaf.view;
-      if (typeof view.render === "function") {
+      if (typeof view.render === "function")
         view.render();
-      }
+    }
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_CONFLICTS)) {
+      (_d = (_c = leaf.view).updateStats) == null ? void 0 : _d.call(_c, ((_b = this.syncEngine) == null ? void 0 : _b.stats) || {});
     }
   }
   async startLogin() {
     if (!this.settings.clientId || !this.settings.clientSecret) {
-      new import_obsidian9.Notice("Add your Google client ID and secret before opening the login page.");
+      new import_obsidian13.Notice("Add your Google client ID and secret before opening the login page.");
       return;
     }
     const verifier = await OAuthManager.generateCodeVerifier();
@@ -3146,7 +5594,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian9.Plugin {
         await navigator.clipboard.writeText(url).catch(() => {
         });
       }
-      new import_obsidian9.Notice("Login page could not open automatically. The login URL was copied if clipboard access is available.");
+      new import_obsidian13.Notice("Login page could not open automatically. The login URL was copied if clipboard access is available.");
     }
   }
   async finalizeLogin(input) {
@@ -3170,10 +5618,10 @@ var GoogleDriveSyncPlugin = class extends import_obsidian9.Plugin {
       const userInfo = await client.getUserInfo();
       this.settings.userEmail = userInfo.email;
       await this.saveSettings();
-      new import_obsidian9.Notice(`Successfully logged in as ${userInfo.email}!`);
+      new import_obsidian13.Notice(`Successfully logged in as ${userInfo.email}!`);
     } catch (error) {
       console.error("Login failed", error);
-      new import_obsidian9.Notice("Login failed: " + (error instanceof Error ? error.message : String(error)));
+      new import_obsidian13.Notice("Login failed: " + (error instanceof Error ? error.message : String(error)));
     }
   }
   extractOAuthParams(input) {
@@ -3195,67 +5643,107 @@ var GoogleDriveSyncPlugin = class extends import_obsidian9.Plugin {
     }
   }
 };
-var GoogleDriveSyncSettingTab = class extends import_obsidian9.PluginSettingTab {
+var GoogleDriveSyncSettingTab = class extends import_obsidian13.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
     this.authCode = "";
     this.showCredentials = false;
+    this.vaultSignature = "";
     this.plugin = plugin;
   }
+  hide() {
+    this.vaultSection = void 0;
+    this.vaultSignature = "";
+  }
+  refreshVaultSection() {
+    var _a;
+    const section = this.vaultSection;
+    if (!section)
+      return;
+    const settings = this.plugin.settings;
+    const root = this.plugin.stateManager.get(ROOT);
+    const linked = !!settings.folderId && !!(root == null ? void 0 : root.driveId) && !root.pendingCreate;
+    const name = linked ? (root == null ? void 0 : root.remoteName) || settings.folderName : settings.vaultMode === "new" ? this.app.vault.getName() : settings.folderName;
+    const state = {
+      selected: !!settings.folderId,
+      linked,
+      name,
+      syncing: this.plugin.isSyncing && (!linked || !settings.initialPullComplete),
+      failed: !this.plugin.isSyncing && ((_a = this.plugin.syncEngine) == null ? void 0 : _a.stats.status) === "Failed",
+      driveId: linked ? root == null ? void 0 : root.driveId : void 0
+    };
+    const signature = JSON.stringify(state);
+    if (signature === this.vaultSignature)
+      return;
+    this.vaultSignature = signature;
+    renderVaultSettings(section, state, async (mode) => {
+      if (!await this.plugin.ensureValidSession(true)) {
+        this.display();
+        return;
+      }
+      new FolderSuggestModal(this.app, this.plugin.client, async (folder) => {
+        await this.plugin.selectVault(folder, mode);
+        this.display();
+      }, mode).open();
+    }, (id) => window.open("https://drive.google.com/open?id=" + encodeURIComponent(id)));
+  }
   display() {
+    this.vaultSection = void 0;
+    this.vaultSignature = "";
     const { containerEl } = this;
     containerEl.empty();
-    containerEl.createEl("h2", { text: "Tether: Setup Wizard" });
-    containerEl.createEl("p", { text: "Created by Llewellyn Paintsil", cls: "tether-author-credit" });
+    const header = containerEl.createDiv({ cls: "tether-settings-header" });
+    header.createEl("h2", { text: "Tether", cls: "tether-settings-title" });
+    header.createEl("p", { text: "Created by Llewellyn Paintsil", cls: "tether-author-credit" });
     const step1 = containerEl.createEl("div", { cls: "gdrive-setup-step" });
-    step1.createEl("h3", { text: "Step 1: API Credentials" });
+    step1.createEl("h3", { text: "Google Cloud credentials" });
     const hasKeys = this.plugin.settings.clientId && this.plugin.settings.clientSecret;
     if (hasKeys) {
-      new import_obsidian9.Setting(step1).setName("Keys Saved \u2713").setDesc("Your Client ID and Secret are configured.").addButton((btn) => btn.setButtonText("Edit Keys").onClick(() => {
+      new import_obsidian13.Setting(step1).setName("Credentials configured").setDesc("Your Client ID and Secret are configured.").addButton((btn) => btn.setButtonText("Edit Keys").onClick(() => {
         this.plugin.settings.clientId = "";
         this.plugin.settings.clientSecret = "";
         this.showCredentials = false;
         this.display();
       }));
-      new import_obsidian9.Setting(step1).setName("Another vault setup").setDesc("Show your saved Client ID and Secret to paste into Tether on another vault or device.").addButton((btn) => btn.setButtonText(this.showCredentials ? "Hide credentials" : "Show credentials").onClick(() => {
+      new import_obsidian13.Setting(step1).setName("Another vault setup").setDesc("Show your saved Client ID and Secret to paste into Tether on another vault or device.").addButton((btn) => btn.setButtonText(this.showCredentials ? "Hide credentials" : "Show credentials").onClick(() => {
         this.showCredentials = !this.showCredentials;
         this.display();
       }));
       if (this.showCredentials) {
-        new import_obsidian9.Setting(step1).setName("Client ID").addText((text) => text.setValue(this.plugin.settings.clientId).setDisabled(true));
-        new import_obsidian9.Setting(step1).setName("Client Secret").addText((text) => text.setValue(this.plugin.settings.clientSecret).setDisabled(true));
-        new import_obsidian9.Setting(step1).setName("Copy credentials").setDesc("Copy both values to paste into another vault's Tether settings.").addButton((btn) => btn.setButtonText("Copy").onClick(async () => {
+        new import_obsidian13.Setting(step1).setName("Client ID").addText((text) => text.setValue(this.plugin.settings.clientId).setDisabled(true));
+        new import_obsidian13.Setting(step1).setName("Client Secret").addText((text) => text.setValue(this.plugin.settings.clientSecret).setDisabled(true));
+        new import_obsidian13.Setting(step1).setName("Copy credentials").setDesc("Copy both values to paste into another vault's Tether settings.").addButton((btn) => btn.setButtonText("Copy").onClick(async () => {
           const text = [
             `Client ID: ${this.plugin.settings.clientId}`,
             `Client Secret: ${this.plugin.settings.clientSecret}`
           ].join("\n");
           try {
             await navigator.clipboard.writeText(text);
-            new import_obsidian9.Notice("Credentials copied to clipboard.");
+            new import_obsidian13.Notice("Credentials copied to clipboard.");
           } catch (e) {
             console.error("Failed to copy credentials", e);
-            new import_obsidian9.Notice("Failed to copy credentials.");
+            new import_obsidian13.Notice("Failed to copy credentials.");
           }
         }));
       }
     } else {
-      new import_obsidian9.Setting(step1).setName("Setup Guide").setDesc("First, follow this guide to get your keys.").addButton((button) => button.setButtonText("Open Guide").onClick(() => new SetupGuideModal(this.app).open()));
-      new import_obsidian9.Setting(step1).setName("Client ID").addText((text) => text.setPlaceholder("Enter Client ID").setValue(this.plugin.settings.clientId).onChange(async (value) => {
+      new import_obsidian13.Setting(step1).setName("Setup Guide").setDesc("First, follow this guide to get your keys.").addButton((button) => button.setButtonText("Open Guide").onClick(() => new SetupGuideModal(this.app).open()));
+      new import_obsidian13.Setting(step1).setName("Client ID").addText((text) => text.setPlaceholder("Enter Client ID").setValue(this.plugin.settings.clientId).onChange(async (value) => {
         this.plugin.settings.clientId = value;
         await this.plugin.saveSettings();
       }));
-      new import_obsidian9.Setting(step1).setName("Client Secret").addText((text) => text.setPlaceholder("Enter Client Secret").setValue(this.plugin.settings.clientSecret).onChange(async (value) => {
+      new import_obsidian13.Setting(step1).setName("Client Secret").addText((text) => text.setPlaceholder("Enter Client Secret").setValue(this.plugin.settings.clientSecret).onChange(async (value) => {
         this.plugin.settings.clientSecret = value;
         await this.plugin.saveSettings();
       }));
-      new import_obsidian9.Setting(step1).addButton((btn) => btn.setButtonText("Continue").setCta().onClick(() => this.display()));
+      new import_obsidian13.Setting(step1).addButton((btn) => btn.setButtonText("Continue").setCta().onClick(() => this.display()));
       return;
     }
     const step2 = containerEl.createEl("div", { cls: "gdrive-setup-step" });
-    step2.createEl("h3", { text: "Step 2: Log in" });
+    step2.createEl("h3", { text: "Google account" });
     const isLoggedIn = !!this.plugin.settings.accessToken;
     if (isLoggedIn) {
-      new import_obsidian9.Setting(step2).setName("Logged in \u2713").setDesc(`Account: ${this.plugin.settings.userEmail}`).addButton((btn) => btn.setButtonText("Log Out").onClick(async () => {
+      new import_obsidian13.Setting(step2).setName("Signed in").setDesc(`Account: ${this.plugin.settings.userEmail}`).addButton((btn) => btn.setButtonText("Log Out").onClick(async () => {
         this.plugin.settings.accessToken = "";
         this.plugin.settings.accessTokenExpiresAt = 0;
         this.plugin.settings.refreshToken = "";
@@ -3266,10 +5754,10 @@ var GoogleDriveSyncSettingTab = class extends import_obsidian9.PluginSettingTab 
         this.display();
       }));
     } else {
-      new import_obsidian9.Setting(step2).setName("Authorize Plugin").setDesc("Click to open Google login in your browser.").addButton((btn) => btn.setButtonText("Open Login Page").setCta().onClick(() => this.plugin.startLogin()));
-      new import_obsidian9.Setting(step2).setName("Authorization URL").setDesc("After logging in, copy the full redirected URL from your browser and paste it here.").addText((text) => text.setPlaceholder("Paste full URL here...").onChange((value) => this.authCode = value)).addButton((btn) => btn.setButtonText("Verify Login").onClick(async () => {
+      new import_obsidian13.Setting(step2).setName("Authorize Plugin").setDesc("Click to open Google login in your browser.").addButton((btn) => btn.setButtonText("Open Login Page").setCta().onClick(() => this.plugin.startLogin()));
+      new import_obsidian13.Setting(step2).setName("Authorization URL").setDesc("After logging in, copy the full redirected URL from your browser and paste it here.").addText((text) => text.setPlaceholder("Paste full URL here...").onChange((value) => this.authCode = value)).addButton((btn) => btn.setButtonText("Verify Login").onClick(async () => {
         if (!this.authCode) {
-          new import_obsidian9.Notice("Please paste the redirected URL first.");
+          new import_obsidian13.Notice("Please paste the redirected URL first.");
           return;
         }
         await this.plugin.finalizeLogin(this.authCode);
@@ -3277,48 +5765,43 @@ var GoogleDriveSyncSettingTab = class extends import_obsidian9.PluginSettingTab 
       }));
       return;
     }
-    const step3 = containerEl.createEl("div", { cls: "gdrive-setup-step" });
-    step3.createEl("h3", { text: "Step 3: Choose Folder" });
+    this.vaultSection = containerEl.createDiv({ cls: "gdrive-setup-step" });
     const hasFolder = !!this.plugin.settings.folderId;
-    new import_obsidian9.Setting(step3).setName(hasFolder ? "Folder Selected \u2713" : "Select Sync Folder").setDesc(hasFolder ? `Syncing with: ${this.plugin.settings.folderName}` : "Choose where to sync your notes.").addButton((btn) => {
-      btn.setButtonText(hasFolder ? "Change Folder" : "Select Folder");
-      if (!hasFolder)
-        btn.setCta();
-      btn.onClick(async () => {
-        if (!await this.plugin.ensureValidSession(true)) {
-          this.display();
-          return;
-        }
-        new FolderSuggestModal(this.app, this.plugin.client, async (folder) => {
-          this.plugin.settings.folderId = folder.id;
-          this.plugin.settings.folderName = folder.name;
-          await this.plugin.saveSettings();
-          this.display();
-          new import_obsidian9.Notice(`Sync folder set to ${folder.name}. Starting initial push...`);
-          this.plugin.pushSync();
-        }).open();
-      });
-    });
+    this.refreshVaultSection();
     if (!hasFolder)
       return;
-    const step4 = containerEl.createEl("div", { cls: "gdrive-setup-step" });
-    step4.createEl("h3", { text: "Step 4: Sync Settings" });
-    new import_obsidian9.Setting(step4).setName("Sync on Startup").setDesc("Pull Google Drive changes when Obsidian opens.").addToggle((toggle) => toggle.setValue(this.plugin.settings.syncOnStartup).onChange(async (value) => {
-      this.plugin.settings.syncOnStartup = value;
-      await this.plugin.saveSettings();
-    }));
-    new import_obsidian9.Setting(step4).setName("Sync Interval (minutes)").setDesc("Minutes between automatic pushes to Google Drive (0 to disable).").addText((text) => text.setPlaceholder("15").setValue(this.plugin.settings.syncInterval.toString()).onChange(async (value) => {
-      this.plugin.settings.syncInterval = parseInt(value) || 0;
-      await this.plugin.saveSettings();
-    }));
-    new import_obsidian9.Setting(step4).setName("Manual Sync").setDesc("Startup pulls Drive changes. The timer and manual sync push local changes.").addButton((btn) => btn.setButtonText("Pull").onClick(() => this.plugin.pullSync())).addButton((btn) => btn.setButtonText("Push").setCta().onClick(() => this.plugin.pushSync())).addButton((btn) => btn.setButtonText(this.plugin.settings.syncPaused ? "Resume Auto Sync" : "Stop Auto Sync").onClick(async () => {
-      if (this.plugin.settings.syncPaused) {
+    const step4 = containerEl.createDiv({ cls: "gdrive-setup-step" });
+    step4.createEl("h3", { text: "Synchronisation" });
+    new import_obsidian13.Setting(step4).setName("Automatic sync").setDesc("Sync changes as you work and check Drive when Obsidian opens.").addToggle((toggle) => toggle.setValue(!this.plugin.settings.syncPaused && this.plugin.settings.syncInterval > 0).onChange(async (on) => {
+      if (on) {
+        if (this.plugin.settings.syncInterval <= 0)
+          this.plugin.settings.syncInterval = DEFAULT_CLOUD_CHECK_MINUTES;
+        this.plugin.settings.syncOnStartup = true;
         await this.plugin.resumeAutomaticSync();
-      } else {
+      } else
         await this.plugin.stopAutomaticSync();
-      }
       this.display();
     }));
+    new import_obsidian13.Setting(step4).setName("Maximum time between cloud checks").setDesc("Tether checks sooner when you make changes. Shorter waits can use more battery and data. Tether slows checks on constrained networks or repeated errors.").addDropdown((dropdown) => {
+      const choices = { [String(5 / 60)]: "5 seconds", "0.25": "15 seconds (recommended)", "0.5": "30 seconds", "1": "1 minute", "5": "5 minutes", "15": "15 minutes" };
+      const value = String(this.plugin.settings.syncInterval > 0 ? this.plugin.settings.syncInterval : DEFAULT_CLOUD_CHECK_MINUTES);
+      dropdown.addOptions(choices);
+      if (!(value in choices))
+        dropdown.addOption(value, value + " minutes");
+      dropdown.setValue(value).onChange(async (value2) => {
+        this.plugin.settings.syncInterval = Number(value2);
+        await this.plugin.saveSettings();
+      });
+    });
+    new import_obsidian13.Setting(step4).setName("Sync now").setDesc("Check both this device and Google Drive.").addButton((b) => b.setButtonText("Sync now").setCta().onClick(() => this.plugin.manualSync()));
+    new import_obsidian13.Setting(step4).setName("Conflicts").setDesc("Compare different versions and choose what to keep.").addButton((b) => b.setButtonText("Review conflicts").onClick(() => this.plugin.activateConflictView()));
+    if (hasFolder) {
+      const account = containerEl.createEl("details", { cls: "tether-account-details" });
+      account.createEl("summary", { text: "Google account and connection settings" });
+      account.appendChild(step1);
+      account.appendChild(step2);
+    }
   }
 };
 module.exports = __toCommonJS(main_exports);
+/*! noble-hashes - MIT License (c) 2022 Paul Miller (paulmillr.com) */

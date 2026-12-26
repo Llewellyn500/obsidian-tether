@@ -1,32 +1,8 @@
 # Tether
 
-Tether is a Google Drive sync plugin for Obsidian that keeps your vault structure in sync using your own Google Cloud project and Google account.
+Tether syncs your Obsidian vault with Google Drive. Use your own Google account and Cloud project. Your notes, attachments and folders go straight to Drive.
 
-> Push during setup, pull when Obsidian opens, then push local changes back on the timer.
-
-## Why Tether
-
-Tether is built for people who want a self-managed sync workflow across desktop and mobile-compatible Obsidian setups without relying on shared credentials. It creates a dedicated folder for your vault in Google Drive, keeps the folder structure intact, and separates pull and push actions so each direction is predictable.
-
-## Highlights
-
-| Feature | What it means |
-| --- | --- |
-| Full-vault sync | Syncs notes, attachments, nested folders, and the `.obsidian` folder |
-| Directional sync | Pull from Google Drive or push local changes with separate commands and sidebar buttons |
-| Your own credentials | Uses your Google Cloud OAuth client instead of a shared backend |
-| Mobile-friendly networking | Uses Obsidian's `requestUrl` API for Google OAuth and Drive requests |
-| Built-in setup flow | Includes an in-app setup guide, login flow, folder picker, and sync status sidebar |
-| Automatic syncing | Pulls on startup and pushes on the configured interval |
-
-## How it works
-
-1. Create a Google Cloud OAuth client in Personal mode with the Google account you use for Drive.
-2. Enable the Google Drive API in your project and use Tether's callback URL as the authorized redirect URI.
-3. Paste your client ID and client secret into Tether.
-4. Sign in with the same Google account from inside Obsidian.
-5. Choose a Google Drive folder for Tether to use.
-6. Tether creates a vault-named folder inside that Drive folder and keeps both sides in sync.
+Work on one device, wait for **Up to date**, then open Obsidian on the next device. If you work offline, Tether saves your changes in a local queue and retries when you reconnect.
 
 ## Installation
 
@@ -55,29 +31,45 @@ Until the community listing is live, you can install Tether manually:
 3. Paste your `Client ID` and `Client Secret`, then select `Continue`.
 4. Select `Open Login Page` and sign in with the Google account that created the Personal mode app.
 5. Paste the full URL from Tether's callback page into `Authorization URL` and select `Verify Login`.
-6. Choose the Google Drive folder you want Tether to use.
-7. Tether starts an initial push after folder selection. When Obsidian opens later, Tether pulls Drive changes first, and the interval timer pushes local changes.
+6. Choose **Create vault** to create a new Drive vault, or **Choose vault** to link an existing one. For a new vault, pick a parent folder. For an existing vault, open and select the actual folder containing the vault files.
+7. On another device, create an empty Obsidian vault (any local name), install Tether, sign in using the same Google account and choose the existing Drive vault. Tether downloads its contents. The original Drive folder name and ID stay unchanged. If local files already exist, Tether preserves divergent copies for review.
+8. Open Tether's status sidebar and wait for **Up to date** before switching devices.
 
-## iOS setup
+## How sync works
 
-If you already have Tether working on another device, the easiest iOS setup is to transfer the entire vault locally instead of configuring everything again on the phone or iPad.
+On a fresh device, create an empty Obsidian vault and choose **Use an existing vault**. Select the Drive folder that holds your notes. Tether starts downloading notes as it finds them. The sidebar shows how many items it has found while it checks the remaining folders.
 
-1. From a device where Tether is already working, send or AirDrop the full vault to the iOS device.
-2. Make sure the transfer includes the `.obsidian` folder so the plugin settings come with it.
-3. In the Files app, move the vault into the Obsidian folder on the iOS device.
-4. Open that vault in Obsidian.
-5. Tether should continue from the existing setup. If Google asks you to authenticate again, open Tether settings and sign in again.
+Tether checks for changes when Obsidian starts, reconnects or returns to the foreground. After you stop editing, Tether waits about 0.75 seconds before starting sync. While you are actively using Obsidian, it checks Drive about every 3 seconds. After a minute without interaction, it backs off towards the selected idle interval (15 seconds by default). Hidden desktop windows, constrained networks and failures use slower checks; suspended mobile apps catch up on return. Actual delivery time depends on Google Drive and connectivity. The interval in settings is the longest wait between checks. Zero turns off scheduled checks and edit-triggered sync. Startup sync has its own switch.
 
-## Commands
+**Sync now** checks both this device and Drive. Automatic sync is on by default; the settings toggle lets you turn it off temporarily without losing the queue. The maximum time between cloud checks controls how long Tether can wait while idle, not how frequently local edits trigger sync. Open the Tether sidebar for real file-transfer progress and the last successful sync. Routine background checks stay quiet, and queued edits do not automatically expand diagnostics. Open **Conflicts** to review different versions in a separate tab.
 
-- `Run Tether Push Sync`
-- `Pull from Google Drive`
-- `Push to Google Drive`
-- `Stop Tether Auto Sync`
-- `Resume Tether Auto Sync`
-- `Open Sync Status Sidebar`
+Independent files sync concurrently, with up to three workers on desktop and two on mobile. Tether uses one worker when Google Drive actually rate-limits requests or when data saver is on, prioritises queued edits and Markdown notes, and keeps folder operations and deletion review ordered. Each file retains its own checksum and restart-safe checkpoint.
 
-## Sync behavior
+On Android and iOS, keep Obsidian open until sync finishes. Tether has no file size limit for mobile uploads. It sends large files to Drive in chunks. Some phones need enough free memory to read or write the whole file at once. Device storage and Drive quotas still apply.
+
+If an upload stops, Tether resumes where Drive left off while the session is valid. Downloads resume when the saved bytes match the same Drive revision and the device can check them in chunks. Otherwise Tether restarts the download.
+
+### Upgrading an existing vault
+
+1. Make a backup, pause sync and check that every device has Tether 2.0.0 or later. Older clients can still overwrite files or mirror deletions. They cannot read the new protocol marker.
+2. Keep the existing Google account and linked Drive folder. The local vault name can differ once the Drive folder ID is known. Run **Sync now** to confirm the switch to two-way sync. Tether stops if it detects an incompatible marker or a different root.
+3. The first check matches Drive IDs and compares file contents. Identical copies need no upload. Review files that differ without a common version. Resume automatic sync on your devices.
+
+### Edits and recovery
+
+- If only one copy changed, Tether uses that edit. It can combine separate line edits in Markdown using the last agreed text. It never merges binary files as text.
+- If edits overlap or Tether can't tell which repeated line changed, it keeps your original and saves the Drive copy beside it with `Tether recovery` in the name. Open **Review conflicts** during sync. New files appear automatically. Tap the file count to switch between them.
+- **Changes** shows the section where the notes differ. **Full notes** shows both copies. **Merge** starts with the full device copy. Your draft stays in the tab when you switch files. Once sync finishes, close the original note and choose **Keep device copy**, **Keep Drive copy** or **Save merged note**. Keep the recovery files until you have checked the result.
+- A Drive update can race another write. Tether rechecks the revision, records the starting revision, verifies the upload and checks history for intervening edits. If prompted, open **Manage versions** in Drive, save any version you need, then confirm the review in Tether. Google limits [revisions kept permanently](https://developers.google.com/workspace/drive/api/guides/manage-revisions). A failed check stays visible for retry.
+- Renaming or moving an item in Obsidian updates the same Drive ID. If two devices rename it, the committed Drive name takes precedence. A conflicting edit takes priority over a deletion.
+- Deleting a tracked file in Obsidian sends it to Drive Trash. Confirmed Drive deletions move unchanged copies to local trash. Review large batches with a manual sync. Restore mistakes from trash. Tether keeps deletion records locally. After a long absence, an inaccessible or missing Drive file stays pending for review. Check the account and folder before restoring a copy.
+- **Offline** and **Pending** changes survive restarts. For **Failed**, check the sidebar, fix the connection, permissions or free space and retry. If a replacement was interrupted, check the original and its `.tether-backup` before removing either copy. Keep independent backups.
+
+### What stays local
+
+Tether uses the Drive change feed after setup. It checks the full tree if the cursor expires or the index needs rebuilding. A local inventory at startup and about once an hour catches changes that Obsidian events miss.
+
+Upload session URLs stay in the local journal; never share it or diagnostic files containing private paths. Partial downloads and their checkpoint files stay local until verified. The index, queued changes and Markdown comparison copies live under the vault configuration directory in `gdrive-sync.json`, `gdrive-sync.json.journal` and `.cache/tether/`. Keep these files on their original device. Tether skips its own plugin directory, other plugins’ `data.json` files except Handwriting, workspace layouts, diagnostics, recovery files, caches, trash and common credential files. Keep secrets outside your vault. Tether cannot detect credentials embedded in notes or arbitrary configuration files.
 
 ### Handwriting by Alan
 
@@ -86,27 +78,6 @@ Tether includes the hidden `.handwriting` folder and its JSON files in vault syn
 In the Markdown editor, Tether preserves the text width and font size recorded by most of the note's anchored strokes. This keeps Handwriting's line anchors usable when a phone note opens on a wider desktop. Handwritten notes can therefore have a narrower text column than ordinary notes. Custom ink folders configured in Handwriting are supported.
 
 This is an editor layout workaround, not a conversion of the ink. It leaves stroke coordinates unchanged. Reading mode uses Handwriting's separate renderer and is not covered. Notes with mixed writing layouts, different fonts/themes, or unanchored older ink may still need adjustment. Use the editor for the verified alignment behavior, and keep matching themes/fonts across devices.
-
-### General behavior
-
-- Tether syncs Markdown notes, attachments, nested folders, and the `.obsidian` folder.
-- Tether creates a dedicated vault folder inside the Google Drive folder you select.
-- Initial setup pushes your local vault into the selected Google Drive folder.
-- Startup sync pulls Google Drive changes when Obsidian opens, which helps devices catch up after being unused for days.
-- After a plugin update, Tether also pulls Google Drive changes on load so the local vault matches the remote before interval pushes resume.
-- Interval sync pushes local changes to Google Drive.
-- Stop Auto Sync pauses startup and interval syncing; manual Pull and Push remain available.
-- Pull replaces local files with the Google Drive version, while deferring open or recently edited local files.
-- If a previous pull saved an empty duplicate Drive vault root, Pull looks for a non-empty matching vault folder and switches back to it before downloading.
-- Pull mirrors remote deletions locally. Push inventories the actual Drive vault and removes non-excluded cloud items that no longer exist locally, including older items missing from the local sync-state file.
-- Pull refuses to delete the local vault when the Drive vault root looks empty or completely mismatched. Push refuses remote deletion when the local vault scan is empty.
-- If a startup/manual pull or manual push would delete most existing items, Tether asks for confirmation before continuing. This lets a confirmed manual push mirror a complete local restructure; background sync still pauses large deletion batches.
-- Push updates existing Google Drive files so Drive keeps revisions instead of creating duplicate sibling files.
-- Tether prevents parallel workers and retrying requests from creating multiple Drive folders for the same vault path.
-- When Tether encounters duplicate same-name folders, it recursively moves their contents into one canonical folder and moves each empty duplicate folder to Drive Trash.
-- Byte-identical duplicate files are moved to Drive Trash. Differing same-name files are both preserved, with the extra copy renamed using a `Tether conflict` suffix.
-- Mobile pulls process downloads one at a time, use low-memory byte ranges for large media, yield regularly to Obsidian, release completed Drive listings and file buffers promptly, and reduce full-state rewrites during large batches.
-- Tether excludes `.git`, `.codex-worktrees`, `.trash`, `node_modules`, `.venv` / `venv`, `__pycache__`, common build folders (`.next`, `dist`, `build`, `target`), and its own sync state file at `.obsidian/gdrive-sync.json`.
 
 ## Compatibility
 
@@ -124,7 +95,6 @@ This is an editor layout workaround, not a conversion of the ink. It leaves stro
 - Tether connects to Google OAuth and Google Drive APIs.
 - Tether requests these Google scopes: `https://www.googleapis.com/auth/drive`, `https://www.googleapis.com/auth/drive.metadata.readonly`, `openid`, and `email`.
 - Tether stores your access token, refresh token, selected folder, and plugin settings in local Obsidian plugin data.
-- Tether stores sync state in `.obsidian/gdrive-sync.json`.
 - Tether reads and writes files in your vault, including `.obsidian`, in order to synchronize content.
 - No ads, telemetry, or third-party analytics are used in the current plugin code.
 - Tether is not affiliated with Google or Obsidian.
@@ -172,9 +142,9 @@ https://llewellyn500.github.io/obsidian-tether/oauth/callback.html
 
 ### 4. Choose a sync folder
 
-1. Select `Select Folder`.
-2. Pick an existing Google Drive folder or create a new one.
-3. Tether will create a subfolder named after your vault inside that folder.
+1. Choose **Create vault** to start a new Drive vault. Pick the parent folder; Tether creates a new folder named after your local vault.
+2. Or select **Choose vault**, open the existing vault in Drive and choose **Use this vault**. The same Drive vault can be linked from an empty Obsidian vault with any local name.
+3. Wait for the initial reconciliation to finish. No manual vault copy is required.
 
 ### If you already have an External project
 
@@ -184,7 +154,7 @@ Google sets Personal mode when you create a project. If you prefer this route, c
 
 ### Troubleshooting folder picker 403 errors
 
-If login succeeds but `Select Folder` fails with `Google Drive API Error` or `status 403`, check these items in the same Google Cloud project that owns your OAuth client:
+If login succeeds but the vault picker fails with `Google Drive API Error` or `status 403`, check these items in the same Google Cloud project that owns your OAuth client:
 
 1. Open `APIs & Services` > `Library` and confirm `Google Drive API` is enabled.
 2. For a Personal mode client, confirm you're signed in with the Google account that created it and granted the requested Drive permissions.
