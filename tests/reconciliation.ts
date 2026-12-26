@@ -346,7 +346,8 @@ test('missing folder, long absence and permission loss never imply deletion', as
 	await right.sync();
 	assert.equal(right.stats.status, 'Pending');
 	assert.equal(await b.adapter.exists('Note.md'), true);
-	assert.equal(right.stateManager.get(ROOT)?.changeToken, root.changeToken);
+	assert.notEqual(right.stateManager.get(ROOT)?.changeToken, root.changeToken);
+	assert.ok(right.stateManager.get(ROOT)?.remoteRetries?.some(retry => retry.id === id));
 	drive.files.delete(root.driveId);
 	await assert.rejects(right.sync(), /missing/);
 	assert.equal(await b.adapter.exists('Note.md'), true);
@@ -1282,4 +1283,101 @@ test('one failed saved choice does not block the next, and both recover after re
  const restarted=await b.restart();await restarted.sync();
  assert.equal(await b.adapter.read('Note.md'),'Drive Note.md');
  assert.equal(restarted.stateManager.pending.get('Note.md'),undefined);
+});
+
+
+test('a changing Drive note is deferred without blocking unrelated downloads, and the retry survives restart', async t=>{
+ const {a,b,left,right,drive,id}=await pair(t,'Original');
+ await a.adapter.write('Other.md','Original');await left.queueChange('Other.md',{kind:'write'});await left.sync();await right.sync();
+ drive.commit(await drive.getFile(id),encode('First'));
+ const other=left.stateManager.get('Other.md')!.driveId;
+ drive.commit(await drive.getFile(other),encode('Other updated'));
+ const download=drive.downloadFile.bind(drive);let changed=false;
+ drive.downloadFile=async fileId=>{
+  if(fileId===id&&!changed){changed=true;drive.commit(await drive.getFile(id),encode('Second, longer live edit'));}
+  return download(fileId);
+ };
+ await right.sync();
+ assert.equal(right.stats.failed,0);assert.equal(right.stats.status,'Pending');
+ assert.equal(await b.adapter.read('Note.md'),'Original');assert.equal(await b.adapter.read('Other.md'),'Other updated');
+ assert.ok(right.stateManager.get(ROOT)?.remoteRetries?.some(item=>item.id===id));
+ const restarted=await b.restart();await restarted.sync();
+ assert.equal(await b.adapter.read('Note.md'),'Second, longer live edit');
+ assert.equal(restarted.stats.deferred.length,0);assert.equal(restarted.stateManager.get(ROOT)?.remoteRetries,undefined);
+});
+
+test('when both devices edited, a racing Drive revision is retried and becomes a real conflict',async t=>{
+ const {b,right,drive,id}=await pair(t,'Original');
+ await b.adapter.write('Note.md','Phone edit');await right.queueChange('Note.md',{kind:'write'});
+ drive.commit(await drive.getFile(id),encode('First laptop edit'));
+ const download=drive.downloadFile.bind(drive);let changed=false;
+ drive.downloadFile=async fileId=>{
+  if(fileId===id&&!changed){changed=true;drive.commit(await drive.getFile(id),encode('New laptop edit'));}
+  return download(fileId);
+ };
+ await right.sync();assert.equal(right.stats.failed,0);
+ await right.sync();assert.equal(right.stats.conflicts.length,1);
+ assert.equal(await b.adapter.read('Note.md'),'Phone edit');
+ assert.equal(await b.adapter.read(right.stats.conflicts[0].path),'New laptop edit');
+});
+
+test('missing hidden metadata checkpoints the cursor and does not repeat full inventory',async t=>{
+ const {a,b,left,right,drive}=await pair(t);
+ const path='.obsidian/metadata.json';await a.adapter.write(path,'old');
+ await left.queueChange(path,{kind:'write'});await left.sync();await right.sync();
+ const id=left.stateManager.get(path)!.driveId;
+ const original=await drive.getFile(id);drive.files.delete(id);drive.events.push(id);
+ let lists=0,missingGets=0;
+ const ls=drive.listFiles.bind(drive),get=drive.getFile.bind(drive);
+ drive.listFiles=async folder=>{lists++;return ls(folder);};
+ drive.getFile=async fileId=>{if(fileId===id)missingGets++;return get(fileId);};
+ await right.sync();assert.equal(right.stats.deferred.length,0);assert.equal(right.stats.failed,0);
+ assert.ok(right.stateManager.get(ROOT)?.remoteRetries?.some(item=>item.id===id));
+ const previous=lists,reads=missingGets;
+ await right.sync();await right.sync();
+ assert.equal(lists,previous);assert.equal(missingGets,reads);assert.equal(await b.adapter.read(path),'old');
+ drive.commit(original,encode('restored'));
+ await right.sync();assert.equal(await b.adapter.read(path),'restored');
+ assert.equal(right.stateManager.get(ROOT)?.remoteRetries,undefined);
+});
+
+test('hidden conflicts prefer Drive within two minutes, otherwise preserve Drive and use the newer local copy',async t=>{
+ const {a,b,left,right,drive}=await pair(t);
+ const paths=['.obsidian/near.json','.obsidian/newer.json'];
+ for(const path of paths){await a.adapter.write(path,'baseline');await left.queueChange(path,{kind:'write'});}
+ await left.sync();await right.sync();
+ for(const path of paths){await b.adapter.write(path,'local change');await right.queueChange(path,{kind:'write'});}
+ for(const path of paths){
+  const stat=await b.adapter.stat(path);const id=left.stateManager.get(path)!.driveId;
+  const time=stat!.mtime-(path.includes('near')?60_000:180_000);
+  drive.commit({...await drive.getFile(id),modifiedTime:new Date(time).toISOString()},encode('drive change'));
+ }
+ await right.sync();
+ assert.equal(right.stats.conflicts.length,0);assert.equal(right.stats.deferred.length,0);
+ assert.equal(await b.adapter.read(paths[0]),'drive change');
+ assert.equal(await b.adapter.read(paths[1]),'local change');
+ const id=left.stateManager.get(paths[1])!.driveId;
+ assert.equal(new TextDecoder().decode(await drive.downloadFile(id)),'local change');
+ const recovery=(await b.adapter.list('.obsidian')).files.filter(path=>path.includes('Tether recovery'));
+ assert.ok(recovery.some(path=>path.includes('near')&&path.includes('local')));
+ assert.ok(recovery.some(path=>path.includes('newer')&&path.includes('drive')));
+ assert.equal(await b.adapter.read(recovery.find(path=>path.includes('near'))!),'local change');
+ assert.equal(await b.adapter.read(recovery.find(path=>path.includes('newer'))!),'drive change');
+});
+
+
+test('a replacement hidden Drive file at the same path repairs an unavailable tracked ID without deleting local data',async t=>{
+ const {a,b,left,right,drive}=await pair(t);
+ const path='.obsidian/settings.json';await a.adapter.write(path,'old');
+ await left.queueChange(path,{kind:'write'});await left.sync();await right.sync();
+ const old=left.stateManager.get(path)!.driveId;const original=await drive.getFile(old);
+ drive.files.delete(old);drive.events.push(old);
+ await right.sync();
+ const newId=await drive.generateFileId();
+ drive.commit({...original,id:newId,modifiedTime:new Date().toISOString()},encode('replacement'));
+ await right.sync();
+ assert.equal(await b.adapter.read(path),'replacement');
+ assert.equal(right.stateManager.get(path)?.driveId,newId);
+ assert.equal(right.stateManager.get(ROOT)?.remoteRetries,undefined);
+ assert.equal(right.stats.conflicts.length,0);
 });

@@ -1,5 +1,6 @@
 import { ItemView, Notice, WorkspaceLeaf } from 'obsidian';
 import type { SyncStats } from './sync-view';
+import { isHiddenSyncPath } from '../sync/state';
 import { openConflictFile } from './conflict-file-view';
 
 export const VIEW_TYPE_CONFLICTS = 'tether-conflicts-view';
@@ -219,10 +220,12 @@ export class ConflictView extends ItemView {
 		const incoming = incomplete ? new Map(this.reviews) : new Map<string, Review>();
 		if (!incomplete) this.waiting.clear();
 		for (const conflict of stats.conflicts ?? []) {
+			if (isHiddenSyncPath(conflict.originalPath)) continue;
 			incoming.set(conflict.originalPath, { path: conflict.originalPath, conflict });
 			this.waiting.delete(conflict.originalPath);
 		}
 		for (const item of stats.deferred ?? []) {
+			if (isHiddenSyncPath(item.path)) continue;
 			const entry = plugin?.stateManager?.get(item.path);
 			if (entry?.preserved?.length) {
 				incoming.set(item.path, { path: item.path, driveId: entry.driveId, revisions: entry.preserved });

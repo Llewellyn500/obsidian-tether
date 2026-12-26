@@ -1,3 +1,9 @@
+## Tether 2.0.3
+
+- Faster mobile inventories and incremental checks: retry unavailable or changing files individually instead of replaying the complete Drive history.
+- Retry a download when Drive changes the revision mid-transfer. Genuine checksum failures still protect the existing file.
+- Resolve synced hidden-file conflicts automatically; prefer Drive unless the local copy is more than two minutes newer. Keep losing copies as local recovery files and quietly retry unavailable metadata.
+
 ## Tether 2.0.2
 
 - Save conflict choices immediately and jump to the next file instead of waiting for a complete sync.

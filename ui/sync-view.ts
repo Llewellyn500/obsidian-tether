@@ -1,5 +1,6 @@
 import { ItemView, Notice, WorkspaceLeaf, normalizePath } from 'obsidian';
 import { syncDiagnostics } from '../sync/diagnostics';
+import { isHiddenSyncPath } from '../sync/state';
 import { showSelectableText } from './selectable-text';
 
 export const VIEW_TYPE_SYNC_STATUS = 'gdrive-sync-status-view';
@@ -86,14 +87,14 @@ export class SyncStatusView extends ItemView {
   const busy = !!plugin?.isSyncing && !['Synced','Failed','Conflict','Pending','Offline','Session expired','Stopped','Auto sync stopped'].includes(this.stats.status);
   const linked = !!settings?.folderId && !!settings?.accessToken;
   const auto = linked && !settings?.syncPaused && settings?.syncInterval > 0;
-  const pending = new Set<string>(plugin?.stateManager?.pending.keys());
-  const deferred = visibleDeferred(this.stats);
+  const pending = new Set<string>([...(plugin?.stateManager?.pending.keys() ?? [])].filter(path => !isHiddenSyncPath(path)));
+  const deferred = visibleDeferred(this.stats).filter(item => !isHiddenSyncPath(item.path));
   const waiting = deferred.filter(isWaitingForClose);
   for (const item of deferred) pending.add(item.path);
   const reviewed = deferred.filter(item => plugin?.stateManager?.get(item.path)?.preserved?.length);
   const choices = new Set<string>();
   for (const [path, op] of plugin?.stateManager?.pending ?? []) if (op.review) choices.add(path);
-  const conflicts = this.stats.conflicts.filter(item => !choices.has(item.originalPath)).length + reviewed.length;
+  const conflicts = this.stats.conflicts.filter(item => !isHiddenSyncPath(item.originalPath) && !choices.has(item.originalPath)).length + reviewed.length;
   const quietCheck = linked && isQuietCloudCheck(this.stats, pending.size);
   const syncing = busy && !quietCheck;
   const hasTransfer = !!this.stats.transfer || !!this.stats.activeFiles?.some(file=>!!file.transfer);

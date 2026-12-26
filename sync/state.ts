@@ -1,6 +1,8 @@
 import { normalizePath } from 'obsidian';
 
 export const ROOT = '__VAULT_ROOT__';
+export const isHiddenSyncPath = (path: string) => path.split('/').some(segment => segment.startsWith('.'));
+export type RemoteRetry = { id: string; path: string; after?: number };
 export interface SyncEntry {
 	driveId: string;
 	lastSyncedMtime: number;
@@ -10,6 +12,7 @@ export interface SyncEntry {
 	localSize?: number;
 	pendingCreate?: boolean;
 	changeToken?: string;
+	remoteRetries?: RemoteRetry[];
 	pushedFrom?: string;
 	upload?: { base: string; hash: string };
 	transfer?: { url: string; hash: string; base: string; size: number; parent: string; name: string };

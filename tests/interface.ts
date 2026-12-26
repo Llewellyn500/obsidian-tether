@@ -422,28 +422,13 @@ test('verified base in review shows only overlapping sections and a correctly me
 });
 
 
-test('Open buttons on hidden JSON conflict copies create separate preview tabs', async () => {
- const local='.obsidian/core-plugins.json';
- const drive='.obsidian/core-plugins (Tether recovery test).json';
- const conflict={originalPath:local,path:drive,timestamp:'',revision:'r1',hash:'a'};
- const plugin={isSyncing:true,syncEngine:{stats:{...stats,status:'Conflict',conflicts:[conflict]}}};
+test('hidden JSON conflicts are excluded from the review workspace', async () => {
+ const conflict={originalPath:'.obsidian/core-plugins.json',path:'.obsidian/core-plugins (Tether recovery test).json',timestamp:'',revision:'r1',hash:'a'};
+ const plugin={isSyncing:false,syncEngine:{stats:{...stats,status:'Conflict',conflicts:[conflict]}}};
  const ui=new ConflictView({} as any);const main=view(ui,plugin);
- const tabs:any[]=[]; const revealed:any[]=[];
- (ui as any).app.vault.getAbstractFileByPath=()=>null;
- (ui as any).app.workspace={getLeaf:(kind:string)=>{
-  assert.equal(kind,'tab');const leaf={state:null as any,setViewState:async(state:any)=>{leaf.state=state;}};tabs.push(leaf);return leaf;
- },revealLeaf:async(leaf:any)=>revealed.push(leaf)};
  await ui.onOpen();
- const buttons=main.walk().filter(el=>el.tag==='button'&&el.text==='Open');
- assert.equal(buttons.length,2);
- await buttons[0].callback!(); await buttons[1].callback!();
- assert.equal(tabs.length,2);
- assert.deepEqual(tabs.map(tab=>tab.state),[
-  {type:VIEW_TYPE_CONFLICT_FILE,active:true,state:{path:local,source:'device',name:'core-plugins.json'}},
-  {type:VIEW_TYPE_CONFLICT_FILE,active:true,state:{path:drive,source:'drive',name:'core-plugins.json'}}
- ]);
- assert.deepEqual(revealed,tabs);
- assert.match(main.allText,/Choose which copy to keep/); // review remains open
+ assert.match(main.allText,/No conflicts to review/);
+ assert.doesNotMatch(main.allText,/core-plugins/);
 });
 
 test('read-only hidden configuration preview displays exact contents without modifying either copy', async () => {
