@@ -1,3 +1,9 @@
+## Tether 2.0.5
+
+- Prevent a single changing file or stale file-size report from stopping an existing vault restore. Verified matching bytes are accepted; uncertain reads are deferred and retried without losing either copy.
+- Check Drive folders and local folders in bounded parallel batches, including after an interrupted full inventory. Show which folders are being checked.
+- Avoid unnecessary Drive lookups for delayed change events from already synced notes, while still checking their actual bytes.
+
 ## Tether 2.0.4
 
 - Automatically clear unedited Tether recovery copies only after the original matches the verified Drive revision and the agreement is saved. Failed or unresolved conflicts keep their copies.

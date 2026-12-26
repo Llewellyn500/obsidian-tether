@@ -4,7 +4,7 @@ import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { GoogleDriveClient, DriveFile, GoogleDriveApiError, isSessionExpiredError } from './gdrive';
 import { StateManager, Operation, ROOT, isHiddenSyncPath } from './state';
-import { localContent, digest, ChunkSource, openRangeSource } from './content';
+import { localContent, digest, ChunkSource, openRangeSource, LocalFileChangedError } from './content';
 import { mergeMarkdown } from './merge';
 import type { SyncEntry, ConflictDecision, RemoteRetry } from './state';
 import { syncDiagnostics } from './diagnostics';
@@ -419,14 +419,15 @@ export class SyncEngine {
 			await this.saveChangeToken(root, start);
 			return;
 		}
-		this.stats.discovery = undefined;
+		this.updateStatus('Syncing', { discovery: { folders: 0, items: 0 } }, true);
 		const missing = new Set<string>();
 		for (const key in this.stateManager.state) {
 			const entry = this.stateManager.get(key)!;
 			if (key !== ROOT && !entry.deletedAt && !entry.pendingCreate && !this.isExcluded(key)) missing.add(entry.driveId);
 		}
 		const items = new Map<string, DriveFile>();
-		await this.collectTree(root, '', items);
+		await this.collectTree(root, '', items, true);
+		this.stats.discovery = undefined;
 		for (const id of items.keys()) missing.delete(id);
 		for (const id of missing) {
 			const path = this.stateManager.paths?.get(id) || 'Drive';
@@ -582,13 +583,33 @@ export class SyncEngine {
 		}
 	}
 
-	private async collectTree(folder: string, path: string, items: Map<string, DriveFile>) {
-		const children = await this.listCanonicalRemoteItems(folder, path);
-		for (const file of children) {
+	private async collectTree(folder: string, path: string, items: Map<string, DriveFile>, showDiscovery = false) {
+		const folders = [{ id: folder, path }];
+		const seen = new Set([folder]);
+		let scanned = 0;
+		// Fetch sibling listings concurrently, but canonicalize and apply
+		// metadata in order. No writes or deletion decisions use a partial tree.
+		for (let offset = 0; offset < folders.length;) {
 			this.throwIfStopped();
-			items.set(file.id, file);
-			if (file.mimeType === GOOGLE_FOLDER_MIME_TYPE) {
-				await this.collectTree(file.id, this.remotePath(path, file.name), items);
+			const batch = folders.slice(offset, offset + this.refreshWorkerPolicy());
+			offset += batch.length;
+			const results = await Promise.allSettled(batch.map(({ id }) =>
+				this.remoteFolderCache.has(id) ? Promise.resolve(this.remoteFolderCache.get(id)!) : this.client.listFiles(id)));
+			for (let i = 0; i < batch.length; i++) {
+				this.throwIfStopped();
+				const result = results[i];
+				if (result.status === 'rejected') throw result.reason;
+				const current = batch[i];
+				const children = await this.listCanonicalRemoteItems(current.id, current.path, result.value);
+				for (const file of children) {
+					this.throwIfStopped();
+					if (seen.has(file.id)) throw new Error('Drive returned a circular or repeated folder path.');
+					seen.add(file.id);
+					items.set(file.id, file);
+					if (file.mimeType === GOOGLE_FOLDER_MIME_TYPE) folders.push({ id: file.id, path: this.remotePath(current.path, file.name) });
+				}
+				scanned++;
+				if (showDiscovery) this.updateStatus('Syncing', { discovery: { folders: scanned, items: items.size } });
 			}
 		}
 	}
@@ -1192,36 +1213,42 @@ export class SyncEngine {
 		return error instanceof Error ? error.message : String(error);
 	}
 
-	private async collectLocalPathSet(folderPath: string, items: Set<string> = new Set()): Promise<Set<string>> {
-		this.throwIfStopped();
-		let result;
+	private async collectLocalPathSet(folderPath: string): Promise<Set<string>> {
+		const items = new Set<string>();
+		const folders = [folderPath];
+		let scanned = 0;
+		this.updateStatus('Syncing', { discovery: { folders: 0, items: 0, phase: 'local' } }, true);
 		try {
-			result = await this.app.vault.adapter.list(folderPath);
-		} catch (error) {
-			if (this.isENOENT(error)) {
-				syncDiagnostics.warn(`Skipped missing folder during scan: ${folderPath}`, folderPath);
-				return items;
+			for (let offset = 0; offset < folders.length;) {
+				this.throwIfStopped();
+				const batch = folders.slice(offset, offset + this.refreshWorkerPolicy());
+				offset += batch.length;
+				const results = await Promise.allSettled(batch.map(folder => this.app.vault.adapter.list(folder)));
+				for (let i = 0; i < batch.length; i++) {
+					this.throwIfStopped();
+					const result = results[i];
+					if (result.status === 'rejected') {
+						if (!this.isENOENT(result.reason)) throw result.reason;
+						syncDiagnostics.warn(`Skipped missing folder during scan: ${batch[i]}`, batch[i]);
+						continue;
+					}
+					for (const file of result.value.files) {
+						this.throwIfStopped();
+						if (!this.isExcluded(file)) items.add(file);
+						else this.trackRecoveryCopy(file);
+					}
+					for (const folder of result.value.folders) {
+						this.throwIfStopped();
+						if (!this.isExcluded(folder)) { items.add(folder); folders.push(folder); }
+					}
+					this.updateStatus('Syncing', { discovery: { folders: ++scanned, items: items.size, phase: 'local' } });
+					await this.afterWorkItem();
+				}
 			}
-			throw error;
+			return items;
+		} finally {
+			this.stats.discovery = undefined;
 		}
-		
-		for (const file of result.files) {
-			this.throwIfStopped();
-			if (!this.isExcluded(file)) {
-				items.add(file);
-			} else this.trackRecoveryCopy(file);
-		}
-		
-		for (const folder of result.folders) {
-			this.throwIfStopped();
-			if (!this.isExcluded(folder)) {
-				items.add(folder);
-				await this.collectLocalPathSet(folder, items);
-			}
-			await this.afterWorkItem();
-		}
-
-		return items;
 	}
 
 	private async processLocalPath(path: string, root: string, parallel = false) {
@@ -1249,6 +1276,14 @@ export class SyncEngine {
 			return;
 		}
 		if (entry?.etag && !entry.upload && !entry.preserved && !this.forceRead.has(path) && this.unchanged(entry, stat)) return;
+		// A delayed vault notification can enqueue a note we just downloaded.
+		// After the Drive pull, verify small unchanged-stat files locally instead
+		// of making another Drive metadata request for every such notification.
+		if (entry?.etag && !entry.upload && !entry.preserved && !this.decisions.has(path) &&
+			this.stateManager.pending?.get(path)?.kind === 'write' && this.unchanged(entry, stat) && stat.size <= 1024 * 1024) {
+			const verified = await this.readStableLocalFile(path, stat, entry.etag);
+			if (!verified || verified.checksum === entry.etag) return;
+		}
 		if (parallel && parentOf(path) && !this.folderCache.has(parentOf(path))) return false;
 		const parent = await this.ensureRemotePathByPath(parentOf(path), root);
 		if (parallel && !entry && !this.remoteFolderCache.has(parent)) return false;
@@ -1270,7 +1305,7 @@ export class SyncEngine {
 			this.addDeferredFile(path, 'Drive moved this file. Check its location and retry.');
 			return;
 		}
-		const local = await this.readStableLocalFile(path, stat);
+		const local = await this.readStableLocalFile(path, stat, remote?.sha256Checksum);
 		if (!local) return;
 		if (remote) await this.reconcileFile(path, remote, stat, local);
 		else await this.upload(path, local, parent);
@@ -1307,7 +1342,7 @@ export class SyncEngine {
 		if (stat.type !== 'file') throw new Error(`A local folder already exists at ${path}.`);
 		if (entry?.etag && !entry.upload && !entry.preserved && entry.etag === remote.sha256Checksum && entry.driveId === remote.id && !entry.deletedAt &&
 			!this.forceRead.has(path) && this.unchanged(entry, stat) && (!this.markdown(path) || entry.revision)) return;
-		const local = await this.readStableLocalFile(path, stat);
+		const local = await this.readStableLocalFile(path, stat, remote.sha256Checksum);
 		if (local) await this.reconcileFile(path, remote, stat, local);
 	}
 
@@ -2105,7 +2140,7 @@ export class SyncEngine {
 			return;
 		}
 		if (this.markdown(path) && stat.size <= AUTO_MERGE_BYTES) {
-			const saved = await this.readStableLocalFile(path, stat);
+			const saved = await this.readStableLocalFile(path, stat, remoteFile.sha256Checksum);
 			if (!saved || saved.checksum !== remoteFile.sha256Checksum) {
 				this.addDeferredFile(path, 'The note changed just after download. Tether will compare both copies.');
 				return;
@@ -2342,11 +2377,15 @@ export class SyncEngine {
 		}
 	}
 
-	private async readStableLocalFile(path: string, stat: Stat): Promise<LocalFile | null> {
+	private async readStableLocalFile(path: string, stat: Stat, expectedChecksum?: string): Promise<LocalFile | null> {
 		let local;
 		try {
-			local = await localContent(this.app.vault.adapter, path, stat, () => this.throwIfStopped());
+			local = await localContent(this.app.vault.adapter, path, stat, () => this.throwIfStopped(), expectedChecksum);
 		} catch (error) {
+			if (error instanceof LocalFileChangedError) {
+				this.addDeferredFile(path, 'File changed while reading. Tether will retry automatically.');
+				return null;
+			}
 			if (!(error instanceof RangeError)) throw error;
 			this.addDeferredFile(path, 'This device could not allocate memory for the file. Free memory and retry sync.');
 			return null;

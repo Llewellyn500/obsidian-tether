@@ -9,14 +9,22 @@ export interface ChunkSource {
 
 export type Content = ArrayBuffer | string | ChunkSource;
 
+export class LocalFileChangedError extends Error {}
+
 export function digest(bytes: ArrayBuffer) {
 	return bytesToHex(sha256(new Uint8Array(bytes)));
 }
 
-export async function localContent(adapter: DataAdapter, path: string, stat: Stat, check: () => void) {
+export async function localContent(adapter: DataAdapter, path: string, stat: Stat, check: () => void, expectedChecksum?: string) {
 	const source = await openRangeSource(adapter, path, stat.size) ?? await adapter.readBinary(path);
 	if (source instanceof ArrayBuffer) {
-		if (source.byteLength !== stat.size) throw new Error('File changed while reading. Retry sync.');
+		if (source.byteLength !== stat.size) {
+			// A mobile adapter can briefly report a stale size after a rename.
+			// Only accept mismatched metadata when the complete bytes match the
+			// known Drive checksum. Never upload a possibly truncated local read.
+			if (expectedChecksum && digest(source) === expectedChecksum) return { checksum: expectedChecksum, content: source };
+			throw new LocalFileChangedError('File changed while reading.');
+		}
 		if (source.byteLength <= 1024 * 1024) return { checksum: digest(source), content: source };
 	}
 	const hash = sha256.create();

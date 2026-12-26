@@ -1423,3 +1423,146 @@ test('recovery files survive failed decisions and disappear when the saved decis
  drive.downloadFile=download;const resumed=await b.restart();await resumed.sync();
  assert.equal(await b.adapter.exists(saved.path),false);assert.equal(await b.adapter.read('Note.md'),'Drive version');
 });
+
+for (const mobile of [false,true]) {
+ test(`restore with stale local size metadata completes all files (${mobile ? 'mobile' : 'desktop'})`, async t => {
+  const drive = new Drive();
+  const root = await drive.createFolder('Cadence','parent','vault-root');
+  await drive.patchFile(root.id,{properties:{tetherSync:'2'}});
+  const files = ['QA Checklist.md',...Array.from({length:67},(_,i)=>`Note-${i}.md`)];
+  for (const [i,name] of files.entries()) drive.commit({id:'file-'+i,name,parents:[root.id],mimeType:'text/markdown',modifiedTime:'2026-01-01'},encode('Verified content: '+name));
+  const vault = await disposableVault(drive as any,'parent');t.after(()=>vault.cleanup());
+  const engine = await vault.restart();engine.selectedRootId=root.id;
+  const stat = vault.adapter.stat.bind(vault.adapter);
+  vault.adapter.stat=async path=>{
+   const value=await stat(path);
+   return value && path==='QA Checklist.md' ? {...value,size:0} : value;
+  };
+  const before=Platform.isMobileApp;
+  try {
+   (Platform as any).isMobileApp=mobile;
+   await engine.sync();
+   assert.equal(engine.stats.failed,0);
+   assert.equal(engine.stats.status,'Synced');
+   assert.ok(engine.stateManager.get(ROOT)?.changeToken);
+   for(const name of files) assert.equal(await vault.adapter.read(name),'Verified content: '+name);
+   assert.equal(drive.events.filter(id=>id.startsWith('file-')).length,files.length,'restore must not upload downloaded files');
+  } finally {(Platform as any).isMobileApp=before;}
+ });
+
+ test(`copied vault defers a mismatched read, finishes other files, and retries only that file (${mobile ? 'mobile' : 'desktop'})`, async t=>{
+  const drive=new Drive();
+  const root=await drive.createFolder('Cadence','parent','vault-root');
+  await drive.patchFile(root.id,{properties:{tetherSync:'2'}});
+  drive.commit({id:'qa',name:'QA Checklist.md',parents:[root.id],mimeType:'text/markdown',modifiedTime:'2026-01-01'},encode('Drive copy'));
+  drive.commit({id:'other',name:'Other.md',parents:[root.id],mimeType:'text/markdown',modifiedTime:'2026-01-01'},encode('Other content'));
+  const vault=await disposableVault(drive as any,'parent');t.after(()=>vault.cleanup());
+  await vault.adapter.write('QA Checklist.md','Local edit must be preserved');
+  const stat=vault.adapter.stat.bind(vault.adapter);
+  let stale=true;
+  vault.adapter.stat=async path=>{const value=await stat(path);return stale&&value&&path==='QA Checklist.md'?{...value,size:1}:value;};
+  const before=Platform.isMobileApp;
+  try {
+   (Platform as any).isMobileApp=mobile;
+   let engine=await vault.restart();engine.selectedRootId=root.id;
+   await engine.sync();
+   assert.equal(engine.stats.failed,0);
+   assert.equal(engine.stats.status,'Pending');
+   assert.equal(await vault.adapter.read('Other.md'),'Other content');
+   assert.equal(await vault.adapter.read('QA Checklist.md'),'Local edit must be preserved');
+   assert.ok(engine.stateManager.get(ROOT)?.changeToken);
+   assert.ok(engine.stateManager.get(ROOT)?.remoteRetries?.some(item=>item.id==='qa'));
+   assert.equal(new TextDecoder().decode(drive.bytes.get('qa')),'Drive copy');
+   stale=false;
+   let listCalls=0;const list=drive.listFiles.bind(drive);
+   drive.listFiles=async id=>{listCalls++;return list(id);};
+   engine=await vault.restart();engine.selectedRootId=root.id;
+   await engine.sync();
+   assert.equal(engine.stats.failed,0);
+   assert.equal(engine.stats.conflicts.length,1);
+   assert.equal(listCalls,0,'a deferred note must not restart the Drive inventory');
+   assert.equal(await vault.adapter.read('QA Checklist.md'),'Local edit must be preserved');
+   assert.equal(await vault.adapter.read(engine.stats.conflicts[0].path),'Drive copy');
+  }finally{(Platform as any).isMobileApp=before;}
+ });
+}
+
+test('interrupted restore scans sibling Drive folders and device folders in bounded parallel batches',async t=>{
+ const drive=new Drive();
+ const root=await drive.createFolder('Cadence','parent','vault-root');
+ await drive.patchFile(root.id,{properties:{tetherSync:'2'}});
+ for(let i=0;i<9;i++){
+  await drive.createFolder('Folder '+i,root.id,'folder-'+i);
+  drive.commit({id:'note-'+i,name:'Note.md',parents:['folder-'+i],mimeType:'text/markdown',modifiedTime:'2026-01-01'},encode('Note '+i));
+ }
+ const vault=await disposableVault(drive as any,'parent');t.after(()=>vault.cleanup());
+ const engine=await vault.restart();engine.selectedRootId=root.id;
+ const list=drive.listFiles.bind(drive);
+ drive.listFiles=async id=>{if(id==='folder-3')throw new Error('Interrupted listing');return list(id);};
+ await assert.rejects(engine.sync(),/Interrupted listing/);
+ assert.equal(engine.stateManager.get(ROOT)?.changeToken,undefined);
+ let active=0,peak=0,localActive=0,localPeak=0;
+ drive.listFiles=async id=>{active++;peak=Math.max(peak,active);try{await new Promise(r=>setTimeout(r,8));return await list(id);}finally{active--;}};
+ const localList=vault.adapter.list.bind(vault.adapter);
+ vault.adapter.list=async path=>{localActive++;localPeak=Math.max(localPeak,localActive);try{await new Promise(r=>setTimeout(r,8));return await localList(path);}finally{localActive--;}};
+ const before=Platform.isMobileApp;
+ try{
+  (Platform as any).isMobileApp=true;
+  const retry=await vault.restart();retry.selectedRootId=root.id;
+  await retry.sync();
+  assert.equal(retry.stats.status,'Synced');
+  assert.equal(peak,2);
+  assert.equal(localPeak,2);
+  assert.ok(retry.stateManager.get(ROOT)?.changeToken);
+  for(let i=0;i<9;i++)assert.equal(await vault.adapter.read('Folder '+i+'/Note.md'),'Note '+i);
+ }finally{(Platform as any).isMobileApp=before;}
+});
+
+
+test('delayed restore notifications verify the note locally without another Drive lookup, but actual edits still upload', async t=>{
+ const {b,right,drive,id}=await pair(t,'Old content');
+ let gets=0;
+ const get=drive.getFile.bind(drive);
+ drive.getFile=async fileId=>{if(fileId===id)gets++;return get(fileId);};
+ await right.queueChange('Note.md',{kind:'write'});
+ await right.sync();
+ assert.equal(gets,0);
+ assert.equal(right.stateManager.pending.size,0);
+ const previous=await b.adapter.stat('Note.md');
+ const stat=b.adapter.stat.bind(b.adapter);
+ await b.adapter.write('Note.md','New content');
+ // Coarse/stale metadata cannot hide a same-length edit with a queued event.
+ b.adapter.stat=async path=>path==='Note.md'?previous:stat(path);
+ await right.queueChange('Note.md',{kind:'write'});
+ await right.sync();
+ assert.equal(new TextDecoder().decode(drive.bytes.get(id)),'New content');
+ assert.ok(gets>0);
+});
+
+
+test('an edit during first restore preserves the local edit and continues with the remaining notes', async t=>{
+ const drive=new Drive();
+ const root=await drive.createFolder('Cadence','parent','vault-root');
+ await drive.patchFile(root.id,{properties:{tetherSync:'2'}});
+ for (const [id,name] of [['qa','QA Checklist.md'],['other','Other.md']]) drive.commit({id,name,parents:[root.id],mimeType:'text/markdown',modifiedTime:'2026-01-01'},encode('Drive text'));
+ const vault=await disposableVault(drive as any,'parent');t.after(()=>vault.cleanup());
+ const engine=await vault.restart();engine.selectedRootId=root.id;
+ const rename=vault.adapter.rename.bind(vault.adapter);
+ const binary=vault.adapter.readBinary.bind(vault.adapter);
+ let promoted=false,changed=false;
+ vault.adapter.rename=async (from,to)=>{await rename(from,to);if(to==='QA Checklist.md')promoted=true;};
+ vault.adapter.readBinary=async path=>{
+  if(path==='QA Checklist.md'&&promoted&&!changed){changed=true;await vault.adapter.write(path,'New local text after promotion');}
+  return binary(path);
+ };
+ await engine.sync();
+ assert.equal(engine.stats.failed,0);
+ assert.equal(engine.stats.status,'Pending');
+ assert.equal(await vault.adapter.read('Other.md'),'Drive text');
+ assert.equal(await vault.adapter.read('QA Checklist.md'),'New local text after promotion');
+ assert.ok(engine.stateManager.get(ROOT)?.changeToken);
+ assert.ok(engine.stateManager.get(ROOT)?.remoteRetries?.some(item=>item.id==='qa'));
+ await engine.sync();
+ assert.equal(engine.stats.conflicts.length,1);
+ assert.equal(await vault.adapter.read(engine.stats.conflicts[0].path),'Drive text');
+});

@@ -14,7 +14,7 @@ export interface SyncStats {
  failed: number;
  currentFile: string;
  detail: string;
- discovery?: { folders: number; items: number };
+ discovery?: { folders: number; items: number; phase?: 'local' };
  transfer?: { direction: 'upload' | 'download'; path: string; transferred: number; total: number };
  activeFiles?: { path: string; transfer?: SyncStats['transfer'] }[];
  workerLimit?: number;
@@ -112,7 +112,7 @@ export class SyncStatusView extends ItemView {
   }
   else if (syncing || routinePending) {
    title = this.stats.lastSync ? 'Syncing changes' : 'Syncing your vault';
-   description = this.stats.discovery ? 'Keep Obsidian open while your vault downloads.' : 'Your changes are saved here and will sync while Obsidian is open.';
+   description = this.stats.discovery?.phase === 'local' ? 'Checking the files already on this device.' : this.stats.discovery ? 'Keep Obsidian open while Tether checks your Drive vault.' : 'Your changes are saved here and will sync while Obsidian is open.';
   }
   else if (conflicts) { title = 'Needs your review'; description = 'Some files have different versions. Your copies are kept safe.'; }
   else if (this.stats.status === 'Offline') { title = 'Offline'; description = 'Your changes stay on this device until you reconnect.'; }
@@ -166,9 +166,9 @@ export class SyncStatusView extends ItemView {
    const row = card.createDiv({ cls: 'tether-progress-heading' });
    row.createEl('span', { text: 'Vault progress', cls: 'tether-card-label' });
    if (discovery) {
-    row.createEl('span', { text: 'Finding files', cls: 'tether-card-label' });
+    row.createEl('span', { text: discovery.phase === 'local' ? 'Checking device files' : 'Finding Drive files', cls: 'tether-card-label' });
     const count = discovery.items;
-    card.createEl('p', { text: discovery.folders ? `${count} ${count === 1 ? 'item' : 'items'} found` : 'Opening Drive vault…', cls: 'tether-progress-count' });
+    card.createEl('p', { text: discovery.folders ? `${count} ${count === 1 ? 'item' : 'items'} found` : (discovery.phase === 'local' ? 'Opening local folders...' : 'Opening Drive vault...'), cls: 'tether-progress-count' });
     if (discovery.folders) card.createEl('p', { text: `${discovery.folders} ${discovery.folders === 1 ? 'folder' : 'folders'} scanned · ${this.stats.processed} checked`, cls: 'tether-muted tether-progress-caption' });
    } else {
     row.createEl('strong', { text: this.stats.totalFiles ? progress + '%' : 'Checking', cls: 'tether-percent' });
