@@ -1,3 +1,9 @@
+## Tether 2.0.2
+
+- Save conflict choices immediately and jump to the next file instead of waiting for a complete sync.
+- Saved choices persist locally and run before regular sync work; temporary failures retry without repeating the choice.
+- Fix false open-note warnings on mobile. Protect real unsaved editor changes and recheck reviewed bytes and Drive revisions before replacement.
+
 ## Tether 2.0.1
 
 - Conflict choices now show immediate feedback and wait safely for any active sync.

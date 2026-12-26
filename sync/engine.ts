@@ -1,4 +1,4 @@
-import { App, Notice, Platform } from 'obsidian';
+import { App, Notice, Platform, TFile } from 'obsidian';
 import type { Stat } from 'obsidian';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
@@ -6,7 +6,7 @@ import { GoogleDriveClient, DriveFile, GoogleDriveApiError, isSessionExpiredErro
 import { StateManager, Operation, ROOT } from './state';
 import { localContent, digest, ChunkSource, openRangeSource } from './content';
 import { mergeMarkdown } from './merge';
-import type { SyncEntry } from './state';
+import type { SyncEntry, ConflictDecision } from './state';
 import { syncDiagnostics } from './diagnostics';
 import { SyncStatusView, SyncStats, VIEW_TYPE_SYNC_STATUS, ConflictView, VIEW_TYPE_CONFLICTS, statusBarLabel, visibleDeferred, isWaitingForClose } from '../ui/sync-view';
 import { fileWorkerPolicy } from './scheduling';
@@ -189,7 +189,7 @@ export class SyncEngine {
 	private checked = new Set<string>();
 	private forceRead = new Set<string>();
 	private cachedConflicts = new Map<string, { stat: Stat; conflict: SyncStats['conflicts'][number] }>();
-	private decisions = new Map<string, { choice: 'local' | 'remote' | 'merged', revision: string, hash: string, draft?: string }>();
+	private decisions = new Map<string, ConflictDecision>();
 
 	async queueChange(path: string, op: Operation) {
 		if (this.isExcluded(path) || this.applyingRemotePaths.has(path)) return;
@@ -224,9 +224,14 @@ export class SyncEngine {
 	}
 
 	async resolveConflict(conflict: SyncStats['conflicts'][number], choice: 'local' | 'remote' | 'merged', draft?: string) {
-		if (this.running) throw new Error('Wait for the current sync before applying a conflict choice.');
-		await this.queueChange(conflict.originalPath, { kind: 'write' });
-		this.decisions.set(conflict.originalPath, { choice, revision: conflict.revision, hash: conflict.hash, draft });
+		const path = conflict.originalPath;
+		if (this.isExcluded(path) || (this.stateManager.pending.get(path) && this.stateManager.pending.get(path)?.kind !== 'write')) {
+			throw new Error('The file moved or was deleted. Sync and review again.');
+		}
+		// Journal the choice before leaving the reviewer. A running pass has its
+		// own operation snapshot and cannot acknowledge this newer operation.
+		await this.stateManager.queue(path, { kind: 'write', review: { choice, conflict, draft } });
+		this.cachedConflicts.delete(path);
 	}
 
 	async reviewedVersions(path: string) {
@@ -268,11 +273,49 @@ export class SyncEngine {
 			for (const [path, op] of operations) {
 				this.forceRead.add(path);
 				if (op.kind === 'write') writes.add(path);
+				if (op.review) {
+					this.decisions.set(path, op.review);
+					this.cachedConflicts.delete(path);
+				}
 			}
 			await this.applyMoves(operations, root, writes);
 			await this.applyDeletes(operations);
 			await state.save();
 			this.throwIfStopped();
+			// Resolve chosen files before general discovery or bulk transfers.
+			// Fetch the current Drive head, never trust a cached comparison.
+			for (const [path, decision] of this.decisions) {
+				const op = operations.get(path);
+				if (!op || state.pending.get(path) !== op || this.blocked.has(path)) continue;
+				this.stats.currentFile = path;
+				const stat = await this.safeStat(path);
+				if (!stat || stat.type !== 'file') {
+					await state.clearReview(path, decision);
+					this.addDeferredFile(path, 'The reviewed file moved or was deleted. Review the latest copies.');
+					continue;
+				}
+				try {
+					await this.processLocalPath(path, root);
+				} catch (error) {
+					if (error instanceof SyncStoppedError || isSessionExpiredError(error)) throw error;
+					this.addDeferredFile(path, 'Saved choice could not be applied: ' + this.getErrorMessage(error));
+				}
+				if (!this.blocked.has(path)) {
+					const agreed = state.get(path);
+					const expected = decision.choice === 'local' ? decision.conflict.hash :
+						decision.choice === 'merged' && decision.draft !== undefined ? digest(new TextEncoder().encode(decision.draft).buffer) : undefined;
+					if (agreed?.etag && !agreed.deletedAt && !agreed.preserved?.length &&
+						(expected ? agreed.etag === expected : agreed.revision === decision.conflict.revision)) {
+						state.ack(path, op);
+						await state.save();
+						this.checked.add(path);
+						this.decisions.delete(path);
+					} else {
+						this.addDeferredFile(path, 'The reviewed copy could not be confirmed. Check both versions.');
+					}
+				}
+				this.refreshConflicts();
+			}
 			await this.pullFromRemote(root);
 			for (const [path, op] of operations) {
 				if (!op.id || op.kind === 'delete') continue;
@@ -292,7 +335,7 @@ export class SyncEngine {
 			this.throwIfStopped();
 			if (!this.stats.failed) {
 				for (const [path, op] of operations) {
-					if (!this.blocked.has(path) && !this.blocked.has(op.from || path)) state.ack(path, op);
+					if (!op.review && !this.blocked.has(path) && !this.blocked.has(op.from || path)) state.ack(path, op);
 				}
 			}
 			// Unacknowledged remote changes stay behind the cursor. Only local
@@ -970,9 +1013,8 @@ export class SyncEngine {
 	}
 
 	private isOpenFilePath(path: string): boolean {
-		const activeFile = this.app.workspace.getActiveFile();
-		if (activeFile?.path === path) return true;
-
+		// getActiveFile() can return the last note while a mobile custom view
+		// is active. Only a real open file leaf can block a replacement.
 		let isOpen = false;
 		this.app.workspace.iterateAllLeaves((leaf) => {
 			const view = leaf.view as { file?: { path?: string } | null };
@@ -982,6 +1024,20 @@ export class SyncEngine {
 		});
 
 		return isOpen;
+	}
+
+	// An explicit review authorizes replacement of the exact reviewed bytes,
+	// not unsaved edits. Use Obsidian's atomic note API for open Markdown.
+	private canApplyOpenReview(path: string, hash: string): boolean {
+		if (!this.markdown(path) || typeof this.app.vault.process !== 'function' ||
+			!(this.app.vault.getAbstractFileByPath(path) instanceof TFile)) return false;
+		let safe = true;
+		this.app.workspace.iterateAllLeaves(leaf => {
+			const view = leaf.view as { file?: { path?: string }; editor?: { getValue(): string } };
+			if (view.file?.path !== path || !view.editor) return;
+			if (digest(new TextEncoder().encode(view.editor.getValue()).buffer) !== hash) safe = false;
+		});
+		return safe;
 	}
 
 	private async flushStateIfNeeded(force = false) {
@@ -1106,6 +1162,10 @@ export class SyncEngine {
 		const parent = await this.ensureRemotePathByPath(parentOf(path), root);
 		if (parallel && !entry && !this.remoteFolderCache.has(parent)) return false;
 		const remote = entry ? await this.lookup(entry.driveId) : await this.findRemoteFileByName(parent, parentOf(path), nameOf(path));
+		if (this.decisions.has(path) && (!remote || remote.trashed)) {
+			this.addDeferredFile(path, 'The reviewed Drive copy is no longer available. Restore it or review the latest versions.');
+			return;
+		}
 		if (!remote && entry && !entry.pendingCreate) {
 			this.addDeferredFile(path, 'Drive file unavailable. Check access or rename your local file to keep a new copy.');
 			return;
@@ -1167,9 +1227,21 @@ export class SyncEngine {
 		}
 		const entry = this.stateManager.get(path);
 		const decision = this.decisions.get(path);
-		if (decision && (decision.revision !== this.revision(remote) || decision.hash !== local.checksum)) {
-			this.addDeferredFile(path, 'The file changed during review. Sync again and compare both copies.');
+		if (decision && this.stateManager.pending.get(path)?.review !== decision) {
+			this.addDeferredFile(path, 'The review choice changed. Applying the latest choice on the next pass.');
 			return;
+		}
+		if (decision && (decision.conflict.revision !== this.revision(remote) || decision.conflict.hash !== local.checksum)) {
+			// A previous attempt may have completed just before interruption.
+			const expected = decision.choice === 'local' ? decision.conflict.hash :
+				decision.choice === 'merged' && decision.draft !== undefined ? digest(new TextEncoder().encode(decision.draft).buffer) : remote.sha256Checksum;
+			if (local.checksum !== remote.sha256Checksum || local.checksum !== expected ||
+				(decision.choice === 'remote' && decision.conflict.revision !== this.revision(remote))) {
+				await this.stateManager.clearReview(path, decision);
+				this.decisions.delete(path);
+				await this.preserveConflict(path, remote, local.checksum, stat);
+				return;
+			}
 		}
 		if (entry?.preserved) {
 			this.addDeferredFile(path, 'A concurrent edit is saved in Drive. Review Manage versions before continuing.');
@@ -1187,8 +1259,8 @@ export class SyncEngine {
 		const agreed = entry?.driveId === remote.id && !entry.deletedAt ? entry.etag : undefined;
 		const choice = decision?.choice;
 		if (choice === 'merged' && this.markdown(path) && decision?.draft !== undefined) {
-			if (this.isOpenFilePath(path)) {
-				this.addDeferredFile(path, 'Close the original note tab before applying the merged version.', 'close-note');
+			if (this.isOpenFilePath(path) && !this.canApplyOpenReview(path, local.checksum)) {
+				this.addDeferredFile(path, 'The original note has an open editor with unsaved changes or cannot be updated safely. Close it to continue.', 'close-note');
 				return;
 			}
 			await this.backupLocal(path);
@@ -1205,7 +1277,7 @@ export class SyncEngine {
 			await this.client.preserveIntervening(remote.id, baseRevision!, remote.headRevisionId);
 		}
 		if (choice === 'remote' || (agreed === local.checksum && !race)) {
-			if (this.isOpenFilePath(path)) {
+			if (this.isOpenFilePath(path) && !(choice === 'remote' && this.canApplyOpenReview(path, local.checksum))) {
 				this.addDeferredFile(path, 'A newer Drive copy is waiting. Close this note tab so Tether can apply it without interrupting your edits.', 'close-note');
 				return;
 			}
@@ -1863,14 +1935,33 @@ export class SyncEngine {
 		const tempPath = path + PARTIAL_DOWNLOAD_SUFFIX;
 		const current = await this.client.getFile(remoteFile.id);
 		this.throwIfStopped();
-		if (current.trashed || !this.sameDriveRevision(remoteFile, current) || (expectedLocal && this.isOpenFilePath(path)) ||
+		const decision = this.decisions.get(path);
+		const open = expectedLocal && this.isOpenFilePath(path);
+		const explicitOpen = open && decision && this.stateManager.pending.get(path)?.review === decision &&
+			this.canApplyOpenReview(path, decision.conflict.hash);
+		if ((decision && this.stateManager.pending.get(path)?.review !== decision) ||
+			current.trashed || !this.sameDriveRevision(remoteFile, current) || (open && !explicitOpen) ||
 			!this.sameLocalFile(expectedLocal, await this.safeStat(path))) {
 			this.addDeferredFile(path, 'File changed during download. Retry to compare both copies.');
 			return false;
 		}
 		this.applyingRemotePaths.add(path);
 		try {
-			await this.replaceWithCompletedDownload(tempPath, path, expectedLocal !== null);
+			if (explicitOpen && decision) {
+				const adapter = this.app.vault.adapter;
+				const bytes = await adapter.readBinary(tempPath);
+				const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+				if (digest(new TextEncoder().encode(text).buffer) !== digest(bytes)) throw new Error('Cannot safely apply this text encoding in an open editor.');
+				const file = this.app.vault.getAbstractFileByPath(path);
+				if (!(file instanceof TFile)) throw new Error('The note is no longer available.');
+				await this.app.vault.process(file, original => {
+					if (digest(new TextEncoder().encode(original).buffer) !== decision.conflict.hash ||
+						!this.canApplyOpenReview(path, decision.conflict.hash)) throw new Error('The note changed during review.');
+					return text;
+				});
+				if (digest(await adapter.readBinary(path)) !== digest(bytes)) throw new Error('The saved note did not match the selected copy.');
+				await adapter.remove(tempPath);
+			} else await this.replaceWithCompletedDownload(tempPath, path, expectedLocal !== null);
 		} finally {
 			this.applyingRemotePaths.delete(path);
 		}

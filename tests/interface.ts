@@ -507,31 +507,34 @@ test('open-note warning remains visible and the sidebar stays stable across repe
 });
 
 
-test('a mobile review accepts a tap during sync, shows steady feedback, and advances only when confirmed', async () => {
+test('a mobile review accepts a tap during sync, shows steady feedback, and advances as soon as the choice is saved', async () => {
  const first={originalPath:'Note.md',path:'recovery.md',timestamp:'',revision:'r1',hash:'one'};
  const second={...first,originalPath:'Next.md',hash:'two'};
  let finish!:()=>void, applying!:()=>void, calls=0;
+ const pending=new Map<string,any>();
  const gate=new Promise<void>(resolve=>finish=resolve);
- const plugin={isSyncing:true,syncEngine:{stats:{...stats,status:'Syncing',conflicts:[first,second]}},
-  applyConflictReview: async (_review:any,_choice:any,_draft:any,begin:()=>void)=>{
-   calls++; applying=begin; await gate; return 'Conflict resolved.';
+ const plugin={isSyncing:true,stateManager:{pending,get:()=>undefined},syncEngine:{stats:{...stats,status:'Syncing',conflicts:[first,second]}},
+  applyConflictReview: async (review:any,_choice:any,_draft:any,begin:()=>void)=>{
+   calls++; applying=begin; await gate; pending.set(review.path,{review:{choice:'remote'}}); return 'Choice saved. Applying in the background.';
   }};
  const ui=new ConflictView({} as any), main=view(ui,plugin);
  await ui.onOpen(); await new Promise(resolve=>setTimeout(resolve,0));
  const button=main.button('Keep Drive copy');
  assert.equal(button.disabled,false);
  const saving=button.callback!();
- assert.match(main.allText,/Choice queued/);
+ assert.match(main.allText,/Saving your choice/);
  assert.equal(button.disabled,true);
  await button.callback!(); assert.equal(calls,1);
  ui.updateStats({status:'Syncing',conflicts:[]});
- assert.match(main.allText,/Choice queued/);
+ assert.match(main.allText,/Saving your choice/);
  assert.match(main.allText,/Note.md/);
- applying(); assert.match(main.allText,/Applying your choice/);
- plugin.isSyncing=false;
- plugin.syncEngine.stats={...stats,status:'Conflict',conflicts:[second]};
+ applying(); assert.match(main.allText,/Saving your choice/);
  finish(); await saving;
- assert.match(main.allText,/Conflict resolved/);
+ assert.match(main.allText,/Choice saved/);
+ assert.equal(plugin.isSyncing,true);
+ assert.match(main.allText,/1 choice saved/);
+ plugin.isSyncing=false;
+ pending.clear(); plugin.syncEngine.stats={...stats,status:'Conflict',conflicts:[second]};
  assert.match(main.allText,/Next.md/);
  assert.equal(main.button('Keep Drive copy').disabled,false);
  ui.updateStats({status:'Synced',conflicts:[]});

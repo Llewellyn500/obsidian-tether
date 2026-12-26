@@ -234,9 +234,15 @@ export class ConflictView extends ItemView {
 				}
 			}
 		}
+		for (const [path, op] of plugin?.stateManager?.pending ?? []) {
+			if (!op.review) continue;
+			incoming.delete(path);
+			this.waiting.delete(path);
+		}
 		const changed = incoming.size !== this.reviews.size || [...incoming.keys()].some(path => !this.reviews.has(path));
 		const previousIndex = [...this.reviews.keys()].indexOf(this.selected);
 		this.reviews = incoming;
+		if (changed && !this.saving && incoming.size && !this.selected) this.feedback = '';
 		if (!incoming.has(this.selected)) {
 			const remaining = [...incoming.keys()];
 			this.selected = remaining[Math.min(Math.max(0, previousIndex), remaining.length - 1)] || '';
@@ -278,7 +284,9 @@ export class ConflictView extends ItemView {
 		const checking = this.busy && this.currentKey !== 'empty' && !this.feedback;
 		const key = review ? JSON.stringify(review) : checking ? 'checking' : 'empty';
 		const message = this.message!;
-		const hint = this.feedback || (review && (this.waiting.get(this.selected) || 'Choose a copy to keep. If sync is running, Tether will wait for it to finish.'));
+		const queued = [...(this.plugin?.stateManager?.pending?.values() ?? [])].filter(op => op.review).length;
+		const queueHint = queued ? queued + (queued === 1 ? ' choice saved; waiting to apply.' : ' choices saved; waiting to apply.') + ' Check the Tether sidebar for progress.' : '';
+		const hint = [this.feedback, queueHint].filter(Boolean).join(' ') || (review && (this.waiting.get(this.selected) || 'Choose a copy to keep. Your choice is saved before moving to the next file.'));
 		message.hidden = !hint;
 		if (hint && message.textContent !== hint) message.setText(hint);
 		for (const button of this.actions) button.disabled = this.saving;
@@ -308,7 +316,7 @@ export class ConflictView extends ItemView {
 		button.disabled = this.saving;
 		button.onClickEvent(async () => {
 			if (this.saving || button.disabled) return;
-			button.setText(this.busy || this.plugin?.isSyncing ? 'Waiting for sync…' : 'Applying…');
+			button.setText('Saving…');
 			try { await run(); }
 			finally { button.setText(label); }
 		});
@@ -321,17 +329,17 @@ export class ConflictView extends ItemView {
 		if ('driveId' in review && !window.confirm('Have you saved the versions you want to keep from Google Drive?')) return;
 		this.saving = true;
 		const name = review.path.split('/').pop() || review.path;
-		this.feedback = this.busy || plugin.isSyncing ? 'Choice queued. Waiting for the current sync to finish…' : 'Applying your choice…';
+		this.feedback = 'Saving your choice…';
 		this.renderNavigation();
 		this.showSelected();
 		new Notice(this.feedback);
 		try {
 			const result = await plugin.applyConflictReview(review, choice, draft, () => {
-				this.feedback = 'Applying your choice…';
+				this.feedback = 'Saving your choice…';
 				if (this.panel) this.showSelected();
 			});
 			this.drafts.delete(key);
-			this.feedback = name + ': ' + result;
+			this.feedback = name + ': ' + (result.startsWith('Choice saved') ? 'Choice saved.' : result);
 			new Notice(this.feedback);
 		} catch (error) {
 			this.feedback = error instanceof Error ? error.message : String(error);

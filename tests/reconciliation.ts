@@ -7,9 +7,8 @@ import { digest } from '../sync/content';
 import { DriveFile, GoogleDriveApiError, GoogleDriveClient } from '../sync/gdrive';
 import { ROOT } from '../sync/state';
 import { disposableVault } from './vault';
-import { Platform } from 'obsidian';
+import { Platform, TFile } from 'obsidian';
 import { localContent } from '../sync/content';
-import GoogleDriveSyncPlugin from '../main';
 import { SyncEngine } from '../sync/engine';
 import { cloudCheckDelay, DEFAULT_CLOUD_CHECK_MINUTES, LOCAL_CHANGE_DEBOUNCE_MS, fileConcurrency } from '../sync/scheduling';
 
@@ -499,7 +498,8 @@ test('waiting on a conflict costs no extra file reads and a stale choice cannot 
 	await b.adapter.write('Note.md', 'newer local copy');
 	await right.resolveConflict(conflict, 'remote');
 	await right.sync();
-	assert.equal(right.stats.status, 'Pending');
+	assert.equal(right.stats.status, 'Conflict');
+	assert.equal(right.stateManager.pending.get('Note.md')?.review,undefined);
 	assert.equal(await b.adapter.read('Note.md'), 'newer local copy');
 	assert.equal(new TextDecoder().decode(await drive.downloadFile(id)), 'on Drive');
 });
@@ -1162,7 +1162,7 @@ test('verified common base yields only real conflicts and persists the reviewed 
 
 test('open note safety warning survives background retries and clears after the tab closes', async t => {
  const {a,b,left,right}=await pair(t,'Original note');
- (right.app.workspace as any).getActiveFile=()=>({path:'Note.md'});
+ (right.app.workspace as any).iterateAllLeaves=(cb:any)=>cb({view:{file:{path:'Note.md'}}});
  await a.adapter.write('Note.md','New Drive version');await left.queueChange('Note.md',{kind:'write'});await left.sync();
  await right.sync({silent:true});
  assert.equal(right.stats.status,'Pending');
@@ -1173,7 +1173,7 @@ test('open note safety warning survives background retries and clears after the 
  assert.deepEqual(labels,[]); // existing waiting status does not flicker
  assert.equal(right.stats.deferred[0].action,'close-note');
  assert.equal(await b.adapter.read('Note.md'),'Original note');
- (right.app.workspace as any).getActiveFile=()=>null;
+ (right.app.workspace as any).iterateAllLeaves=()=>{};
  await right.sync({silent:true});
  assert.equal(await b.adapter.read('Note.md'),'New Drive version');
  assert.equal(right.stats.status,'Synced');assert.equal(right.stats.deferred.length,0);
@@ -1181,46 +1181,105 @@ test('open note safety warning survives background retries and clears after the 
 });
 
 
-test('the plugin queues a choice behind an active pass and confirms the selected Drive bytes', async t => {
+test('the plugin durably queues a choice during an active pass without waiting for it', async t => {
  const {a,b,left,right,drive,id}=await pair(t,'Original');
  await a.adapter.write('Note.md','Drive version');await left.queueChange('Note.md',{kind:'write'});await left.sync();
  await b.adapter.write('Note.md','Device version');await right.queueChange('Note.md',{kind:'write'});await right.sync();
  const conflict=right.stats.conflicts[0];assert.ok(conflict);
  const plugin=new (GoogleDriveSyncPlugin as any)();
  Object.assign(plugin,{syncEngine:right,stateManager:right.stateManager,
-  settings:{accessToken:'fake',folderId:'parent',vaultRootId:'root-id',initialPullComplete:true,lastPluginVersion:'2.0.0'},
-  manifest:{version:'2.0.0'},ensureValidSession:async()=>true,setupSyncEngine:()=>{},refreshStatusViews:()=>{}});
+  settings:{accessToken:'fake',folderId:'parent',vaultRootId:'root-id',initialPullComplete:true,lastPluginVersion:'2.0.1'},
+  manifest:{version:'2.0.1'},ensureValidSession:async()=>true,setupSyncEngine:()=>{},refreshStatusViews:()=>{}});
  const original=right.sync.bind(right);
  let unblock!:()=>void;
  const gate=new Promise<void>(resolve=>unblock=resolve);
  let passes=0;
  right.sync=async options=>{passes++;if(passes===1)await gate;await original(options);};
  const background=plugin.runSync('sync',{silent:true,revealStatus:false});
- let applying=false;
- const save=plugin.applyConflictReview({path:'Note.md',conflict},'remote',undefined,()=>{applying=true;});
- await Promise.resolve();assert.equal(applying,false);assert.equal(passes,0);
- await assert.rejects(plugin.applyConflictReview({path:'Note.md',conflict},'local'),/already being applied/);
- unblock();await background;assert.equal(await save,'Conflict resolved.');
- assert.equal(applying,true);assert.equal(passes,2);
+ const result=await plugin.applyConflictReview({path:'Note.md',conflict},'remote');
+ assert.match(result,/Choice saved/);
+ assert.equal(right.stateManager.pending.get('Note.md')?.review?.choice,'remote');
+ assert.equal((await b.restart()).stateManager.pending.get('Note.md')?.review?.choice,'remote');
+ assert.equal(await b.adapter.read('Note.md'),'Device version');
+ unblock();await background;await plugin.conflictDrain;
  assert.equal(await b.adapter.read('Note.md'),'Drive version');
  assert.equal(new TextDecoder().decode(await drive.downloadFile(id)),'Drive version');
  assert.equal(right.stats.conflicts.length,0);
+ assert.equal(right.stateManager.pending.get('Note.md'),undefined);
 });
 
-test('a reviewed remote copy stays protected while the note is open and succeeds after closing', async t=>{
+test('mobile last-active-file does not block a saved choice when only the conflict view is open', async t=>{
  const {a,b,left,right}=await pair(t,'Original');
  await a.adapter.write('Note.md','Drive version');await left.queueChange('Note.md',{kind:'write'});await left.sync();
  await b.adapter.write('Note.md','Device version');await right.queueChange('Note.md',{kind:'write'});await right.sync();
  const conflict=right.stats.conflicts[0];assert.ok(conflict);
- const plugin=new (GoogleDriveSyncPlugin as any)();
- Object.assign(plugin,{syncEngine:right,stateManager:right.stateManager,
-  settings:{accessToken:'fake',folderId:'parent',vaultRootId:'root-id',initialPullComplete:true,lastPluginVersion:'2.0.0'},
-  manifest:{version:'2.0.0'},ensureValidSession:async()=>true,setupSyncEngine:()=>{},refreshStatusViews:()=>{}});
  (right.app.workspace as any).getActiveFile=()=>({path:'Note.md'});
- await assert.rejects(plugin.applyConflictReview({path:'Note.md',conflict},'remote'),/Close the original note/);
+ (right.app.workspace as any).iterateAllLeaves=(cb:any)=>cb({view:{getViewType:()=> 'tether-conflicts-view'}});
+ await right.resolveConflict(conflict,'remote');
+ await right.sync();
+ assert.equal(await b.adapter.read('Note.md'),'Drive version');
+ assert.equal(right.stateManager.pending.get('Note.md'),undefined);
+ assert.equal(right.stats.deferred.length,0);
+});
+
+test('a queued remote choice survives restart and retries automatically when an actual note closes', async t=>{
+ const {a,b,left,right}=await pair(t,'Original');
+ await a.adapter.write('Note.md','Drive version');await left.queueChange('Note.md',{kind:'write'});await left.sync();
+ await b.adapter.write('Note.md','Device version');await right.queueChange('Note.md',{kind:'write'});await right.sync();
+ const conflict=right.stats.conflicts[0];assert.ok(conflict);
+ (right.app.workspace as any).iterateAllLeaves=(cb:any)=>cb({view:{file:{path:'Note.md'},editor:{getValue:()=> 'unsaved text'}}});
+ await right.resolveConflict(conflict,'remote');await right.sync();
  assert.equal(await b.adapter.read('Note.md'),'Device version');
  assert.equal(right.stats.deferred[0].action,'close-note');
- (right.app.workspace as any).getActiveFile=()=>null;
- assert.equal(await plugin.applyConflictReview({path:'Note.md',conflict},'remote'),'Conflict resolved.');
+ assert.equal(right.stateManager.pending.get('Note.md')?.review?.choice,'remote');
+ const restarted=await b.restart();
+ (restarted.app.workspace as any).iterateAllLeaves=()=>{};
+ await restarted.sync();
  assert.equal(await b.adapter.read('Note.md'),'Drive version');
+ assert.equal(restarted.stateManager.pending.get('Note.md'),undefined);
+});
+
+
+test('explicit choice updates an open unchanged Markdown editor via Obsidian, and not a stale buffer', async t=>{
+ const {a,b,left,right}=await pair(t,'Original');
+ await a.adapter.write('Note.md','Drive version');await left.queueChange('Note.md',{kind:'write'});await left.sync();
+ await b.adapter.write('Note.md','Device version');await right.queueChange('Note.md',{kind:'write'});await right.sync();
+ const conflict=right.stats.conflicts[0];assert.ok(conflict);
+ const file=Object.assign(new TFile(),{path:'Note.md'});
+ let editor='unsaved changes', writes=0;
+ (right.app.workspace as any).iterateAllLeaves=(cb:any)=>cb({view:{file,editor:{getValue:()=>editor}}});
+ Object.assign(right.app.vault,{getAbstractFileByPath:()=>file,process:async(_file:any,fn:(text:string)=>string)=>{
+  const result=fn(await b.adapter.read('Note.md'));await b.adapter.write('Note.md',result);editor=result;writes++;return result;
+ }});
+ await right.resolveConflict(conflict,'remote');await right.sync();
+ assert.equal(writes,0);assert.equal(await b.adapter.read('Note.md'),'Device version');
+ assert.equal(right.stateManager.pending.get('Note.md')?.review?.choice,'remote');
+ editor='Device version';await right.sync();
+ assert.equal(writes,1);assert.equal(editor,'Drive version');
+ assert.equal(await b.adapter.read('Note.md'),'Drive version');
+ assert.equal(right.stateManager.pending.get('Note.md'),undefined);
+});
+
+test('one failed saved choice does not block the next, and both recover after restart',async t=>{
+ const {a,b,left,right,drive,id}=await pair(t,'Original');
+ await a.adapter.write('Next.md','Original');await left.queueChange('Next.md',{kind:'write'});await left.sync();await right.sync();
+ for(const path of ['Note.md','Next.md']){
+  await a.adapter.write(path,'Drive '+path);await left.queueChange(path,{kind:'write'});
+  await b.adapter.write(path,'Local '+path);await right.queueChange(path,{kind:'write'});
+ }
+ await left.sync();await right.sync();
+ assert.equal(right.stats.conflicts.length,2);
+ for(const path of ['Note.md','Next.md']) await right.resolveConflict(right.stats.conflicts.find(c=>c.originalPath===path)!,'remote');
+ const original=drive.downloadFile.bind(drive);
+ drive.downloadFile=async fileId=>{if(fileId===id)throw new Error('temporary network error');return original(fileId);};
+ await right.sync();
+ assert.equal(await b.adapter.read('Note.md'),'Local Note.md');
+ assert.equal(await b.adapter.read('Next.md'),'Drive Next.md');
+ assert.equal(right.stateManager.pending.get('Next.md'),undefined);
+ assert.equal(right.stateManager.pending.get('Note.md')?.review?.choice,'remote');
+ assert.ok(right.stats.deferred.some(d=>d.path==='Note.md'&&d.reason.includes('temporary network error')));
+ drive.downloadFile=original;
+ const restarted=await b.restart();await restarted.sync();
+ assert.equal(await b.adapter.read('Note.md'),'Drive Note.md');
+ assert.equal(restarted.stateManager.pending.get('Note.md'),undefined);
 });

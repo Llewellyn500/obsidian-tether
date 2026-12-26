@@ -22,7 +22,10 @@ export interface SyncEntry {
 	remoteName?: string;
 }
 
+export type ConflictDecision = { choice: 'local' | 'remote' | 'merged'; conflict: { path: string; originalPath: string; timestamp: string; revision: string; hash: string; baseHash?: string }; draft?: string };
+
 export interface Operation {
+	review?: ConflictDecision;
 	kind: 'write' | 'delete' | 'move';
 	retry?: boolean;
 	from?: string;
@@ -239,17 +242,34 @@ export class StateManager {
 				for (const [key, child] of Array.from(this.pending)) {
 					if (!key.startsWith(source + '/')) continue;
 					this.ack(key, child);
-					this.pending.set(path + key.slice(source.length), { ...child });
+					this.pending.set(path + key.slice(source.length), { ...child, review: undefined });
 					this.changedOps.add(path + key.slice(source.length));
 				}
 			}
 		}
 		if (op.kind === 'write' && previous?.kind === 'move') op = { ...previous };
-		else if (op.kind === 'write' || (op.kind === 'move' && (!id || from === path))) op = { kind: 'write', folder: op.folder, id, retry: op.retry };
+		else if (op.kind === 'write' || (op.kind === 'move' && (!id || from === path))) op = { kind: 'write', folder: op.folder, id, retry: op.retry, review: op.review ?? (op.kind === 'write' ? previous?.review : undefined) };
 		else op = { ...op, from, id };
 		this.pending.set(path, op);
 		this.changedOps.add(path);
-		return this.save();
+		const saved = this.save();
+		if (!op.review) return saved;
+		return saved.catch(error => {
+			if (this.pending.get(path) === op) {
+				if (previous) this.pending.set(path, previous);
+				else this.pending.delete(path);
+				this.changedOps.add(path);
+			}
+			throw error;
+		});
+	}
+
+	async clearReview(path: string, review: ConflictDecision) {
+		const op = this.pending.get(path);
+		if (op?.review !== review) return;
+		this.pending.set(path, { ...op, review: undefined });
+		this.changedOps.add(path);
+		await this.save();
 	}
 
 	ack(path: string, op?: Operation) {

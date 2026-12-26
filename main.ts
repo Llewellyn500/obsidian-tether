@@ -1,6 +1,5 @@
 import { App, Plugin, PluginSettingTab, Setting, Notice, addIcon, WorkspaceLeaf, TAbstractFile, TFile, Modal, Platform } from 'obsidian';
 import { StateManager, ROOT } from './sync/state';
-import { digest } from './sync/content';
 import { GoogleDriveClient, DriveFile, isSessionExpiredError } from './sync/gdrive';
 import { SyncEngine, SyncMode, SyncStoppedError } from './sync/engine';
 import { showSelectableText } from './ui/selectable-text';
@@ -73,6 +72,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 	isSyncing: boolean = false;
 	private activeSync?: Promise<boolean>;
 	private reviewingConflict = false;
+	private conflictDrain?: Promise<void>;
 	private lastLocalChangeAt = 0;
 	private startupPullTimeoutId: number | null = null;
 	private backgroundSyncIntervalId: number | null = null;
@@ -479,72 +479,48 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 	}
 
 	async applyConflictReview(review: Review, choice?: ReviewChoice, draft?: string, applying?: () => void) {
-		if (this.reviewingConflict) throw new Error('Another conflict is already being applied.');
+		if (this.reviewingConflict) throw new Error('Another choice is being saved.');
 		this.reviewingConflict = true;
-		const root = this.settings.vaultRootId;
-		const folder = this.settings.folderId;
 		try {
-			// Wait for the whole pass, not just its transfer. A decision queued
-			// inside an existing reconciliation can otherwise be discarded.
-			while (this.activeSync) await this.activeSync;
-			if (this.disposed || !this.settings.accessToken || !folder ||
-				this.settings.folderId !== folder || this.settings.vaultRootId !== root || !this.syncEngine) {
-				throw new Error('Reconnect to the same vault and try again.');
-			}
 			const engine = this.syncEngine;
-			const entry = this.stateManager.get(review.path);
-			const current = engine.stats.conflicts.find(item => item.originalPath === review.path);
-			const deferred = engine.stats.deferred.find(item => item.path === review.path);
+			if (this.disposed || !this.settings.folderId || !engine) throw new Error('Reconnect to the same vault and try again.');
 			if ('conflict' in review) {
+				const current = engine.stats.conflicts.find(item => item.originalPath === review.path);
 				if (current && (current.hash !== review.conflict.hash || current.revision !== review.conflict.revision)) {
-					throw new Error('This file changed during review. Compare the latest copies before choosing again.');
+					throw new Error('This file changed during review. Compare the latest copies.');
 				}
-				if (!current && !deferred && !engine.stats.failed && ['Synced', 'Conflict', 'Pending'].includes(engine.stats.status) &&
-					entry?.etag && !entry.deletedAt && !entry.preserved?.length && !this.stateManager.pending.has(review.path)) {
-					return 'Already resolved.';
-				}
-				if (!choice) throw new Error('Choose a copy to keep.');
-				const pending = this.stateManager.pending.get(review.path);
-				if (pending && pending.kind !== 'write') throw new Error('The file moved or was deleted. Sync and review again.');
-			} else if (!entry?.preserved || entry.driveId !== review.driveId ||
-				JSON.stringify(entry.preserved) !== JSON.stringify(review.revisions)) {
-				throw new Error('The Drive versions changed. Review the latest versions.');
+				if (!choice || (choice === 'merged' && draft === undefined)) throw new Error('Choose a copy to keep.');
+				applying?.();
+				await engine.resolveConflict(review.conflict, choice, draft);
+			} else {
+				while (this.activeSync) await this.activeSync;
+				const latest = this.stateManager.get(review.path);
+				if (this.disposed || this.syncEngine !== engine || !latest?.preserved || latest.driveId !== review.driveId ||
+					JSON.stringify(latest.preserved) !== JSON.stringify(review.revisions)) throw new Error('The Drive versions changed. Review the latest versions.');
+				await engine.reviewedVersions(review.path);
 			}
-			applying?.();
-			const completed = await this.runSync('sync', {
-				revealStatus: false, showStartNotice: false,
-				prepare: async () => {
-					if (this.disposed || this.syncEngine !== engine || this.settings.folderId !== folder || this.settings.vaultRootId !== root) throw new Error('The linked vault changed. Review again.');
-					if ('conflict' in review) await engine.resolveConflict(review.conflict, choice!, draft);
-					else await engine.reviewedVersions(review.path);
-				}
-			});
-			const stats = engine.stats;
-			const waiting = stats.deferred.find(item => item.path === review.path);
-			if (waiting) {
-				if (waiting.action === 'close-note') throw new Error('Close the original note tab, then choose the copy again. Both copies are safe.');
-				throw new Error(waiting.reason);
+			this.refreshStatusViews();
+			this.drainConflictChoices();
+			return 'Choice saved. Applying in the background.';
+		} finally { this.reviewingConflict = false; }
+	}
+
+	private drainConflictChoices() {
+		if (this.conflictDrain) return;
+		const engine = this.syncEngine, root = this.settings.vaultRootId, folder = this.settings.folderId;
+		this.conflictDrain = (async () => {
+			// Let any current pass finish, then drain the next snapshot. Choices
+			// made during that pass get one further pass, not a busy retry loop.
+			while (this.activeSync) await this.activeSync;
+			while (!this.disposed && this.syncEngine === engine && this.settings.vaultRootId === root && this.settings.folderId === folder) {
+				const before = new Set([...this.stateManager.pending.values()].map(op => op.review).filter(Boolean));
+				await this.runSync('sync', { silent: true, revealStatus: false, showStartNotice: false });
+				if (![...this.stateManager.pending.values()].some(op => op.review && !before.has(op.review))) break;
 			}
-			if (!completed || stats.failed || this.syncEngine !== engine ||
-				!['Synced', 'Conflict', 'Pending'].includes(stats.status)) {
-				throw new Error('Could not confirm the resolution. Check your connection and try again.');
-			}
-			if (stats.conflicts.some(item => item.originalPath === review.path) ||
-				this.stateManager.pending.has(review.path) || this.stateManager.get(review.path)?.preserved?.length) {
-				throw new Error('This conflict is still unresolved. Compare the copies and try again.');
-			}
-			if ('conflict' in review) {
-				const agreed = this.stateManager.get(review.path);
-				const expected = choice === 'local' ? review.conflict.hash : choice === 'merged' && draft !== undefined
-					? digest(new TextEncoder().encode(draft).buffer) : undefined;
-				if (!agreed?.etag || agreed.deletedAt || (expected ? agreed.etag !== expected : agreed.revision !== review.conflict.revision)) {
-					throw new Error('The selected copy could not be confirmed. Check both versions before trying again.');
-				}
-			}
-			return 'Conflict resolved.';
-		} finally {
-			this.reviewingConflict = false;
-		}
+		})().catch(error => console.error('Tether conflict sync failed', error)).finally(() => {
+			this.conflictDrain = undefined;
+			this.refreshStatusViews();
+		});
 	}
 
 	private async runSyncPass(mode: SyncMode, options: RunOptions): Promise<boolean> {

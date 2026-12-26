@@ -91,7 +91,9 @@ export class SyncStatusView extends ItemView {
   const waiting = deferred.filter(isWaitingForClose);
   for (const item of deferred) pending.add(item.path);
   const reviewed = deferred.filter(item => plugin?.stateManager?.get(item.path)?.preserved?.length);
-  const conflicts = this.stats.conflicts.length + reviewed.length;
+  const choices = new Set<string>();
+  for (const [path, op] of plugin?.stateManager?.pending ?? []) if (op.review) choices.add(path);
+  const conflicts = this.stats.conflicts.filter(item => !choices.has(item.originalPath)).length + reviewed.length;
   const quietCheck = linked && isQuietCloudCheck(this.stats, pending.size);
   const syncing = busy && !quietCheck;
   const hasTransfer = !!this.stats.transfer || !!this.stats.activeFiles?.some(file=>!!file.transfer);
@@ -122,7 +124,7 @@ export class SyncStatusView extends ItemView {
   // through both idle polls and single-note live edits. Only the text changes.
   const idleSignature = !detailedProgress ? JSON.stringify([linked, auto, settings?.folderName,
    plugin?.stateManager?.get('__VAULT_ROOT__')?.remoteName, this.stats.failed,
-   conflicts, deferred.slice(0,20), this.stats.errors.slice(-10)]) : '';
+   conflicts, [...choices], deferred.slice(0,20), this.stats.errors.slice(-10)]) : '';
   if (idleSignature && idleSignature === this.idleSignature) {
    const setText = (selector: string, value: string) => {
     const element = container.querySelector(selector) as HTMLElement | null;
@@ -219,6 +221,15 @@ export class SyncStatusView extends ItemView {
   details.open = wasExpanded || !!this.stats.failed || !!deferred.length;
   details.createEl('summary', { text: 'Details and diagnostics' });
   details.createEl('p', { text: 'Automatic sync: ' + (auto ? 'On' : 'Off'), cls: 'tether-muted' });
+  if (choices.size) {
+   details.createEl('p', { text: choices.size + (choices.size === 1 ? ' saved conflict choice is waiting to apply.' : ' saved conflict choices are waiting to apply.') });
+   for (const path of [...choices].slice(0,20)) {
+    if (deferred.some(item => item.path === path)) continue;
+    const row = details.createDiv({ cls: 'deferred-item' });
+    row.createEl('b', { text: fileName(path), attr: { title: path } });
+    row.createEl('p', { text: this.stats.currentFile === path && busy ? 'Applying saved choice.' : 'Choice saved on this device.' });
+   }
+  }
   for (const item of deferred.slice(0, 20)) {
    if (plugin?.stateManager?.get(item.path)?.preserved?.length) continue;
    const row = details.createDiv({ cls: 'deferred-item' });
