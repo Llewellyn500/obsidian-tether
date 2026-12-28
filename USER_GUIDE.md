@@ -4,6 +4,12 @@
 
 Detailed setup, sync behaviour, recovery, troubleshooting and privacy information.
 
+## Optional encryption and version history
+
+This feature-branch preview supports [encrypted Drive vaults](docs/encryption.md) without converting existing folders in place. The passphrase stays on the device for the current session. File and folder names are not encrypted, and local files remain readable.
+
+Open a synced note or attachment's file menu or command palette and choose **Version history**. Review earlier versions retained by Drive, keep a selected version and preview it, then restore safely or save a separate copy. Read [version history details and retention limits](docs/version-history.md).
+
 ## How sync works
 
 On a fresh device, create an empty Obsidian vault and choose **Use an existing vault**. Select the Drive folder that holds your notes. Tether starts downloading notes as it finds them. The sidebar shows how many items it has found while it checks the remaining folders.
@@ -16,7 +22,7 @@ Independent files sync concurrently, with up to three workers on desktop and two
 
 On Android and iOS, keep Obsidian open until sync finishes. Tether has no file size limit for mobile uploads. It sends large files to Drive in chunks. Some phones need enough free memory to read or write the whole file at once. Device storage and Drive quotas still apply.
 
-If an upload stops, Tether resumes where Drive left off while the session is valid. Downloads resume when the saved bytes match the same Drive revision and the device can check them in chunks. Otherwise Tether restarts the download.
+For regular vaults, if an upload stops, Tether resumes where Drive left off while the session is valid. Encrypted vault uploads restart with a fresh revision key after an interruption. Downloads resume when the saved bytes match the same Drive revision and the device can check them in chunks. Otherwise Tether restarts the download.
 
 ### Upgrading an existing vault
 
@@ -57,7 +63,7 @@ This is an editor layout workaround, not a conversion of the ink. It leaves stro
 - Manifest setting: `isDesktopOnly: false`
 - Designed for desktop and mobile-compatible Obsidian environments.
 - Sync and auth network calls use Obsidian's `requestUrl` API and avoid Node/Electron-only APIs in the mobile path.
-- Sign-in opens Google in the system browser and redirects to Tether's GitHub Pages callback page. Copy the returned URL back into Obsidian to finish login.
+- Sign-in opens Google in the system browser and redirects to Tether's GitHub Pages callback page. In the updated callback page select Open in Obsidian, or copy the full returned URL back into Obsidian to finish login. Until the updated callback is deployed, use the manual URL method.
 
 ## Privacy, security, and disclosures
 

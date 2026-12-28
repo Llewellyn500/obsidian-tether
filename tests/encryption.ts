@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { Platform, TFile } from 'obsidian';
 import { VaultCipher, ENCRYPTED_CHUNK_BYTES, ENCRYPTED_HEADER_PROPERTY, encryptionConfig, encryptionProperties } from '../sync/encryption';
 import { GoogleDriveClient, GoogleDriveApiError, type DriveFile } from '../sync/gdrive';
 import { digest } from '../sync/content';
@@ -64,6 +66,9 @@ class Transport {
 	files = new Map<string, DriveFile>();
 	contents = new Map<string, ArrayBuffer>();
 	revisions = new Map<string, string[]>();
+	revisionData = new Map<string, ArrayBuffer>();
+	kept = new Set<string>();
+	rangeRequests = 0;
 	events: string[] = [];
 	sessions = new Map<string, { meta: DriveFile; data: Uint8Array; position: number; }>();
 	next = 0;
@@ -96,6 +101,7 @@ class Transport {
 				const result = this.set({ ...session.meta, modifiedTime: new Date(1_700_000_000_000 + this.events.length * 1000).toISOString(),
 					headRevisionId: revision, size: String(session.data.length), sha256Checksum: digest(session.data.buffer) });
 				this.contents.set(result.id, session.data.buffer);
+				this.revisionData.set(revision, session.data.buffer);
 				this.revisions.set(result.id, [...(this.revisions.get(result.id) || []), revision]);
 				return json(result);
 			}
@@ -105,7 +111,20 @@ class Transport {
 				return json({ files: [...this.files.values()].filter(f => f.parents?.includes(parent!) && !f.trashed && (!q.includes('mimeType =') || f.mimeType === FOLDER)) });
 			}
 			const parts = path.split('/'), id = parts[4];
-			if (parts[5] === 'revisions') return json({ revisions: (this.revisions.get(id) || []).map(id => ({ id })) });
+			if (parts[5] === 'revisions') {
+				const metadata = (rev: string) => {
+					const content = this.revisionData.get(rev)!;
+					return { id: rev, modifiedTime: '2026-01-01', size: String(content.byteLength), md5Checksum: createHash('md5').update(new Uint8Array(content)).digest('hex'), keepForever: this.kept.has(rev) };
+				};
+				if (!parts[6]) return json({ revisions: (this.revisions.get(id) || []).map(metadata) });
+				const rev = parts[6];
+				assert.ok(this.revisions.get(id)?.includes(rev));
+				if (method === 'PATCH') { this.kept.add(rev); return json(metadata(rev)); }
+				if (u.searchParams.get('alt') === 'media') {
+					assert.ok(this.kept.has(rev)); return { status: 200, arrayBuffer: this.revisionData.get(rev)! };
+				}
+				return json(metadata(rev));
+			}
 			if (method === 'PATCH') {
 				const old = get(id), updated = JSON.parse(body);
 				return json(this.set({ ...old, ...updated, ...(u.searchParams.has('addParents') ? { parents: [u.searchParams.get('addParents')!] } : {}) }));
@@ -113,6 +132,7 @@ class Transport {
 			if (u.searchParams.get('alt') === 'media') {
 				const content = this.contents.get(id)!;
 				if (headers?.Range) {
+					this.rangeRequests++;
 					const match = /^bytes=(\d+)-(\d+)$/.exec(headers.Range)!;
 					return { status: 206, arrayBuffer: content.slice(Number(match[1]), Number(match[2]) + 1) };
 				}
@@ -138,16 +158,41 @@ test('new encrypted vault restores on another device, uses encrypted revisions a
 	const root = left.stateManager.get(ROOT)!.driveId;
 	assert.equal(storage.files.get(root)!.properties?.tetherSync, '3');
 	const note = left.stateManager.get('Note.md')!.driveId;
+	const originalRevision = storage.files.get(note)!.headRevisionId!;
 	assert.notEqual(digest(storage.contents.get(note)!), digest(bytes('secret top\nsecret bottom\n')));
 	assert.ok(!JSON.stringify(storage.files.get(note)).includes(digest(bytes('secret top\nsecret bottom\n'))));
 	assert.ok(!new TextDecoder().decode(storage.contents.get(note)!).includes('secret'));
 	const right = await b.restart(); right.encryption = cipher.config; right.selectedRootId = root;
+	const flags = { ...Platform }; t.after(() => Object.assign(Platform, flags));
+	Object.assign(Platform, { isDesktopApp: false, isMobileApp: true });
 	await right.sync();
 	assert.equal(await b.adapter.read('Note.md'), 'secret top\nsecret bottom\n');
 	assert.equal(await b.adapter.read('Empty.md'), '');
 	assert.equal(digest(await b.adapter.readBinary('attachment.bin')), digest(large));
+	assert.ok(storage.rangeRequests > 0, 'mobile attachment uses bounded encrypted ranges');
 	await a.adapter.write('Note.md', 'new top\nsecret bottom\n'); await left.queueChange('Note.md', {kind:'write'}); await left.sync();
 	await right.sync(); assert.equal(await b.adapter.read('Note.md'), 'new top\nsecret bottom\n');
+	// Encrypted history uses the historical embedded header, not the current
+	// revision's Drive properties. Restore through the normal local edit path.
+	const snapshot = await right.historySnapshot('Note.md');
+	const history = await right.historyPage(snapshot);
+	const oldRevision = history.revisions.find(r => r.id === originalRevision)!;
+	assert.ok(oldRevision && !oldRevision.keepForever);
+	assert.deepEqual(await right.openHistoryVersion(snapshot, oldRevision, true), bytes('secret top\nsecret bottom\n'));
+	const file = Object.assign(new TFile(), { path: 'Note.md' });
+	Object.assign(right.app.vault, { getAbstractFileByPath: () => file,
+		process: async (_: unknown, fn: (current: string) => string) => b.adapter.write('Note.md', fn(await b.adapter.read('Note.md'))) });
+	await right.restoreHistoryVersion(snapshot, oldRevision, false);
+	await right.sync(); await left.sync();
+	assert.equal(await a.adapter.read('Note.md'), 'secret top\nsecret bottom\n');
+	assert.equal(await b.adapter.read('Note.md'), 'secret top\nsecret bottom\n');
+	assert.ok(!new TextDecoder().decode(storage.contents.get(note)!).includes('secret'));
+	// An encrypted two-way merge still merges disjoint edits.
+	await a.adapter.write('Note.md', 'edited top\nsecret bottom\n'); await left.queueChange('Note.md', {kind:'write'});
+	await b.adapter.write('Note.md', 'secret top\nedited bottom\n'); await right.queueChange('Note.md', {kind:'write'});
+	await left.sync(); await right.sync(); await left.sync();
+	assert.equal(await a.adapter.read('Note.md'), 'edited top\nedited bottom\n');
+	assert.equal(await b.adapter.read('Note.md'), 'edited top\nedited bottom\n');
 	const oldEngine = await old.restart(); oldEngine.selectedRootId = root;
 	await assert.rejects(oldEngine.sync(), /Incompatible Drive vault/);
 	assert.equal(await old.adapter.exists('Note.md'), false);

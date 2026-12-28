@@ -16,6 +16,10 @@ Sync your notes, folders and attachments without an additional Tether subscripti
 
 </div>
 
+## Feature branch preview
+
+This branch adds [optional encrypted vaults](docs/encryption.md), [Drive-backed version history](docs/version-history.md) and easier Google sign-in. These are not in the published 2.0.5 release yet. Test in a disposable vault first; the published callback retains a manual URL fallback until the website is updated.
+
 ## What Tether does
 
 - **Automatic two-way sync.** Edit your notes as usual. Tether checks changes and syncs in the background while Obsidian is open.
@@ -105,7 +109,7 @@ If you see a conflict, open **Conflicts** in the sidebar. Compare the changed li
 
 ## Privacy and permissions
 
-Your notes are not sent to a Tether server. Tether uses Google OAuth and Drive APIs directly, with your own Google Cloud credentials. Google stores the files you sync; Tether does not add end-to-end encryption.
+Your notes are not sent to a Tether server. Tether uses Google OAuth and Drive APIs directly, with your own Google Cloud credentials. In regular mode Google stores readable file contents. In the optional encrypted vault mode, Tether encrypts file contents before uploading them; Google can still see names, folders, approximate sizes and times. Local files remain readable. [Encryption and migration details](docs/encryption.md).
 
 Tether requests Drive access to manage the selected vault and uses your local Obsidian settings to store credentials and sync state. It filters Drive changes to your linked vault, skips its own configuration and other excluded files, and does not include ads or analytics in the plugin. Protect your devices and keep independent backups.
 

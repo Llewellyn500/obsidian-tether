@@ -31,7 +31,7 @@ var main_exports = {};
 __export(main_exports, {
   default: () => GoogleDriveSyncPlugin
 });
-var import_obsidian13 = require("obsidian");
+var import_obsidian15 = require("obsidian");
 
 // sync/state.ts
 var import_obsidian = require("obsidian");
@@ -339,8 +339,97 @@ var import_obsidian3 = require("obsidian");
 
 // auth/oauth.ts
 var import_obsidian2 = require("obsidian");
+
+// auth/setup.ts
+var TETHER_REDIRECT_URI = "https://llewellyn500.github.io/obsidian-tether/oauth/callback.html";
+var PERSONAL_MODE_SETUP_URL = "https://console.cloud.google.com/auth/overview/personal";
+var DRIVE_API_SETUP_URL = "https://console.cloud.google.com/apis/library/drive.googleapis.com";
+var LOGIN_ATTEMPT_TTL_MS = 20 * 60 * 1e3;
+function validateCredentials(clientId, clientSecret) {
+  const id = clientId.trim();
+  const secret = clientSecret.trim();
+  if (!/^[a-zA-Z0-9_-]+\.apps\.googleusercontent\.com$/.test(id)) {
+    throw new Error("Enter the Google OAuth Client ID ending in .apps.googleusercontent.com.");
+  }
+  if (!secret || secret.length > 1024 || /\s/.test(secret)) {
+    throw new Error("Enter your Google OAuth Client Secret, without spaces.");
+  }
+  return { clientId: id, clientSecret: secret };
+}
+function importCredentials(input) {
+  var _a, _b;
+  if (input.length > 64 * 1024)
+    throw new Error("Choose a Google OAuth credentials JSON file.");
+  const trimmed = input.trim();
+  if (trimmed.startsWith("{")) {
+    let document2;
+    try {
+      document2 = JSON.parse(trimmed);
+    } catch (e) {
+      throw new Error("This is not valid credentials JSON.");
+    }
+    if (document2.installed)
+      throw new Error("Create a Web application OAuth client, not a Desktop app client.");
+    const web = document2.web;
+    if (!web || typeof web.client_id !== "string" || typeof web.client_secret !== "string") {
+      throw new Error("Choose the OAuth Web application JSON downloaded from Google Cloud.");
+    }
+    if (!Array.isArray(web.redirect_uris) || !web.redirect_uris.includes(TETHER_REDIRECT_URI)) {
+      throw new Error("Add the exact Tether redirect URI to this Web application in Google Cloud, then download its JSON again.");
+    }
+    return validateCredentials(web.client_id, web.client_secret);
+  }
+  const id = (_a = trimmed.match(/^Client ID:\s*([^\r\n]+)/im)) == null ? void 0 : _a[1];
+  const secret = (_b = trimmed.match(/^Client Secret:\s*([^\r\n]+)/im)) == null ? void 0 : _b[1];
+  if (!id || !secret)
+    throw new Error("Paste the credentials copied from Tether or import the Google OAuth JSON.");
+  return validateCredentials(id, secret);
+}
+function parseLoginResponse(input, attempt, now = Date.now()) {
+  if (!attempt.codeVerifier || !attempt.authState || !attempt.authStartedAt || now < attempt.authStartedAt || now - attempt.authStartedAt > LOGIN_ATTEMPT_TTL_MS) {
+    throw new Error("This login attempt has expired. Select Sign in with Google again.");
+  }
+  let params;
+  if (typeof input === "string") {
+    let url;
+    try {
+      url = new URL(input.trim());
+    } catch (e) {
+      throw new Error("Paste the full Tether callback URL, not just the code.");
+    }
+    const expected = new URL(TETHER_REDIRECT_URI);
+    if (url.origin !== expected.origin || url.pathname !== expected.pathname || url.username || url.password || url.hash) {
+      throw new Error("Use the callback URL from the Tether sign-in page.");
+    }
+    params = url.searchParams;
+  } else {
+    params = input;
+  }
+  if (params.getAll("state").length !== 1 || params.get("state") !== attempt.authState) {
+    throw new Error("This response belongs to a different or previous login. Return to the vault where you started sign-in.");
+  }
+  if (params.has("error")) {
+    if (params.get("error") === "access_denied")
+      throw new Error("Google sign-in was cancelled or permission was denied. Try again.");
+    if (params.get("error") === "client_user_mismatch")
+      throw new Error("Use the Google account that created your Personal mode project.");
+    throw new Error("Google could not complete sign-in. Check your Google Cloud setup and try again.");
+  }
+  const code = params.get("code");
+  if (!code || params.getAll("code").length !== 1)
+    throw new Error("Google did not return a valid authorization code.");
+  return code;
+}
+function checkLoginTokens(tokens) {
+  if (!tokens.refresh_token)
+    throw new Error("Google did not grant offline access. Sign in again and approve access.");
+  if (tokens.scope && !tokens.scope.split(/\s+/).includes("https://www.googleapis.com/auth/drive")) {
+    throw new Error("Allow Google Drive access when signing in. Tether needs it to sync your vault.");
+  }
+}
+
+// auth/oauth.ts
 var SCOPES = "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/drive.metadata.readonly openid email";
-var REDIRECT_URI = "https://llewellyn500.github.io/obsidian-tether/oauth/callback.html";
 var OAuthTokenError = class extends Error {
   constructor(message, code, status) {
     super(message);
@@ -364,7 +453,7 @@ var OAuthManager = class {
   static async getAuthUrl(clientId, codeChallenge, state) {
     const params = new URLSearchParams({
       client_id: clientId.trim(),
-      redirect_uri: REDIRECT_URI,
+      redirect_uri: TETHER_REDIRECT_URI,
       response_type: "code",
       scope: SCOPES,
       code_challenge: codeChallenge,
@@ -381,7 +470,7 @@ var OAuthManager = class {
       client_secret: clientSecret,
       code,
       code_verifier: codeVerifier,
-      redirect_uri: REDIRECT_URI,
+      redirect_uri: TETHER_REDIRECT_URI,
       grant_type: "authorization_code"
     }));
   }
@@ -438,7 +527,7 @@ var OAuthManager = class {
     const description = typeof (json == null ? void 0 : json.error_description) === "string" ? json.error_description : void 0;
     const fallback = error instanceof Error ? error.message : String(error);
     if (code === "redirect_uri_mismatch") {
-      return new OAuthTokenError(`Redirect URI mismatch. In Google Cloud Console \u2192 Credentials \u2192 your OAuth client, add this exact Authorized redirect URI: ${REDIRECT_URI}`, code, status);
+      return new OAuthTokenError(`Redirect URI mismatch. In Google Cloud Console \u2192 Credentials \u2192 your OAuth client, add this exact Authorized redirect URI: ${TETHER_REDIRECT_URI}`, code, status);
     }
     return new OAuthTokenError(description || code || fallback, code, status);
   }
@@ -532,7 +621,659 @@ var SyncDiagnostics = class {
 };
 var syncDiagnostics = new SyncDiagnostics();
 
+// node_modules/@noble/hashes/esm/utils.js
+function isBytes(a) {
+  return a instanceof Uint8Array || ArrayBuffer.isView(a) && a.constructor.name === "Uint8Array";
+}
+function abytes(b, ...lengths) {
+  if (!isBytes(b))
+    throw new Error("Uint8Array expected");
+  if (lengths.length > 0 && !lengths.includes(b.length))
+    throw new Error("Uint8Array expected of length " + lengths + ", got length=" + b.length);
+}
+function aexists(instance, checkFinished = true) {
+  if (instance.destroyed)
+    throw new Error("Hash instance has been destroyed");
+  if (checkFinished && instance.finished)
+    throw new Error("Hash#digest() has already been called");
+}
+function aoutput(out, instance) {
+  abytes(out);
+  const min = instance.outputLen;
+  if (out.length < min) {
+    throw new Error("digestInto() expects output buffer of length at least " + min);
+  }
+}
+function clean(...arrays) {
+  for (let i = 0; i < arrays.length; i++) {
+    arrays[i].fill(0);
+  }
+}
+function createView(arr) {
+  return new DataView(arr.buffer, arr.byteOffset, arr.byteLength);
+}
+function rotr(word, shift) {
+  return word << 32 - shift | word >>> shift;
+}
+function rotl(word, shift) {
+  return word << shift | word >>> 32 - shift >>> 0;
+}
+var hasHexBuiltin = /* @__PURE__ */ (() => typeof Uint8Array.from([]).toHex === "function" && typeof Uint8Array.fromHex === "function")();
+var hexes = /* @__PURE__ */ Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+function bytesToHex(bytes) {
+  abytes(bytes);
+  if (hasHexBuiltin)
+    return bytes.toHex();
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) {
+    hex += hexes[bytes[i]];
+  }
+  return hex;
+}
+var asciis = { _0: 48, _9: 57, A: 65, F: 70, a: 97, f: 102 };
+function asciiToBase16(ch) {
+  if (ch >= asciis._0 && ch <= asciis._9)
+    return ch - asciis._0;
+  if (ch >= asciis.A && ch <= asciis.F)
+    return ch - (asciis.A - 10);
+  if (ch >= asciis.a && ch <= asciis.f)
+    return ch - (asciis.a - 10);
+  return;
+}
+function hexToBytes(hex) {
+  if (typeof hex !== "string")
+    throw new Error("hex string expected, got " + typeof hex);
+  if (hasHexBuiltin)
+    return Uint8Array.fromHex(hex);
+  const hl = hex.length;
+  const al = hl / 2;
+  if (hl % 2)
+    throw new Error("hex string expected, got unpadded hex of length " + hl);
+  const array = new Uint8Array(al);
+  for (let ai = 0, hi = 0; ai < al; ai++, hi += 2) {
+    const n1 = asciiToBase16(hex.charCodeAt(hi));
+    const n2 = asciiToBase16(hex.charCodeAt(hi + 1));
+    if (n1 === void 0 || n2 === void 0) {
+      const char = hex[hi] + hex[hi + 1];
+      throw new Error('hex string expected, got non-hex character "' + char + '" at index ' + hi);
+    }
+    array[ai] = n1 * 16 + n2;
+  }
+  return array;
+}
+function utf8ToBytes(str) {
+  if (typeof str !== "string")
+    throw new Error("string expected");
+  return new Uint8Array(new TextEncoder().encode(str));
+}
+function toBytes(data) {
+  if (typeof data === "string")
+    data = utf8ToBytes(data);
+  abytes(data);
+  return data;
+}
+var Hash = class {
+};
+function createHasher(hashCons) {
+  const hashC = (msg) => hashCons().update(toBytes(msg)).digest();
+  const tmp = hashCons();
+  hashC.outputLen = tmp.outputLen;
+  hashC.blockLen = tmp.blockLen;
+  hashC.create = () => hashCons();
+  return hashC;
+}
+
+// node_modules/@noble/hashes/esm/_md.js
+function setBigUint64(view, byteOffset, value, isLE) {
+  if (typeof view.setBigUint64 === "function")
+    return view.setBigUint64(byteOffset, value, isLE);
+  const _32n = BigInt(32);
+  const _u32_max = BigInt(4294967295);
+  const wh = Number(value >> _32n & _u32_max);
+  const wl = Number(value & _u32_max);
+  const h = isLE ? 4 : 0;
+  const l = isLE ? 0 : 4;
+  view.setUint32(byteOffset + h, wh, isLE);
+  view.setUint32(byteOffset + l, wl, isLE);
+}
+function Chi(a, b, c) {
+  return a & b ^ ~a & c;
+}
+function Maj(a, b, c) {
+  return a & b ^ a & c ^ b & c;
+}
+var HashMD = class extends Hash {
+  constructor(blockLen, outputLen, padOffset, isLE) {
+    super();
+    this.finished = false;
+    this.length = 0;
+    this.pos = 0;
+    this.destroyed = false;
+    this.blockLen = blockLen;
+    this.outputLen = outputLen;
+    this.padOffset = padOffset;
+    this.isLE = isLE;
+    this.buffer = new Uint8Array(blockLen);
+    this.view = createView(this.buffer);
+  }
+  update(data) {
+    aexists(this);
+    data = toBytes(data);
+    abytes(data);
+    const { view, buffer: buffer2, blockLen } = this;
+    const len = data.length;
+    for (let pos = 0; pos < len; ) {
+      const take = Math.min(blockLen - this.pos, len - pos);
+      if (take === blockLen) {
+        const dataView = createView(data);
+        for (; blockLen <= len - pos; pos += blockLen)
+          this.process(dataView, pos);
+        continue;
+      }
+      buffer2.set(data.subarray(pos, pos + take), this.pos);
+      this.pos += take;
+      pos += take;
+      if (this.pos === blockLen) {
+        this.process(view, 0);
+        this.pos = 0;
+      }
+    }
+    this.length += data.length;
+    this.roundClean();
+    return this;
+  }
+  digestInto(out) {
+    aexists(this);
+    aoutput(out, this);
+    this.finished = true;
+    const { buffer: buffer2, view, blockLen, isLE } = this;
+    let { pos } = this;
+    buffer2[pos++] = 128;
+    clean(this.buffer.subarray(pos));
+    if (this.padOffset > blockLen - pos) {
+      this.process(view, 0);
+      pos = 0;
+    }
+    for (let i = pos; i < blockLen; i++)
+      buffer2[i] = 0;
+    setBigUint64(view, blockLen - 8, BigInt(this.length * 8), isLE);
+    this.process(view, 0);
+    const oview = createView(out);
+    const len = this.outputLen;
+    if (len % 4)
+      throw new Error("_sha2: outputLen should be aligned to 32bit");
+    const outLen = len / 4;
+    const state = this.get();
+    if (outLen > state.length)
+      throw new Error("_sha2: outputLen bigger than state");
+    for (let i = 0; i < outLen; i++)
+      oview.setUint32(4 * i, state[i], isLE);
+  }
+  digest() {
+    const { buffer: buffer2, outputLen } = this;
+    this.digestInto(buffer2);
+    const res = buffer2.slice(0, outputLen);
+    this.destroy();
+    return res;
+  }
+  _cloneInto(to) {
+    to || (to = new this.constructor());
+    to.set(...this.get());
+    const { blockLen, buffer: buffer2, length, finished, destroyed, pos } = this;
+    to.destroyed = destroyed;
+    to.finished = finished;
+    to.length = length;
+    to.pos = pos;
+    if (length % blockLen)
+      to.buffer.set(buffer2);
+    return to;
+  }
+  clone() {
+    return this._cloneInto();
+  }
+};
+var SHA256_IV = /* @__PURE__ */ Uint32Array.from([
+  1779033703,
+  3144134277,
+  1013904242,
+  2773480762,
+  1359893119,
+  2600822924,
+  528734635,
+  1541459225
+]);
+
+// node_modules/@noble/hashes/esm/sha2.js
+var SHA256_K = /* @__PURE__ */ Uint32Array.from([
+  1116352408,
+  1899447441,
+  3049323471,
+  3921009573,
+  961987163,
+  1508970993,
+  2453635748,
+  2870763221,
+  3624381080,
+  310598401,
+  607225278,
+  1426881987,
+  1925078388,
+  2162078206,
+  2614888103,
+  3248222580,
+  3835390401,
+  4022224774,
+  264347078,
+  604807628,
+  770255983,
+  1249150122,
+  1555081692,
+  1996064986,
+  2554220882,
+  2821834349,
+  2952996808,
+  3210313671,
+  3336571891,
+  3584528711,
+  113926993,
+  338241895,
+  666307205,
+  773529912,
+  1294757372,
+  1396182291,
+  1695183700,
+  1986661051,
+  2177026350,
+  2456956037,
+  2730485921,
+  2820302411,
+  3259730800,
+  3345764771,
+  3516065817,
+  3600352804,
+  4094571909,
+  275423344,
+  430227734,
+  506948616,
+  659060556,
+  883997877,
+  958139571,
+  1322822218,
+  1537002063,
+  1747873779,
+  1955562222,
+  2024104815,
+  2227730452,
+  2361852424,
+  2428436474,
+  2756734187,
+  3204031479,
+  3329325298
+]);
+var SHA256_W = /* @__PURE__ */ new Uint32Array(64);
+var SHA256 = class extends HashMD {
+  constructor(outputLen = 32) {
+    super(64, outputLen, 8, false);
+    this.A = SHA256_IV[0] | 0;
+    this.B = SHA256_IV[1] | 0;
+    this.C = SHA256_IV[2] | 0;
+    this.D = SHA256_IV[3] | 0;
+    this.E = SHA256_IV[4] | 0;
+    this.F = SHA256_IV[5] | 0;
+    this.G = SHA256_IV[6] | 0;
+    this.H = SHA256_IV[7] | 0;
+  }
+  get() {
+    const { A, B, C, D, E, F, G, H } = this;
+    return [A, B, C, D, E, F, G, H];
+  }
+  set(A, B, C, D, E, F, G, H) {
+    this.A = A | 0;
+    this.B = B | 0;
+    this.C = C | 0;
+    this.D = D | 0;
+    this.E = E | 0;
+    this.F = F | 0;
+    this.G = G | 0;
+    this.H = H | 0;
+  }
+  process(view, offset) {
+    for (let i = 0; i < 16; i++, offset += 4)
+      SHA256_W[i] = view.getUint32(offset, false);
+    for (let i = 16; i < 64; i++) {
+      const W15 = SHA256_W[i - 15];
+      const W2 = SHA256_W[i - 2];
+      const s0 = rotr(W15, 7) ^ rotr(W15, 18) ^ W15 >>> 3;
+      const s1 = rotr(W2, 17) ^ rotr(W2, 19) ^ W2 >>> 10;
+      SHA256_W[i] = s1 + SHA256_W[i - 7] + s0 + SHA256_W[i - 16] | 0;
+    }
+    let { A, B, C, D, E, F, G, H } = this;
+    for (let i = 0; i < 64; i++) {
+      const sigma1 = rotr(E, 6) ^ rotr(E, 11) ^ rotr(E, 25);
+      const T1 = H + sigma1 + Chi(E, F, G) + SHA256_K[i] + SHA256_W[i] | 0;
+      const sigma0 = rotr(A, 2) ^ rotr(A, 13) ^ rotr(A, 22);
+      const T2 = sigma0 + Maj(A, B, C) | 0;
+      H = G;
+      G = F;
+      F = E;
+      E = D + T1 | 0;
+      D = C;
+      C = B;
+      B = A;
+      A = T1 + T2 | 0;
+    }
+    A = A + this.A | 0;
+    B = B + this.B | 0;
+    C = C + this.C | 0;
+    D = D + this.D | 0;
+    E = E + this.E | 0;
+    F = F + this.F | 0;
+    G = G + this.G | 0;
+    H = H + this.H | 0;
+    this.set(A, B, C, D, E, F, G, H);
+  }
+  roundClean() {
+    clean(SHA256_W);
+  }
+  destroy() {
+    this.set(0, 0, 0, 0, 0, 0, 0, 0);
+    clean(this.buffer);
+  }
+};
+var sha256 = /* @__PURE__ */ createHasher(() => new SHA256());
+
+// node_modules/@noble/hashes/esm/sha256.js
+var sha2562 = sha256;
+
+// sync/encryption.ts
+var ENCRYPTED_PROTOCOL = "3";
+var ENCRYPTED_HEADER_PROPERTY = "tetherCrypt";
+var ENCRYPTED_MIME = "application/octet-stream";
+var ENCRYPTED_CHUNK_BYTES = 512 * 1024;
+var TAG_BYTES = 16;
+var HEADER_BYTES = 76;
+var MAGIC = new Uint8Array([84, 69, 84, 49]);
+var ITERATIONS = 6e5;
+var utf8 = (text) => new TextEncoder().encode(text);
+var buffer = (bytes) => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+var random = (n) => crypto.getRandomValues(new Uint8Array(n));
+var b64 = (bytes) => btoa(String.fromCharCode(...bytes));
+var unb64 = (value) => Uint8Array.from(atob(value), (c) => c.charCodeAt(0));
+var equal = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+var integrity = () => new Error("Encrypted file failed authentication. No file was replaced. Check the passphrase and Drive version.");
+function encryptionConfig(properties) {
+  if ((properties == null ? void 0 : properties.tetherSync) !== ENCRYPTED_PROTOCOL)
+    return;
+  const salt = properties.tetherSalt, verifier = properties.tetherVerify;
+  if (!salt || !verifier || !/^[a-f0-9]{32}$/.test(salt) || !/^[a-f0-9]{64}$/.test(verifier)) {
+    throw new Error("This encrypted vault has an invalid encryption configuration.");
+  }
+  return { salt, verifier };
+}
+function encryptionProperties(config) {
+  return { tetherSync: ENCRYPTED_PROTOCOL, tetherSalt: config.salt, tetherVerify: config.verifier };
+}
+function sameEncryption(a, b) {
+  return !!a && !!b && a.salt === b.salt && a.verifier === b.verifier;
+}
+function wireSize(size) {
+  const result = HEADER_BYTES + size + Math.ceil(size / ENCRYPTED_CHUNK_BYTES) * TAG_BYTES;
+  if (!Number.isSafeInteger(size) || size < 0 || !Number.isSafeInteger(result))
+    throw integrity();
+  return result;
+}
+function nonce(index) {
+  const iv = new Uint8Array(12);
+  new DataView(iv.buffer).setUint32(0, Math.floor(index / 4294967296));
+  new DataView(iv.buffer).setUint32(4, index >>> 0);
+  return iv;
+}
+function aad(fileId, index) {
+  return utf8("Tether/file/v1/" + fileId + "/" + index);
+}
+async function derive(passphrase, salt) {
+  var _a;
+  if (!((_a = globalThis.crypto) == null ? void 0 : _a.subtle))
+    throw new Error("This device does not support the required Web Crypto API.");
+  const bytes = utf8(passphrase);
+  try {
+    const raw = await crypto.subtle.importKey("raw", buffer(bytes), "PBKDF2", false, ["deriveBits"]);
+    const derived = new Uint8Array(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: buffer(salt), iterations: ITERATIONS }, raw, 256));
+    try {
+      const master = await crypto.subtle.importKey("raw", buffer(derived), "HKDF", false, ["deriveKey"]);
+      const verificationKey = await crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: buffer(salt), info: buffer(utf8("Tether/vault-verify/v1")) }, master, { name: "HMAC", hash: "SHA-256", length: 256 }, false, ["sign"]);
+      const verifier = bytesToHex(new Uint8Array(await crypto.subtle.sign("HMAC", verificationKey, buffer(utf8("Tether vault key")))));
+      return { master, verifier };
+    } finally {
+      derived.fill(0);
+    }
+  } finally {
+    bytes.fill(0);
+  }
+}
+var VaultCipher = class {
+  constructor(config, master) {
+    this.config = config;
+    this.master = master;
+  }
+  static async create(passphrase) {
+    if (passphrase.length < 12)
+      throw new Error("Choose a passphrase of at least 12 characters. A longer random-word passphrase is recommended.");
+    const salt = random(16);
+    const { master, verifier } = await derive(passphrase, salt);
+    return new VaultCipher({ salt: bytesToHex(salt), verifier }, master);
+  }
+  static async unlock(config, passphrase) {
+    if (!/^[a-f0-9]{32}$/.test(config.salt) || !/^[a-f0-9]{64}$/.test(config.verifier))
+      throw new Error("Invalid encrypted vault configuration.");
+    const { master, verifier } = await derive(passphrase, hexToBytes(config.salt));
+    if (verifier !== config.verifier)
+      throw new Error("That passphrase does not unlock this vault.");
+    return new VaultCipher(config, master);
+  }
+  fileKey(salt) {
+    return crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: buffer(salt), info: buffer(utf8("Tether/file-key/v1")) }, this.master, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  }
+  async encrypt(key, id, index, value) {
+    return new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: buffer(nonce(index)), additionalData: buffer(aad(id, index)), tagLength: 128 }, key, buffer(value)));
+  }
+  async decrypt(key, id, index, value) {
+    try {
+      return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: buffer(nonce(index)), additionalData: buffer(aad(id, index)), tagLength: 128 }, key, buffer(value)));
+    } catch (e) {
+      throw integrity();
+    }
+  }
+  async readHeader(id, value) {
+    let bytes;
+    try {
+      bytes = typeof value === "string" ? unb64(value) : value;
+    } catch (e) {
+      throw integrity();
+    }
+    if (bytes.length !== HEADER_BYTES || !equal(bytes.subarray(0, 4), MAGIC))
+      throw integrity();
+    const key = await this.fileKey(bytes.subarray(4, 20));
+    const decoded = await this.decrypt(key, id, 0, bytes.subarray(20));
+    if (decoded.length !== 40)
+      throw integrity();
+    const view = new DataView(decoded.buffer, decoded.byteOffset, decoded.byteLength);
+    const size = view.getUint32(0) * 4294967296 + view.getUint32(4);
+    return { bytes, key, size, checksum: bytesToHex(decoded.subarray(8)), wireSize: wireSize(size) };
+  }
+  async seal(id, content, checksum) {
+    if (!/^[a-f0-9]{64}$/.test(checksum))
+      throw new Error("Missing verified plaintext checksum.");
+    const plain = typeof content === "string" ? utf8(content) : content instanceof ArrayBuffer ? new Uint8Array(content) : content;
+    const size = plain.byteLength, total = wireSize(size);
+    const salt = random(16), key = await this.fileKey(salt);
+    const descriptor = new Uint8Array(40), view = new DataView(descriptor.buffer);
+    view.setUint32(0, Math.floor(size / 4294967296));
+    view.setUint32(4, size >>> 0);
+    descriptor.set(hexToBytes(checksum), 8);
+    const header = new Uint8Array(HEADER_BYTES);
+    header.set(MAGIC);
+    header.set(salt, 4);
+    header.set(await this.encrypt(key, id, 0, descriptor), 20);
+    const plainHash = sha2562.create(), cipherHash = sha2562.create();
+    let plainOffset = 0, wireOffset = 0, index = 1;
+    let pending = header, pendingOffset = 0;
+    const source = {
+      byteLength: total,
+      read: async (start, end) => {
+        if (start !== wireOffset || end <= start || end > total)
+          throw new Error("Encrypted upload must be read in order. Retry with a new session.");
+        const output = new Uint8Array(end - start);
+        let written = 0;
+        while (written < output.length) {
+          if (pendingOffset === pending.length) {
+            const next = Math.min(size, plainOffset + ENCRYPTED_CHUNK_BYTES);
+            if (next <= plainOffset)
+              throw integrity();
+            const part = plain instanceof Uint8Array ? plain.subarray(plainOffset, next) : new Uint8Array(await plain.read(plainOffset, next));
+            if (part.length !== next - plainOffset)
+              throw new Error("File changed while encrypting.");
+            plainHash.update(part);
+            pending = await this.encrypt(key, id, index++, part);
+            pendingOffset = 0;
+            plainOffset = next;
+          }
+          const count = Math.min(output.length - written, pending.length - pendingOffset);
+          output.set(pending.subarray(pendingOffset, pendingOffset + count), written);
+          written += count;
+          pendingOffset += count;
+        }
+        wireOffset = end;
+        if (end === total && (plainOffset !== size || bytesToHex(plainHash.digest()) !== checksum))
+          throw new Error("File changed while encrypting. Retry sync.");
+        cipherHash.update(output);
+        return output.buffer;
+      }
+    };
+    return { property: b64(header), source, size, wireChecksum: () => {
+      if (wireOffset !== total)
+        throw new Error("Encrypted upload incomplete.");
+      return bytesToHex(cipherHash.digest());
+    } };
+  }
+  async open(id, data) {
+    const bytes = new Uint8Array(data), header = await this.readHeader(id, bytes.subarray(0, HEADER_BYTES));
+    if (bytes.length !== header.wireSize)
+      throw integrity();
+    const output = new Uint8Array(header.size);
+    let offset = 0, position = HEADER_BYTES;
+    for (let index = 1; offset < header.size; index++) {
+      const length = Math.min(ENCRYPTED_CHUNK_BYTES, header.size - offset);
+      const part = await this.decrypt(header.key, id, index, bytes.subarray(position, position + length + TAG_BYTES));
+      output.set(part, offset);
+      offset += length;
+      position += length + TAG_BYTES;
+    }
+    if (bytesToHex(sha2562(output)) !== header.checksum)
+      throw integrity();
+    return output.buffer;
+  }
+  async openRange(id, header, start, end, read) {
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end >= header.size)
+      throw integrity();
+    const first = Math.floor(start / ENCRYPTED_CHUNK_BYTES), last = Math.floor(end / ENCRYPTED_CHUNK_BYTES);
+    const stride = ENCRYPTED_CHUNK_BYTES + TAG_BYTES;
+    const from = HEADER_BYTES + first * stride;
+    const to = Math.min(header.wireSize, HEADER_BYTES + (last + 1) * stride);
+    const bytes = new Uint8Array(await read(from, to - 1));
+    if (bytes.length !== to - from)
+      throw integrity();
+    const output = new Uint8Array(end - start + 1);
+    for (let i = first; i <= last; i++) {
+      const length = Math.min(ENCRYPTED_CHUNK_BYTES, header.size - i * ENCRYPTED_CHUNK_BYTES);
+      const offset = (i - first) * stride;
+      const part = await this.decrypt(header.key, id, i + 1, bytes.subarray(offset, offset + length + TAG_BYTES));
+      const partStart = i * ENCRYPTED_CHUNK_BYTES;
+      const lo = Math.max(start, partStart), hi = Math.min(end + 1, partStart + length);
+      output.set(part.subarray(lo - partStart, hi - partStart), lo - start);
+    }
+    return output.buffer;
+  }
+};
+
+// node_modules/@noble/hashes/esm/legacy.js
+var SHA1_IV = /* @__PURE__ */ Uint32Array.from([
+  1732584193,
+  4023233417,
+  2562383102,
+  271733878,
+  3285377520
+]);
+var p32 = /* @__PURE__ */ Math.pow(2, 32);
+var K = /* @__PURE__ */ Array.from({ length: 64 }, (_, i) => Math.floor(p32 * Math.abs(Math.sin(i + 1))));
+var MD5_IV = /* @__PURE__ */ SHA1_IV.slice(0, 4);
+var MD5_W = /* @__PURE__ */ new Uint32Array(16);
+var MD5 = class extends HashMD {
+  constructor() {
+    super(64, 16, 8, true);
+    this.A = MD5_IV[0] | 0;
+    this.B = MD5_IV[1] | 0;
+    this.C = MD5_IV[2] | 0;
+    this.D = MD5_IV[3] | 0;
+  }
+  get() {
+    const { A, B, C, D } = this;
+    return [A, B, C, D];
+  }
+  set(A, B, C, D) {
+    this.A = A | 0;
+    this.B = B | 0;
+    this.C = C | 0;
+    this.D = D | 0;
+  }
+  process(view, offset) {
+    for (let i = 0; i < 16; i++, offset += 4)
+      MD5_W[i] = view.getUint32(offset, true);
+    let { A, B, C, D } = this;
+    for (let i = 0; i < 64; i++) {
+      let F, g, s;
+      if (i < 16) {
+        F = Chi(B, C, D);
+        g = i;
+        s = [7, 12, 17, 22];
+      } else if (i < 32) {
+        F = Chi(D, B, C);
+        g = (5 * i + 1) % 16;
+        s = [5, 9, 14, 20];
+      } else if (i < 48) {
+        F = B ^ C ^ D;
+        g = (3 * i + 5) % 16;
+        s = [4, 11, 16, 23];
+      } else {
+        F = C ^ (B | ~D);
+        g = 7 * i % 16;
+        s = [6, 10, 15, 21];
+      }
+      F = F + A + K[i] + MD5_W[g];
+      A = D;
+      D = C;
+      C = B;
+      B = B + rotl(F, s[i % 4]);
+    }
+    A = A + this.A | 0;
+    B = B + this.B | 0;
+    C = C + this.C | 0;
+    D = D + this.D | 0;
+    this.set(A, B, C, D);
+  }
+  roundClean() {
+    clean(MD5_W);
+  }
+  destroy() {
+    this.set(0, 0, 0, 0);
+    clean(this.buffer);
+  }
+};
+var md5 = /* @__PURE__ */ createHasher(() => new MD5());
+
 // sync/gdrive.ts
+var HISTORY_DOWNLOAD_LIMIT = 8 * 1024 * 1024;
+var REVISION_FIELDS = "id,modifiedTime,keepForever,size,md5Checksum";
 var REQUEST_MIN_SPACING_MS = 35;
 var REQUEST_MAX_SPACING_MS = 250;
 var REQUEST_MAX_CONCURRENT = 3;
@@ -627,10 +1368,38 @@ function sleep(ms) {
 var GoogleDriveClient = class {
   constructor(accessToken, onTokenRefresh, refreshParams, folderIdReservations = /* @__PURE__ */ new Map()) {
     this.requestQueue = new RequestQueue();
+    this.decoded = /* @__PURE__ */ new WeakSet();
+    this.headers = /* @__PURE__ */ new Map();
     this.accessToken = accessToken;
     this.onTokenRefresh = onTokenRefresh;
     this.refreshParams = refreshParams;
     this.folderIdReservations = folderIdReservations;
+  }
+  async decodeVaultFile(file) {
+    var _a;
+    if (file.mimeType === "application/vnd.google-apps.folder" || this.decoded.has(file))
+      return file;
+    const property = (_a = file.properties) == null ? void 0 : _a[ENCRYPTED_HEADER_PROPERTY];
+    if (!this.vaultCipher) {
+      if (property)
+        throw new Error("Encrypted Drive file. Unlock its Tether vault before syncing.");
+      return file;
+    }
+    if (!property || file.mimeType !== ENCRYPTED_MIME)
+      throw new Error("Unexpected unencrypted file in an encrypted vault. Move it outside the vault before syncing.");
+    const header = await this.vaultCipher.readHeader(file.id, property);
+    if (!file.size || Number(file.size) !== header.wireSize)
+      throw new Error("Encrypted file metadata does not match its content length.");
+    const result = { ...file, size: String(header.size), sha256Checksum: header.checksum, md5Checksum: void 0 };
+    this.decoded.add(result);
+    this.headers.delete(file.id);
+    this.headers.set(file.id, header);
+    if (this.headers.size > 128)
+      this.headers.delete(this.headers.keys().next().value);
+    return result;
+  }
+  async decodeRevisionContent(fileId, bytes) {
+    return this.vaultCipher ? this.vaultCipher.open(fileId, bytes) : bytes;
   }
   get recentRateLimit() {
     return this.requestQueue.rateLimited;
@@ -877,14 +1646,75 @@ var GoogleDriveClient = class {
     return files;
   }
   async listFilesPage(folderId, pageToken) {
-    return this.listChildrenPage(folderId, false, pageToken);
+    const page = await this.listChildrenPage(folderId, false, pageToken);
+    const files = [];
+    for (let start = 0; start < page.files.length; start += 8) {
+      files.push(...await Promise.all(page.files.slice(start, start + 8).map((file) => this.decodeVaultFile(file))));
+    }
+    return { ...page, files };
   }
   async downloadFile(fileId) {
     const url = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
     const response = await this.request({ url, method: "GET" });
-    return response.arrayBuffer;
+    return this.decodeRevisionContent(fileId, response.arrayBuffer);
+  }
+  revisionUrl(fileId, revisionId) {
+    return "https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(fileId) + "/revisions" + (revisionId === void 0 ? "" : "/" + encodeURIComponent(revisionId));
+  }
+  async listRevisionsPage(fileId, pageToken) {
+    const params = new URLSearchParams({ fields: "nextPageToken,revisions(" + REVISION_FIELDS + ")", pageSize: "1000" });
+    if (pageToken)
+      params.set("pageToken", pageToken);
+    const response = await this.request({ url: this.revisionUrl(fileId) + "?" + params, method: "GET" });
+    const data = response.json;
+    if (!Array.isArray(data == null ? void 0 : data.revisions) || data.revisions.some((r) => !r || typeof r.id !== "string" || typeof r.modifiedTime !== "string")) {
+      throw new Error("Drive returned incomplete version history. Retry.");
+    }
+    return data;
+  }
+  async getRevision(fileId, revisionId) {
+    const response = await this.request({
+      url: this.revisionUrl(fileId, revisionId) + "?fields=" + REVISION_FIELDS,
+      method: "GET"
+    });
+    const data = response.json;
+    if ((data == null ? void 0 : data.id) !== revisionId)
+      throw new Error("Drive returned a different version than requested.");
+    return data;
+  }
+  async pinRevision(fileId, revisionId) {
+    var _a, _b;
+    const existing = await this.getRevision(fileId, revisionId);
+    if (existing.keepForever)
+      return;
+    const response = await this.request({
+      url: this.revisionUrl(fileId, revisionId) + "?fields=id,keepForever",
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ keepForever: true })
+    });
+    if (((_a = response.json) == null ? void 0 : _a.id) !== revisionId || !((_b = response.json) == null ? void 0 : _b.keepForever))
+      throw new Error("Drive could not keep this version.");
+  }
+  async downloadRevision(fileId, revisionId) {
+    const revision = await this.getRevision(fileId, revisionId);
+    const length = revision.size === void 0 ? NaN : Number(revision.size);
+    if (!revision.keepForever)
+      throw new Error("Keep this version before opening it.");
+    if (!Number.isSafeInteger(length) || length < 0 || length > HISTORY_DOWNLOAD_LIMIT || !revision.md5Checksum) {
+      throw new Error("This version is too large or has incomplete integrity information. Open Manage versions in Google Drive.");
+    }
+    const response = await this.request({ url: this.revisionUrl(fileId, revisionId) + "?alt=media", method: "GET" });
+    const bytes = response.arrayBuffer;
+    if (bytes.byteLength !== length || bytesToHex(md5(new Uint8Array(bytes))) !== revision.md5Checksum.toLowerCase()) {
+      throw new Error("Downloaded version failed integrity verification.");
+    }
+    return this.decodeRevisionContent(fileId, bytes);
   }
   async getFile(fileId) {
+    return this.decodeVaultFile(await this.getRawFile(fileId));
+  }
+  async getRawFile(fileId) {
     const params = new URLSearchParams({ fields: DRIVE_FILE_FIELDS });
     const response = await this.request({
       url: `https://www.googleapis.com/drive/v3/files/${fileId}?${params.toString()}`,
@@ -917,6 +1747,23 @@ var GoogleDriveClient = class {
     return response.json;
   }
   async downloadFileRange(fileId, start, end) {
+    if (this.vaultCipher) {
+      if (!this.headers.has(fileId))
+        await this.getFile(fileId);
+      const header = this.headers.get(fileId);
+      if (!header)
+        throw new Error("Encrypted file header unavailable.");
+      const content = await this.vaultCipher.openRange(fileId, header, start, end, async (lo, hi) => {
+        const response = await this.downloadRawRange(fileId, lo, hi);
+        if (response.status !== 206)
+          throw new Error("Drive did not honor the encrypted byte range.");
+        return response.content;
+      });
+      return { content, status: 206 };
+    }
+    return this.downloadRawRange(fileId, start, end);
+  }
+  async downloadRawRange(fileId, start, end) {
     const url = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
     const response = await this.request({
       url,
@@ -966,7 +1813,7 @@ var GoogleDriveClient = class {
       nextPageToken: response.json.nextPageToken
     };
   }
-  async createFolder(name, parentId, reservedId) {
+  async createFolder(name, parentId, reservedId, properties) {
     var _a;
     const reservationKey = JSON.stringify([parentId || "", name.toLowerCase()]);
     const reservation = reservedId ? Promise.resolve(reservedId) : this.reserveFolderId(reservationKey);
@@ -975,7 +1822,8 @@ var GoogleDriveClient = class {
       id,
       name,
       mimeType: "application/vnd.google-apps.folder",
-      parents: parentId ? [parentId] : []
+      parents: parentId ? [parentId] : [],
+      ...properties ? { properties } : {}
     };
     const params = new URLSearchParams({ fields: DRIVE_FILE_FIELDS });
     try {
@@ -1045,7 +1893,7 @@ var GoogleDriveClient = class {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(name ? { name } : {})
     });
-    return response.json;
+    return this.decodeVaultFile(response.json);
   }
   async renameFile(fileId, name) {
     const params = new URLSearchParams({ fields: DRIVE_FILE_FIELDS });
@@ -1055,17 +1903,30 @@ var GoogleDriveClient = class {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name })
     });
-    return response.json;
+    return this.decodeVaultFile(response.json);
   }
-  async uploadFile(name, folderId, content, mimeType = "text/markdown", onProgress, reservedId, checkpoint) {
-    const resumed = await this.resumeSavedUpload(checkpoint, content, mimeType, onProgress);
-    if (resumed)
-      return resumed;
+  async uploadFile(name, folderId, content, mimeType = "text/markdown", onProgress, reservedId, checkpoint, plaintextHash) {
+    var _a;
+    if (!this.vaultCipher) {
+      const resumed = await this.resumeSavedUpload(checkpoint, content, mimeType, onProgress);
+      if (resumed)
+        return resumed;
+    }
+    const id = reservedId != null ? reservedId : await this.generateFileId();
+    const sealed = this.vaultCipher ? await this.vaultCipher.seal(id, content, plaintextHash || "") : void 0;
+    if (sealed) {
+      content = sealed.source;
+      mimeType = ENCRYPTED_MIME;
+      checkpoint = void 0;
+      const callback = onProgress;
+      onProgress = (done, total) => callback == null ? void 0 : callback(Math.floor(done / total * sealed.size), sealed.size);
+    }
     const metadata = {
-      id: reservedId != null ? reservedId : await this.generateFileId(),
+      id,
       name,
       parents: [folderId],
-      mimeType
+      mimeType,
+      ...sealed ? { properties: { [ENCRYPTED_HEADER_PROPERTY]: sealed.property } } : {}
     };
     const contentLength = this.getContentLength(content);
     const fields = encodeURIComponent(DRIVE_FILE_FIELDS);
@@ -1085,9 +1946,21 @@ var GoogleDriveClient = class {
       throw new Error("Failed to get resumable upload URL");
     if (checkpoint)
       await checkpoint.save(this.validSessionUrl(uploadUrl));
-    return this.uploadResumableContent(uploadUrl, content, mimeType, onProgress, 0, checkpoint);
+    const result = await this.uploadResumableContent(uploadUrl, content, mimeType, onProgress, 0, checkpoint);
+    if (sealed && (((_a = result.properties) == null ? void 0 : _a[ENCRYPTED_HEADER_PROPERTY]) !== sealed.property || result.sha256Checksum !== sealed.wireChecksum()))
+      throw new Error("Drive did not confirm the encrypted upload.");
+    return this.decodeVaultFile(result);
   }
-  async updateFile(fileId, content, mimeType = "text/markdown", onProgress, baseRevision, checkpoint) {
+  async updateFile(fileId, content, mimeType = "text/markdown", onProgress, baseRevision, checkpoint, plaintextHash) {
+    var _a;
+    const sealed = this.vaultCipher ? await this.vaultCipher.seal(fileId, content, plaintextHash || "") : void 0;
+    if (sealed) {
+      content = sealed.source;
+      mimeType = ENCRYPTED_MIME;
+      checkpoint = void 0;
+      const callback = onProgress;
+      onProgress = (done, total) => callback == null ? void 0 : callback(Math.floor(done / total * sealed.size), sealed.size);
+    }
     const resumed = await this.resumeSavedUpload(checkpoint, content, mimeType, onProgress);
     if (resumed)
       return resumed;
@@ -1102,14 +1975,17 @@ var GoogleDriveClient = class {
         "X-Upload-Content-Type": mimeType,
         "X-Upload-Content-Length": String(contentLength)
       },
-      body: JSON.stringify(baseRevision ? { properties: { tetherBaseRevision: baseRevision } } : {})
+      body: JSON.stringify(baseRevision || sealed ? { properties: { ...baseRevision ? { tetherBaseRevision: baseRevision } : {}, ...sealed ? { [ENCRYPTED_HEADER_PROPERTY]: sealed.property } : {} } } : {})
     });
     const uploadUrl = initResponse.headers["location"] || initResponse.headers["Location"];
     if (!uploadUrl)
       throw new Error("Failed to get resumable update URL");
     if (checkpoint)
       await checkpoint.save(this.validSessionUrl(uploadUrl));
-    return this.uploadResumableContent(uploadUrl, content, mimeType, onProgress, 0, checkpoint);
+    const result = await this.uploadResumableContent(uploadUrl, content, mimeType, onProgress, 0, checkpoint);
+    if (sealed && (((_a = result.properties) == null ? void 0 : _a[ENCRYPTED_HEADER_PROPERTY]) !== sealed.property || result.sha256Checksum !== sealed.wireChecksum()))
+      throw new Error("Drive did not confirm the encrypted upload.");
+    return this.decodeVaultFile(result);
   }
   async preserveIntervening(fileId, base, head) {
     if (base === head)
@@ -1245,7 +2121,7 @@ var GoogleDriveClient = class {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(metadata)
     });
-    return response.json;
+    return this.decodeVaultFile(response.json);
   }
   async trashFile(fileId) {
     const url = `https://www.googleapis.com/drive/v3/files/${fileId}`;
@@ -1260,336 +2136,6 @@ var GoogleDriveClient = class {
 
 // sync/engine.ts
 var import_obsidian8 = require("obsidian");
-
-// node_modules/@noble/hashes/esm/utils.js
-function isBytes(a) {
-  return a instanceof Uint8Array || ArrayBuffer.isView(a) && a.constructor.name === "Uint8Array";
-}
-function abytes(b, ...lengths) {
-  if (!isBytes(b))
-    throw new Error("Uint8Array expected");
-  if (lengths.length > 0 && !lengths.includes(b.length))
-    throw new Error("Uint8Array expected of length " + lengths + ", got length=" + b.length);
-}
-function aexists(instance, checkFinished = true) {
-  if (instance.destroyed)
-    throw new Error("Hash instance has been destroyed");
-  if (checkFinished && instance.finished)
-    throw new Error("Hash#digest() has already been called");
-}
-function aoutput(out, instance) {
-  abytes(out);
-  const min = instance.outputLen;
-  if (out.length < min) {
-    throw new Error("digestInto() expects output buffer of length at least " + min);
-  }
-}
-function clean(...arrays) {
-  for (let i = 0; i < arrays.length; i++) {
-    arrays[i].fill(0);
-  }
-}
-function createView(arr) {
-  return new DataView(arr.buffer, arr.byteOffset, arr.byteLength);
-}
-function rotr(word, shift) {
-  return word << 32 - shift | word >>> shift;
-}
-var hasHexBuiltin = /* @__PURE__ */ (() => typeof Uint8Array.from([]).toHex === "function" && typeof Uint8Array.fromHex === "function")();
-var hexes = /* @__PURE__ */ Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
-function bytesToHex(bytes) {
-  abytes(bytes);
-  if (hasHexBuiltin)
-    return bytes.toHex();
-  let hex = "";
-  for (let i = 0; i < bytes.length; i++) {
-    hex += hexes[bytes[i]];
-  }
-  return hex;
-}
-function utf8ToBytes(str) {
-  if (typeof str !== "string")
-    throw new Error("string expected");
-  return new Uint8Array(new TextEncoder().encode(str));
-}
-function toBytes(data) {
-  if (typeof data === "string")
-    data = utf8ToBytes(data);
-  abytes(data);
-  return data;
-}
-var Hash = class {
-};
-function createHasher(hashCons) {
-  const hashC = (msg) => hashCons().update(toBytes(msg)).digest();
-  const tmp = hashCons();
-  hashC.outputLen = tmp.outputLen;
-  hashC.blockLen = tmp.blockLen;
-  hashC.create = () => hashCons();
-  return hashC;
-}
-
-// node_modules/@noble/hashes/esm/_md.js
-function setBigUint64(view, byteOffset, value, isLE) {
-  if (typeof view.setBigUint64 === "function")
-    return view.setBigUint64(byteOffset, value, isLE);
-  const _32n = BigInt(32);
-  const _u32_max = BigInt(4294967295);
-  const wh = Number(value >> _32n & _u32_max);
-  const wl = Number(value & _u32_max);
-  const h = isLE ? 4 : 0;
-  const l = isLE ? 0 : 4;
-  view.setUint32(byteOffset + h, wh, isLE);
-  view.setUint32(byteOffset + l, wl, isLE);
-}
-function Chi(a, b, c) {
-  return a & b ^ ~a & c;
-}
-function Maj(a, b, c) {
-  return a & b ^ a & c ^ b & c;
-}
-var HashMD = class extends Hash {
-  constructor(blockLen, outputLen, padOffset, isLE) {
-    super();
-    this.finished = false;
-    this.length = 0;
-    this.pos = 0;
-    this.destroyed = false;
-    this.blockLen = blockLen;
-    this.outputLen = outputLen;
-    this.padOffset = padOffset;
-    this.isLE = isLE;
-    this.buffer = new Uint8Array(blockLen);
-    this.view = createView(this.buffer);
-  }
-  update(data) {
-    aexists(this);
-    data = toBytes(data);
-    abytes(data);
-    const { view, buffer, blockLen } = this;
-    const len = data.length;
-    for (let pos = 0; pos < len; ) {
-      const take = Math.min(blockLen - this.pos, len - pos);
-      if (take === blockLen) {
-        const dataView = createView(data);
-        for (; blockLen <= len - pos; pos += blockLen)
-          this.process(dataView, pos);
-        continue;
-      }
-      buffer.set(data.subarray(pos, pos + take), this.pos);
-      this.pos += take;
-      pos += take;
-      if (this.pos === blockLen) {
-        this.process(view, 0);
-        this.pos = 0;
-      }
-    }
-    this.length += data.length;
-    this.roundClean();
-    return this;
-  }
-  digestInto(out) {
-    aexists(this);
-    aoutput(out, this);
-    this.finished = true;
-    const { buffer, view, blockLen, isLE } = this;
-    let { pos } = this;
-    buffer[pos++] = 128;
-    clean(this.buffer.subarray(pos));
-    if (this.padOffset > blockLen - pos) {
-      this.process(view, 0);
-      pos = 0;
-    }
-    for (let i = pos; i < blockLen; i++)
-      buffer[i] = 0;
-    setBigUint64(view, blockLen - 8, BigInt(this.length * 8), isLE);
-    this.process(view, 0);
-    const oview = createView(out);
-    const len = this.outputLen;
-    if (len % 4)
-      throw new Error("_sha2: outputLen should be aligned to 32bit");
-    const outLen = len / 4;
-    const state = this.get();
-    if (outLen > state.length)
-      throw new Error("_sha2: outputLen bigger than state");
-    for (let i = 0; i < outLen; i++)
-      oview.setUint32(4 * i, state[i], isLE);
-  }
-  digest() {
-    const { buffer, outputLen } = this;
-    this.digestInto(buffer);
-    const res = buffer.slice(0, outputLen);
-    this.destroy();
-    return res;
-  }
-  _cloneInto(to) {
-    to || (to = new this.constructor());
-    to.set(...this.get());
-    const { blockLen, buffer, length, finished, destroyed, pos } = this;
-    to.destroyed = destroyed;
-    to.finished = finished;
-    to.length = length;
-    to.pos = pos;
-    if (length % blockLen)
-      to.buffer.set(buffer);
-    return to;
-  }
-  clone() {
-    return this._cloneInto();
-  }
-};
-var SHA256_IV = /* @__PURE__ */ Uint32Array.from([
-  1779033703,
-  3144134277,
-  1013904242,
-  2773480762,
-  1359893119,
-  2600822924,
-  528734635,
-  1541459225
-]);
-
-// node_modules/@noble/hashes/esm/sha2.js
-var SHA256_K = /* @__PURE__ */ Uint32Array.from([
-  1116352408,
-  1899447441,
-  3049323471,
-  3921009573,
-  961987163,
-  1508970993,
-  2453635748,
-  2870763221,
-  3624381080,
-  310598401,
-  607225278,
-  1426881987,
-  1925078388,
-  2162078206,
-  2614888103,
-  3248222580,
-  3835390401,
-  4022224774,
-  264347078,
-  604807628,
-  770255983,
-  1249150122,
-  1555081692,
-  1996064986,
-  2554220882,
-  2821834349,
-  2952996808,
-  3210313671,
-  3336571891,
-  3584528711,
-  113926993,
-  338241895,
-  666307205,
-  773529912,
-  1294757372,
-  1396182291,
-  1695183700,
-  1986661051,
-  2177026350,
-  2456956037,
-  2730485921,
-  2820302411,
-  3259730800,
-  3345764771,
-  3516065817,
-  3600352804,
-  4094571909,
-  275423344,
-  430227734,
-  506948616,
-  659060556,
-  883997877,
-  958139571,
-  1322822218,
-  1537002063,
-  1747873779,
-  1955562222,
-  2024104815,
-  2227730452,
-  2361852424,
-  2428436474,
-  2756734187,
-  3204031479,
-  3329325298
-]);
-var SHA256_W = /* @__PURE__ */ new Uint32Array(64);
-var SHA256 = class extends HashMD {
-  constructor(outputLen = 32) {
-    super(64, outputLen, 8, false);
-    this.A = SHA256_IV[0] | 0;
-    this.B = SHA256_IV[1] | 0;
-    this.C = SHA256_IV[2] | 0;
-    this.D = SHA256_IV[3] | 0;
-    this.E = SHA256_IV[4] | 0;
-    this.F = SHA256_IV[5] | 0;
-    this.G = SHA256_IV[6] | 0;
-    this.H = SHA256_IV[7] | 0;
-  }
-  get() {
-    const { A, B, C, D, E, F, G, H } = this;
-    return [A, B, C, D, E, F, G, H];
-  }
-  set(A, B, C, D, E, F, G, H) {
-    this.A = A | 0;
-    this.B = B | 0;
-    this.C = C | 0;
-    this.D = D | 0;
-    this.E = E | 0;
-    this.F = F | 0;
-    this.G = G | 0;
-    this.H = H | 0;
-  }
-  process(view, offset) {
-    for (let i = 0; i < 16; i++, offset += 4)
-      SHA256_W[i] = view.getUint32(offset, false);
-    for (let i = 16; i < 64; i++) {
-      const W15 = SHA256_W[i - 15];
-      const W2 = SHA256_W[i - 2];
-      const s0 = rotr(W15, 7) ^ rotr(W15, 18) ^ W15 >>> 3;
-      const s1 = rotr(W2, 17) ^ rotr(W2, 19) ^ W2 >>> 10;
-      SHA256_W[i] = s1 + SHA256_W[i - 7] + s0 + SHA256_W[i - 16] | 0;
-    }
-    let { A, B, C, D, E, F, G, H } = this;
-    for (let i = 0; i < 64; i++) {
-      const sigma1 = rotr(E, 6) ^ rotr(E, 11) ^ rotr(E, 25);
-      const T1 = H + sigma1 + Chi(E, F, G) + SHA256_K[i] + SHA256_W[i] | 0;
-      const sigma0 = rotr(A, 2) ^ rotr(A, 13) ^ rotr(A, 22);
-      const T2 = sigma0 + Maj(A, B, C) | 0;
-      H = G;
-      G = F;
-      F = E;
-      E = D + T1 | 0;
-      D = C;
-      C = B;
-      B = A;
-      A = T1 + T2 | 0;
-    }
-    A = A + this.A | 0;
-    B = B + this.B | 0;
-    C = C + this.C | 0;
-    D = D + this.D | 0;
-    E = E + this.E | 0;
-    F = F + this.F | 0;
-    G = G + this.G | 0;
-    H = H + this.H | 0;
-    this.set(A, B, C, D, E, F, G, H);
-  }
-  roundClean() {
-    clean(SHA256_W);
-  }
-  destroy() {
-    this.set(0, 0, 0, 0, 0, 0, 0, 0);
-    clean(this.buffer);
-  }
-};
-var sha256 = /* @__PURE__ */ createHasher(() => new SHA256());
-
-// node_modules/@noble/hashes/esm/sha256.js
-var sha2562 = sha256;
 
 // sync/content.ts
 var LocalFileChangedError = class extends Error {
@@ -2007,8 +2553,8 @@ function reviewMerge(base, local, remote) {
       return text;
     });
     const has = [0, 1].map((side) => group.some((edit) => edit.side === side));
-    const equal = variants[0].length === variants[1].length && variants[0].every((line, i) => line === variants[1][i]);
-    if (has[0] && has[1] && !equal) {
+    const equal2 = variants[0].length === variants[1].length && variants[0].every((line, i) => line === variants[1][i]);
+    if (has[0] && has[1] && !equal2) {
       conflicts.push({ from: [start + offsets[0] + 1, start + offsets[1] + 1], lines: variants });
       if (!variants[0].length)
         append(output, variants[1]);
@@ -2409,15 +2955,16 @@ var SyncStatusView = class extends import_obsidian7.ItemView {
     this.render();
   }
   render() {
-    var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m, _n, _o, _p;
+    var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m, _n, _o, _p, _q;
     const container = this.containerEl.children[1];
     const wasExpanded = ((_a = container.querySelector(".tether-details")) == null ? void 0 : _a.open) || false;
     const plugin = this.plugin;
     const settings = plugin == null ? void 0 : plugin.settings;
     const busy = !!(plugin == null ? void 0 : plugin.isSyncing) && !["Synced", "Failed", "Conflict", "Pending", "Offline", "Session expired", "Stopped", "Auto sync stopped"].includes(this.stats.status);
     const linked = !!(settings == null ? void 0 : settings.folderId) && !!(settings == null ? void 0 : settings.accessToken);
-    const auto = linked && !(settings == null ? void 0 : settings.syncPaused) && (settings == null ? void 0 : settings.syncInterval) > 0;
-    const pending = new Set([...(_c = (_b = plugin == null ? void 0 : plugin.stateManager) == null ? void 0 : _b.pending.keys()) != null ? _c : []].filter((path) => !isHiddenSyncPath(path)));
+    const locked = !!((_b = plugin == null ? void 0 : plugin.encryptionLocked) == null ? void 0 : _b.call(plugin));
+    const auto = linked && !locked && !(settings == null ? void 0 : settings.syncPaused) && (settings == null ? void 0 : settings.syncInterval) > 0;
+    const pending = new Set([...(_d = (_c = plugin == null ? void 0 : plugin.stateManager) == null ? void 0 : _c.pending.keys()) != null ? _d : []].filter((path) => !isHiddenSyncPath(path)));
     const deferred = visibleDeferred(this.stats).filter((item) => !isHiddenSyncPath(item.path));
     const waiting = deferred.filter(isWaitingForClose);
     for (const item of deferred)
@@ -2427,13 +2974,13 @@ var SyncStatusView = class extends import_obsidian7.ItemView {
       return (_c2 = (_b2 = (_a2 = plugin == null ? void 0 : plugin.stateManager) == null ? void 0 : _a2.get(item.path)) == null ? void 0 : _b2.preserved) == null ? void 0 : _c2.length;
     });
     const choices = /* @__PURE__ */ new Set();
-    for (const [path, op] of (_e = (_d = plugin == null ? void 0 : plugin.stateManager) == null ? void 0 : _d.pending) != null ? _e : [])
+    for (const [path, op] of (_f = (_e = plugin == null ? void 0 : plugin.stateManager) == null ? void 0 : _e.pending) != null ? _f : [])
       if (op.review)
         choices.add(path);
     const conflicts = this.stats.conflicts.filter((item) => !isHiddenSyncPath(item.originalPath) && !choices.has(item.originalPath)).length + reviewed.length;
     const quietCheck = linked && isQuietCloudCheck(this.stats, pending.size);
     const syncing = busy && !quietCheck;
-    const hasTransfer = !!this.stats.transfer || !!((_f = this.stats.activeFiles) == null ? void 0 : _f.some((file) => !!file.transfer));
+    const hasTransfer = !!this.stats.transfer || !!((_g = this.stats.activeFiles) == null ? void 0 : _g.some((file) => !!file.transfer));
     const waitingPaths = new Set(waiting.map((item) => item.path));
     const pendingNotWaiting = [...pending].filter((path) => !waitingPaths.has(path)).length;
     const detailedProgress = syncing && showSyncProgress(this.stats, pendingNotWaiting) && (!waiting.length || !this.stats.automatic || this.stats.discovery || hasTransfer || pendingNotWaiting > 0);
@@ -2442,13 +2989,16 @@ var SyncStatusView = class extends import_obsidian7.ItemView {
     if (!linked) {
       title = "Connect Google Drive";
       description = "Finish setup in Tether settings to begin.";
+    } else if (locked) {
+      title = "Encrypted vault locked";
+      description = "Unlock to sync again. Your edits stay on this device.";
     } else if (waiting.length && !["Offline", "Failed", "Session expired"].includes(this.stats.status)) {
       title = waiting.length === 1 ? "Close a note to finish syncing" : `Close ${waiting.length} notes to finish syncing`;
       description = waiting.length === 1 ? `Close ${fileName(waiting[0].path)}'s tab, not Obsidian. ` : "Close the note tabs listed below, not Obsidian. ";
       description += auto ? "Tether will retry automatically." : "Select Sync now after closing.";
     } else if (syncing || routinePending) {
       title = this.stats.lastSync ? "Syncing changes" : "Syncing your vault";
-      description = ((_g = this.stats.discovery) == null ? void 0 : _g.phase) === "local" ? "Checking the files already on this device." : this.stats.discovery ? "Keep Obsidian open while Tether checks your Drive vault." : "Your changes are saved here and will sync while Obsidian is open.";
+      description = ((_h = this.stats.discovery) == null ? void 0 : _h.phase) === "local" ? "Checking the files already on this device." : this.stats.discovery ? "Keep Obsidian open while Tether checks your Drive vault." : "Your changes are saved here and will sync while Obsidian is open.";
     } else if (conflicts) {
       title = "Needs your review";
       description = "Some files have different versions. Your copies are kept safe.";
@@ -2468,12 +3018,13 @@ var SyncStatusView = class extends import_obsidian7.ItemView {
       title = "Automatic sync is off";
       description = "Turn it on in settings, or sync manually.";
     }
-    const statusClass = waiting.length ? "is-attention" : syncing || routinePending ? "is-syncing" : this.stats.failed ? "is-error" : conflicts || pending.size ? "is-attention" : (this.stats.status === "Synced" || quietCheck) && linked ? "is-synced" : "is-idle";
+    const statusClass = locked || waiting.length ? "is-attention" : syncing || routinePending ? "is-syncing" : this.stats.failed ? "is-error" : conflicts || pending.size ? "is-attention" : (this.stats.status === "Synced" || quietCheck) && linked ? "is-synced" : "is-idle";
     const idleSignature = !detailedProgress ? JSON.stringify([
       linked,
       auto,
+      locked,
       settings == null ? void 0 : settings.folderName,
-      (_i = (_h = plugin == null ? void 0 : plugin.stateManager) == null ? void 0 : _h.get("__VAULT_ROOT__")) == null ? void 0 : _i.remoteName,
+      (_j = (_i = plugin == null ? void 0 : plugin.stateManager) == null ? void 0 : _i.get("__VAULT_ROOT__")) == null ? void 0 : _j.remoteName,
       this.stats.failed,
       conflicts,
       [...choices],
@@ -2504,14 +3055,14 @@ var SyncStatusView = class extends import_obsidian7.ItemView {
     const header = container.createDiv({ cls: "tether-dashboard-heading" });
     header.createEl("h3", { text: "Tether" });
     if (linked)
-      header.createEl("span", { text: auto ? "Auto sync on" : "Auto sync off", cls: "tether-auto-pill" + (!auto ? " is-paused" : "") });
+      header.createEl("span", { text: locked ? "Vault locked" : auto ? "Auto sync on" : "Auto sync off", cls: "tether-auto-pill" + (!auto ? " is-paused" : "") });
     const status = container.createDiv({ cls: "tether-status-overview " + statusClass });
     const titleRow = status.createDiv({ cls: "tether-status-heading" });
     titleRow.createEl("h4", { text: title, cls: "tether-status-title" });
     status.createEl("p", { text: description, cls: "tether-muted tether-status-description" });
     if (linked) {
       const connection = container.createDiv({ cls: "tether-dashboard-card tether-connection-card" });
-      for (const [label, value] of [["Drive vault", ((_k = (_j = plugin == null ? void 0 : plugin.stateManager) == null ? void 0 : _j.get("__VAULT_ROOT__")) == null ? void 0 : _k.remoteName) || settings.folderName || "Not selected"], ["Last synced", this.stats.lastSync || "Not yet"]]) {
+      for (const [label, value] of [["Drive vault", ((_l = (_k = plugin == null ? void 0 : plugin.stateManager) == null ? void 0 : _k.get("__VAULT_ROOT__")) == null ? void 0 : _l.remoteName) || settings.folderName || "Not selected"], ["Last synced", this.stats.lastSync || "Not yet"]]) {
         const row = connection.createDiv({ cls: "tether-info-row" });
         row.createEl("span", { text: label, cls: "tether-info-label" });
         row.createEl("strong", { text: value, cls: label === "Last synced" ? "tether-last-sync" : "" });
@@ -2538,7 +3089,7 @@ var SyncStatusView = class extends import_obsidian7.ItemView {
       const bar = card.createEl("progress", { cls: "tether-progress", attr: { max: "100", "aria-label": "Vault progress" } });
       if (!discovery && this.stats.totalFiles)
         bar.value = progress;
-      const active = ((_l = this.stats.activeFiles) == null ? void 0 : _l.length) ? this.stats.activeFiles : this.stats.currentFile ? [{ path: this.stats.currentFile, transfer: ((_m = this.stats.transfer) == null ? void 0 : _m.path) === this.stats.currentFile ? this.stats.transfer : void 0 }] : [];
+      const active = ((_m = this.stats.activeFiles) == null ? void 0 : _m.length) ? this.stats.activeFiles : this.stats.currentFile ? [{ path: this.stats.currentFile, transfer: ((_n = this.stats.transfer) == null ? void 0 : _n.path) === this.stats.currentFile ? this.stats.transfer : void 0 }] : [];
       if (active.length) {
         const label = active.length + (active.length === 1 ? " file syncing" : " files syncing");
         const limit = this.stats.workerLimit;
@@ -2575,9 +3126,17 @@ var SyncStatusView = class extends import_obsidian7.ItemView {
       }
     }
     const actions = container.createDiv({ cls: "sync-action-row" });
-    const manual = actions.createEl("button", { text: "Sync now", cls: "mod-cta tether-manual-sync" });
+    const manual = actions.createEl("button", { text: locked ? "Unlock vault" : "Sync now", cls: "mod-cta tether-manual-sync" });
     manual.disabled = !linked;
-    manual.onClickEvent(() => plugin == null ? void 0 : plugin.manualSync());
+    manual.onClickEvent(async () => {
+      if (!locked)
+        return plugin == null ? void 0 : plugin.manualSync();
+      try {
+        await (plugin == null ? void 0 : plugin.unlockVault());
+      } catch (error) {
+        new import_obsidian7.Notice(error instanceof Error ? error.message : String(error));
+      }
+    });
     const review = actions.createEl("button", { text: conflicts ? `Review conflicts (${conflicts})` : "Conflicts" });
     review.onClickEvent(() => plugin == null ? void 0 : plugin.activateConflictView());
     const details = container.createEl("details", { cls: "tether-details" });
@@ -2595,7 +3154,7 @@ var SyncStatusView = class extends import_obsidian7.ItemView {
       }
     }
     for (const item of deferred.slice(0, 20)) {
-      if ((_p = (_o = (_n = plugin == null ? void 0 : plugin.stateManager) == null ? void 0 : _n.get(item.path)) == null ? void 0 : _o.preserved) == null ? void 0 : _p.length)
+      if ((_q = (_p = (_o = plugin == null ? void 0 : plugin.stateManager) == null ? void 0 : _o.get(item.path)) == null ? void 0 : _p.preserved) == null ? void 0 : _q.length)
         continue;
       const row = details.createDiv({ cls: "deferred-item" });
       row.createEl("b", { text: fileName(item.path), attr: { title: item.path } });
@@ -2857,6 +3416,150 @@ var SyncEngine = class {
       return;
     this.stateManager.set(path, { ...entry, preserved: void 0 });
     await this.stateManager.save();
+  }
+  async historyFile(path) {
+    var _a, _b, _c, _d, _e, _f;
+    if (!path || path.split("/").some((part) => !part || part === "." || part === ".." || /[\\:\x00-\x1f]/.test(part)) || this.isExcluded(path) || isHiddenSyncPath(path))
+      throw new Error("Version history is available for synced vault files.");
+    const state = this.stateManager;
+    const root = state.get(ROOT);
+    const entry = state.get(path);
+    if (!(root == null ? void 0 : root.driveId) || root.pendingCreate || !(entry == null ? void 0 : entry.driveId) || entry.folder || entry.deletedAt || entry.pendingCreate || this.selectedRootId && this.selectedRootId !== root.driveId || state.paths.get(entry.driveId) !== path) {
+      throw new Error("Sync this file before opening its history.");
+    }
+    const client = this.client;
+    const folderId = this.folderId;
+    const parent = folderId === "root" ? (await client.getFile("root")).id : folderId;
+    const liveRoot = await client.getFile(root.driveId);
+    if (this.encryption) {
+      if (!client.vaultCipher || !sameEncryption(this.encryption, client.vaultCipher.config) || !sameEncryption(this.encryption, encryptionConfig(liveRoot.properties)))
+        throw new Error("Unlock the correct encrypted vault before opening history.");
+    } else if (((_a = liveRoot.properties) == null ? void 0 : _a.tetherSync) === ENCRYPTED_PROTOCOL || root.protocol === ENCRYPTED_PROTOCOL) {
+      throw new Error("Unlock the encrypted vault before opening history.");
+    }
+    if (liveRoot.trashed || liveRoot.mimeType !== GOOGLE_FOLDER_MIME_TYPE || !((_b = liveRoot.parents) == null ? void 0 : _b.includes(parent))) {
+      throw new Error("The linked Drive vault moved. Check the connection, then sync.");
+    }
+    let parentId = root.driveId;
+    const parts = path.split("/");
+    let folderPath = "";
+    for (const part of parts.slice(0, -1)) {
+      folderPath = folderPath ? folderPath + "/" + part : part;
+      const item = state.get(folderPath);
+      if (!(item == null ? void 0 : item.folder) || item.deletedAt || item.pendingCreate)
+        throw new Error("The file moved. Sync before viewing history.");
+      const folder = await client.getFile(item.driveId);
+      if (folder.trashed || folder.mimeType !== GOOGLE_FOLDER_MIME_TYPE || folder.name !== part || !((_c = folder.parents) == null ? void 0 : _c.includes(parentId))) {
+        throw new Error("The Drive folder moved. Sync before viewing history.");
+      }
+      parentId = folder.id;
+    }
+    const file = await client.getFile(entry.driveId);
+    if (file.trashed || !file.headRevisionId || file.mimeType.startsWith("application/vnd.google-apps.") || file.name !== nameOf(path) || !((_d = file.parents) == null ? void 0 : _d.includes(parentId)) || this.client !== client || this.folderId !== folderId || ((_e = state.get(ROOT)) == null ? void 0 : _e.driveId) !== root.driveId || ((_f = state.get(path)) == null ? void 0 : _f.driveId) !== entry.driveId)
+      throw new Error("This file changed or moved. Sync before opening history.");
+    return { rootId: root.driveId, file };
+  }
+  async historyLocalHash(path) {
+    const stat = await this.safeStat(path);
+    if (!stat || stat.type !== "file" || stat.size > HISTORY_DOWNLOAD_LIMIT || !this.markdown(path))
+      return;
+    const bytes = await this.app.vault.adapter.readBinary(path);
+    if (bytes.byteLength !== stat.size || !this.sameLocalFile(stat, await this.safeStat(path)))
+      return;
+    const hash = digest(bytes);
+    if (this.isOpenFilePath(path) && !this.canApplyOpenReview(path, hash))
+      return;
+    return hash;
+  }
+  async historySnapshot(path) {
+    var _a;
+    const identity = await this.historyFile(path);
+    const agreed = this.stateManager.get(path);
+    const clean2 = ![...this.stateManager.pending.keys()].some((key) => key === path || path.startsWith(key + "/")) && !(agreed == null ? void 0 : agreed.upload) && !((_a = agreed == null ? void 0 : agreed.preserved) == null ? void 0 : _a.length) && !this.stats.conflicts.some((conflict) => conflict.originalPath === path) && (agreed == null ? void 0 : agreed.etag) && agreed.etag === identity.file.sha256Checksum && agreed.revision === identity.file.headRevisionId;
+    const localHash = clean2 ? await this.historyLocalHash(path) : void 0;
+    return { path, ...identity, localHash: localHash === (agreed == null ? void 0 : agreed.etag) ? localHash : void 0 };
+  }
+  async verifyHistorySnapshot(snapshot) {
+    const latest = await this.historyFile(snapshot.path);
+    if (latest.rootId !== snapshot.rootId || latest.file.id !== snapshot.file.id || latest.file.headRevisionId !== snapshot.file.headRevisionId || latest.file.sha256Checksum !== snapshot.file.sha256Checksum) {
+      throw new Error("A newer version is available. Refresh history before continuing.");
+    }
+    return latest.file;
+  }
+  async historyPage(snapshot, pageToken) {
+    await this.verifyHistorySnapshot(snapshot);
+    return this.client.listRevisionsPage(snapshot.file.id, pageToken);
+  }
+  async openHistoryVersion(snapshot, revision, keep) {
+    await this.verifyHistorySnapshot(snapshot);
+    if (revision.id === snapshot.file.headRevisionId)
+      throw new Error("This is the current version.");
+    const latest = await this.client.getRevision(snapshot.file.id, revision.id);
+    const size = latest.size === void 0 ? NaN : Number(latest.size);
+    if (!Number.isSafeInteger(size) || size < 0 || size > HISTORY_DOWNLOAD_LIMIT || !latest.md5Checksum) {
+      throw new Error("This version cannot be safely opened on this device. Use Manage versions in Google Drive.");
+    }
+    if (!latest.keepForever) {
+      if (!keep)
+        throw new Error("Choose Keep and preview to open this version.");
+      await this.client.pinRevision(snapshot.file.id, revision.id);
+    }
+    const bytes = await this.client.downloadRevision(snapshot.file.id, revision.id);
+    await this.verifyHistorySnapshot(snapshot);
+    return bytes;
+  }
+  async restoreHistoryVersion(snapshot, revision, asCopy) {
+    if (this.running)
+      throw new Error("Wait for sync to finish before restoring a version.");
+    const path = snapshot.path;
+    const bytes = await this.openHistoryVersion(snapshot, revision, false);
+    if (asCopy) {
+      const dot = path.lastIndexOf(".");
+      const stem = dot > path.lastIndexOf("/") + 1 ? path.slice(0, dot) : path;
+      const extension = dot > path.lastIndexOf("/") + 1 ? path.slice(dot) : "";
+      const stamp = new Date(revision.modifiedTime);
+      const label = Number.isFinite(stamp.getTime()) ? stamp.toISOString().slice(0, 10) : "version";
+      for (let i = 1; i <= 100; i++) {
+        const copy = stem + " (restored " + label + (i === 1 ? "" : " " + i) + ")" + extension;
+        if (await this.app.vault.adapter.exists(copy))
+          continue;
+        await this.verifyHistorySnapshot(snapshot);
+        await this.app.vault.createBinary(copy, bytes);
+        await this.queueChange(copy, { kind: "write" });
+        return copy;
+      }
+      throw new Error("Too many restored copies. Rename one and try again.");
+    }
+    if (!snapshot.localHash || !this.markdown(path) || typeof this.app.vault.process !== "function") {
+      throw new Error("Sync the current note first, or restore a separate copy.");
+    }
+    const before = await this.historySnapshot(path);
+    if (before.localHash !== snapshot.localHash || before.rootId !== snapshot.rootId || before.file.id !== snapshot.file.id || before.file.headRevisionId !== snapshot.file.headRevisionId || before.file.sha256Checksum !== snapshot.file.sha256Checksum) {
+      throw new Error("The current note changed since you opened history. Sync and review again.");
+    }
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    if (digest(new TextEncoder().encode(text).buffer) !== digest(bytes))
+      throw new Error("This version cannot be safely restored as text. Save a copy instead.");
+    await this.client.pinRevision(snapshot.file.id, snapshot.file.headRevisionId);
+    const latest = await this.historySnapshot(path);
+    if (latest.localHash !== snapshot.localHash || latest.file.headRevisionId !== snapshot.file.headRevisionId || latest.rootId !== snapshot.rootId || latest.file.id !== snapshot.file.id) {
+      throw new Error("The current note changed while preserving it. Refresh history before restoring.");
+    }
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (!(file instanceof import_obsidian8.TFile))
+      throw new Error("The note was moved or deleted.");
+    if (this.stateManager.pending.has(path))
+      throw new Error("A newer edit is queued. Sync and review again.");
+    await this.queueChange(path, { kind: "write" });
+    await this.verifyHistorySnapshot(snapshot);
+    await this.app.vault.process(file, (current) => {
+      const pending = this.stateManager.pending.get(path);
+      if (file.path !== path || (pending == null ? void 0 : pending.kind) !== "write" || pending.review || digest(new TextEncoder().encode(current).buffer) !== snapshot.localHash || this.isOpenFilePath(path) && !this.canApplyOpenReview(path, snapshot.localHash)) {
+        throw new Error("The note changed while restoring. Nothing was overwritten.");
+      }
+      return text;
+    });
+    return path;
   }
   async reconcile(options) {
     var _a, _b, _c, _d, _e, _f, _g;
@@ -3164,7 +3867,7 @@ var SyncEngine = class {
       seen.add(pageToken);
       const page = await this.client.listChangesPage(pageToken);
       for (const change of page.changes) {
-        const file = change.file;
+        let file = change.file;
         const tracked = paths == null ? void 0 : paths.has(change.fileId);
         if (change.fileId === root) {
           if (!file || file.trashed || change.removed)
@@ -3181,6 +3884,8 @@ var SyncEngine = class {
         const parent = (_b = file.parents) == null ? void 0 : _b[0];
         if (!tracked && parent !== root && (!parent || !(paths == null ? void 0 : paths.has(parent))))
           continue;
+        if (this.client.decodeVaultFile)
+          file = await this.client.decodeVaultFile(file);
         if (file.mimeType === GOOGLE_FOLDER_MIME_TYPE && !tracked && !file.trashed) {
           const folder = this.remotePath(parent === root ? "" : paths.get(parent), file.name);
           if (this.isExcluded(folder))
@@ -4186,7 +4891,7 @@ var SyncEngine = class {
     const base = (remote == null ? void 0 : remote.headRevisionId) || "";
     const key = { hash: local.checksum, base, size: local.stat.size, parent, name: nameOf(path) };
     const saved = (_c = state.get(path)) == null ? void 0 : _c.transfer;
-    const checkpoint = local.stat.size > 1024 * 1024 ? {
+    const checkpoint = !this.encryption && local.stat.size > 1024 * 1024 ? {
       url: saved && Object.entries(key).every(([k, v]) => saved[k] === v) ? saved.url : void 0,
       async save(url) {
         const entry = state.get(path);
@@ -4196,7 +4901,7 @@ var SyncEngine = class {
         await state.save();
       }
     } : void 0;
-    const result = remote ? await this.client.updateFile(id, local.content, mime, progress, remote.headRevisionId, checkpoint) : await this.client.uploadFile(nameOf(path), parent, local.content, mime, progress, id, checkpoint);
+    const result = remote ? await this.client.updateFile(id, local.content, mime, progress, remote.headRevisionId, checkpoint, local.checksum) : await this.client.uploadFile(nameOf(path), parent, local.content, mime, progress, id, checkpoint, local.checksum);
     if (result.id !== id || result.sha256Checksum !== local.checksum)
       throw new Error("Drive did not confirm the uploaded checksum.");
     if (remote && ((_d = state.get(path)) == null ? void 0 : _d.upload))
@@ -4726,6 +5431,9 @@ var SyncEngine = class {
     var _a, _b;
     const state = this.stateManager;
     const entry = state.get(ROOT);
+    const encrypted = this.encryption;
+    if (encrypted && (!this.client.vaultCipher || !sameEncryption(encrypted, this.client.vaultCipher.config)))
+      throw new Error("Unlock your encrypted vault in Tether settings.");
     let root;
     let created = false;
     const parent = this.folderId === "root" ? this.actualDriveRoot || (this.actualDriveRoot = (await this.client.getFile("root")).id) : this.folderId;
@@ -4735,7 +5443,7 @@ var SyncEngine = class {
       }
       root = await this.client.getFile(entry.driveId);
     } else if (this.selectedRootId) {
-      root = (selectedVault == null ? void 0 : selectedVault.id) === this.selectedRootId ? selectedVault : await this.client.getFile(this.selectedRootId);
+      root = !encrypted && (selectedVault == null ? void 0 : selectedVault.id) === this.selectedRootId ? selectedVault : await this.client.getFile(this.selectedRootId);
     } else {
       const folders = await this.client.listFolders(parent);
       const matches = folders.filter((folder) => folder.name.toLowerCase() === name.toLowerCase());
@@ -4746,7 +5454,7 @@ var SyncEngine = class {
       }
       root = (entry == null ? void 0 : entry.pendingCreate) ? matches.find((folder) => folder.id === entry.driveId) : matches[0];
       if (!root) {
-        root = await this.createFolder(ROOT, name, parent);
+        root = await this.createFolder(ROOT, name, parent, encrypted ? encryptionProperties(encrypted) : void 0);
         created = true;
       }
     }
@@ -4754,7 +5462,10 @@ var SyncEngine = class {
       throw new Error("The linked vault folder changed. Check your Drive folder and account.");
     }
     const protocol = (_b = root.properties) == null ? void 0 : _b.tetherSync;
-    if (protocol && protocol !== "2" || !protocol && (entry == null ? void 0 : entry.protocol)) {
+    if (encrypted && (protocol !== ENCRYPTED_PROTOCOL || !sameEncryption(encrypted, encryptionConfig(root.properties)))) {
+      throw new Error("This folder is not the expected encrypted vault. No sync changes were made.");
+    }
+    if (!encrypted && (protocol && protocol !== "2" || !protocol && (entry == null ? void 0 : entry.protocol))) {
       throw new Error("Incompatible Drive vault. Check the Tether version on all devices.");
     }
     if (!protocol) {
@@ -4764,7 +5475,7 @@ var SyncEngine = class {
       root = await this.client.patchFile(root.id, { properties: { tetherSync: "2" } });
     }
     if (!(entry == null ? void 0 : entry.protocol) || entry.pendingCreate) {
-      state.set(ROOT, { driveId: root.id, lastSyncedMtime: 0, remoteMtime: root.modifiedTime, etag: "", folder: true, protocol: "2", remoteName: root.name });
+      state.set(ROOT, { driveId: root.id, lastSyncedMtime: 0, remoteMtime: root.modifiedTime, etag: "", folder: true, protocol: encrypted ? ENCRYPTED_PROTOCOL : "2", remoteName: root.name });
       await state.save();
     } else if (entry.remoteName !== root.name) {
       state.set(ROOT, { ...entry, remoteName: root.name });
@@ -4772,7 +5483,7 @@ var SyncEngine = class {
     }
     return root.id;
   }
-  async createFolder(path, name, parent) {
+  async createFolder(path, name, parent, properties) {
     const state = this.stateManager;
     const previous = state.get(path);
     if (previous && !previous.pendingCreate && !previous.deletedAt)
@@ -4783,7 +5494,7 @@ var SyncEngine = class {
       state.set(path, { driveId: reserved, folder: true, etag: "", lastSyncedMtime: 0, remoteMtime: "", pendingCreate: true });
       await state.save();
     }
-    return this.client.createFolder(name, parent, reserved);
+    return this.client.createFolder(name, parent, reserved, properties);
   }
   async download(path, remoteFile, expectedLocal = null) {
     const parts = path.split("/");
@@ -5085,9 +5796,235 @@ var SyncEngine = class {
   }
 };
 
-// ui/folder-modal.ts
+// ui/history-modal.ts
 var import_obsidian9 = require("obsidian");
-var FolderSuggestModal = class extends import_obsidian9.Modal {
+var formatDate = (value) => {
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toLocaleString() : "Unknown date";
+};
+var formatSize = (value) => {
+  const size = value === void 0 ? NaN : Number(value);
+  if (!Number.isSafeInteger(size) || size < 0)
+    return "Unknown size";
+  return size < 1024 ? size + " B" : size < 1024 * 1024 ? (size / 1024).toFixed(1) + " KB" : (size / (1024 * 1024)).toFixed(1) + " MB";
+};
+var VersionHistoryModal = class extends import_obsidian9.Modal {
+  constructor(app, path, actions) {
+    super(app);
+    this.path = path;
+    this.actions = actions;
+    this.revisions = [];
+    this.loaded = false;
+    this.busy = false;
+    this.closed = false;
+    this.message = "";
+    this.success = "";
+  }
+  onOpen() {
+    this.closed = false;
+    this.contentEl.addClass("tether-history");
+    void this.refresh();
+  }
+  onClose() {
+    this.closed = true;
+    this.preview = void 0;
+    this.revisions = [];
+    this.snapshot = void 0;
+    this.selected = void 0;
+    this.contentEl.empty();
+  }
+  async task(work) {
+    if (this.busy || this.closed)
+      return;
+    this.busy = true;
+    this.message = "";
+    this.render();
+    try {
+      await work();
+    } catch (error) {
+      this.message = error instanceof Error ? error.message : String(error);
+    } finally {
+      this.busy = false;
+      if (!this.closed)
+        this.render();
+      else {
+        this.preview = void 0;
+        this.snapshot = void 0;
+        this.revisions = [];
+      }
+    }
+  }
+  refresh() {
+    return this.task(async () => {
+      this.selected = void 0;
+      this.preview = void 0;
+      this.loaded = false;
+      this.confirmation = void 0;
+      this.success = "";
+      this.revisions = [];
+      this.nextToken = void 0;
+      this.snapshot = await this.actions.snapshot();
+      if (!this.closed)
+        await this.readPage(this.snapshot);
+    });
+  }
+  async readPage(snapshot, token) {
+    const page = await this.actions.page(snapshot, token);
+    if (this.closed)
+      return;
+    const revisions = new Map(this.revisions.map((item) => [item.id, item]));
+    for (const item of page.revisions)
+      revisions.set(item.id, item);
+    this.revisions = [...revisions.values()].sort((a, b) => Number(b.id === snapshot.file.headRevisionId) - Number(a.id === snapshot.file.headRevisionId) || (Date.parse(b.modifiedTime) || 0) - (Date.parse(a.modifiedTime) || 0));
+    if (token && page.nextPageToken === token)
+      throw new Error("Drive returned an incomplete page. Refresh history.");
+    this.nextToken = page.nextPageToken;
+  }
+  choose(revision) {
+    this.selected = revision;
+    this.preview = void 0;
+    this.loaded = false;
+    this.confirmation = void 0;
+    this.message = "";
+    this.success = "";
+    this.render();
+  }
+  openVersion(keep) {
+    return this.task(async () => {
+      const snapshot = this.snapshot, revision = this.selected;
+      const bytes = await this.actions.open(snapshot, revision, keep);
+      if (this.closed)
+        return;
+      this.selected = { ...revision, keepForever: true };
+      this.revisions = this.revisions.map((item) => item.id === revision.id ? this.selected : item);
+      this.confirmation = void 0;
+      this.loaded = true;
+      if (/\.(md|txt|json|csv|css|xml|yaml|yml|canvas|base)$/i.test(this.path)) {
+        try {
+          const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+          const max = 128 * 1024;
+          this.preview = text.length > max ? text.slice(0, max) + "\n\n[Preview shortened. Save a copy to read the entire version.]" : text;
+        } catch (e) {
+          this.preview = void 0;
+        }
+      }
+    });
+  }
+  restore(asCopy) {
+    return this.task(async () => {
+      const path = await this.actions.restore(this.snapshot, this.selected, asCopy);
+      if (this.closed)
+        return;
+      this.success = "Saved " + path + ". Tether will sync the change.";
+      this.confirmation = void 0;
+      this.loaded = false;
+      this.selected = void 0;
+      this.preview = void 0;
+      this.snapshot = void 0;
+      this.revisions = [];
+    });
+  }
+  button(parent, text, action, primary = false) {
+    const button = parent.createEl("button", { text, cls: primary ? "mod-cta" : "" });
+    button.disabled = this.busy;
+    button.addEventListener("click", () => {
+      if (!this.busy)
+        void action();
+    });
+    return button;
+  }
+  render() {
+    if (this.closed)
+      return;
+    const el = this.contentEl;
+    el.empty();
+    el.createEl("h2", { text: "Version history" });
+    el.createEl("p", { cls: "tether-history-path", text: this.path });
+    const tools = el.createDiv({ cls: "tether-history-actions" });
+    this.button(tools, "Refresh", () => this.refresh());
+    if (this.message)
+      el.createEl("p", { cls: "tether-history-error", text: this.message });
+    if (this.success)
+      el.createEl("p", { cls: "tether-history-success", text: this.success });
+    if (this.busy)
+      el.createEl("p", { cls: "tether-history-muted", text: "Working\u2026" });
+    if (!this.snapshot)
+      return;
+    el.createEl("p", { cls: "tether-history-muted", text: "Versions are stored in your Google Drive. Unkept versions can expire after about 30 days or sooner. Keeping a version counts toward your Drive storage and its 200 kept versions per file." });
+    if (!this.selected) {
+      const list = el.createDiv({ cls: "tether-history-list" });
+      for (const revision2 of this.revisions) {
+        const current = revision2.id === this.snapshot.file.headRevisionId;
+        const row = list.createEl("button", { cls: "tether-history-row" });
+        row.disabled = this.busy || current;
+        row.createEl("strong", { text: formatDate(revision2.modifiedTime) });
+        row.createEl("span", { text: [current ? "Current version" : revision2.keepForever ? "Kept" : "Available", formatSize(revision2.size)].join(" \xB7 ") });
+        row.addEventListener("click", () => {
+          if (!this.busy && !current)
+            this.choose(revision2);
+        });
+      }
+      if (!this.revisions.length && !this.busy)
+        list.createEl("p", { text: "No versions returned by Drive." });
+      if (this.nextToken)
+        this.button(el, "Load more versions", () => this.task(() => this.readPage(this.snapshot, this.nextToken)));
+      return;
+    }
+    const revision = this.selected;
+    this.button(el, "Back to versions", () => {
+      this.selected = void 0;
+      this.loaded = false;
+      this.preview = void 0;
+      this.confirmation = void 0;
+      this.render();
+    });
+    el.createEl("h3", { text: formatDate(revision.modifiedTime) });
+    el.createEl("p", { cls: "tether-history-muted", text: formatSize(revision.size) + " on Drive \xB7 " + (revision.keepForever ? "Kept" : "Not kept") });
+    if (this.confirmation) {
+      const asCopy = this.confirmation === "copy";
+      const keep = this.confirmation === "keep";
+      const description = keep ? "Drive requires this revision to be kept permanently before it can be downloaded. It counts toward storage and cannot be unpinned; it can only be deleted manually." : asCopy ? "Create a separate file with the older content. The current file will not be replaced." : "Replace this note with the older content? The current Drive revision will first be kept permanently. If either copy changed during review, Tether will stop instead of overwriting it.";
+      el.createEl("p", { text: description });
+      const confirm = el.createDiv({ cls: "tether-history-actions" });
+      this.button(confirm, "Cancel", () => {
+        this.confirmation = void 0;
+        this.render();
+      });
+      this.button(confirm, keep ? "Keep and preview" : asCopy ? "Save copy" : "Restore version", () => keep ? this.openVersion(true) : this.restore(asCopy), true);
+      return;
+    }
+    const size = revision.size === void 0 ? NaN : Number(revision.size);
+    if (!Number.isSafeInteger(size) || size < 0 || size > HISTORY_DOWNLOAD_LIMIT) {
+      el.createEl("p", { text: "In-app version downloads are limited to 8 MB to keep your device responsive. Use Manage versions in Google Drive to inspect retention. Older large encrypted versions cannot yet be opened in Tether." });
+      return;
+    }
+    if (!this.loaded) {
+      this.button(el, revision.keepForever ? "Preview" : "Keep to preview", () => revision.keepForever ? this.openVersion(false) : (this.confirmation = "keep", this.render()), true);
+      return;
+    }
+    if (this.preview !== void 0)
+      el.createEl("pre", { cls: "tether-history-preview", text: this.preview || "(Empty file)" });
+    else
+      el.createEl("p", { text: "Version verified. A text preview is not available for this file type; save a separate copy to open it." });
+    const actions = el.createDiv({ cls: "tether-history-actions" });
+    this.button(actions, "Save a copy", () => {
+      this.confirmation = "copy";
+      this.render();
+    });
+    if (this.snapshot.localHash && this.preview !== void 0 && /\.md$/i.test(this.path)) {
+      this.button(actions, "Restore this version", () => {
+        this.confirmation = "restore";
+        this.render();
+      }, true);
+    } else if (/\.md$/i.test(this.path)) {
+      el.createEl("p", { cls: "tether-history-muted", text: "Sync the current note and refresh to enable safe replacement." });
+    }
+  }
+};
+
+// ui/folder-modal.ts
+var import_obsidian10 = require("obsidian");
+var FolderSuggestModal = class extends import_obsidian10.Modal {
   constructor(app, client, onSelect, mode = "new") {
     super(app);
     this.mode = mode;
@@ -5133,7 +6070,7 @@ var FolderSuggestModal = class extends import_obsidian9.Modal {
         await this.onSelect({ id: this.currentFolderId, name: this.currentFolderName, mimeType: "", modifiedTime: "" });
         this.close();
       } catch (error) {
-        new import_obsidian9.Notice(error instanceof Error ? error.message : String(error), 7e3);
+        new import_obsidian10.Notice(error instanceof Error ? error.message : String(error), 7e3);
         select.disabled = false;
         select.setText(this.mode === "existing" ? "Use this vault" : "Create vault here");
       } finally {
@@ -5168,7 +6105,7 @@ var FolderSuggestModal = class extends import_obsidian9.Modal {
         return;
       listEl.empty();
       if (this.mode === "new")
-        new import_obsidian9.Setting(listEl).setName("New folder").addButton((b) => b.setButtonText("Create").onClick(() => {
+        new import_obsidian10.Setting(listEl).setName("New folder").addButton((b) => b.setButtonText("Create").onClick(() => {
           new CreateFolderModal(this.app, this.client, folderId, () => {
             void this.render();
           }).open();
@@ -5179,10 +6116,10 @@ var FolderSuggestModal = class extends import_obsidian9.Modal {
         var _a2, _b;
         return Number(!!((_a2 = b.properties) == null ? void 0 : _a2.tetherSync)) - Number(!!((_b = a.properties) == null ? void 0 : _b.tetherSync)) || a.name.localeCompare(b.name);
       })) {
-        const row = new import_obsidian9.Setting(listEl).setName(folder.name);
+        const row = new import_obsidian10.Setting(listEl).setName(folder.name);
         rows.push({ name: folder.name.toLocaleLowerCase(), element: row.settingEl });
         if ((_a = folder.properties) == null ? void 0 : _a.tetherSync)
-          row.setDesc("Tether vault");
+          row.setDesc(folder.properties.tetherSync === "3" ? "Encrypted Tether vault" : "Tether vault");
         row.addButton((b) => b.setButtonText("Open").onClick(async () => {
           if (this.selecting)
             return;
@@ -5207,7 +6144,7 @@ var FolderSuggestModal = class extends import_obsidian9.Modal {
     const steps = this.getFolderFetchSteps(error);
     const list = parent.createEl("ol", { cls: "gdrive-folder-error-steps" });
     steps.forEach((step) => list.createEl("li", { text: step }));
-    new import_obsidian9.Setting(parent).setName("Try again").setDesc("If you changed OAuth settings or permissions, sign in to Tether again before retrying.").addButton((btn) => btn.setButtonText("Retry").setCta().onClick(() => this.render()));
+    new import_obsidian10.Setting(parent).setName("Try again").setDesc("If you changed OAuth settings or permissions, sign in to Tether again before retrying.").addButton((btn) => btn.setButtonText("Retry").setCta().onClick(() => this.render()));
   }
   getFolderFetchSteps(error) {
     if (error instanceof GoogleDriveApiError && error.status === 403) {
@@ -5232,7 +6169,7 @@ var FolderSuggestModal = class extends import_obsidian9.Modal {
     contentEl.empty();
   }
 };
-var CreateFolderModal = class extends import_obsidian9.Modal {
+var CreateFolderModal = class extends import_obsidian10.Modal {
   constructor(app, client, parentId, onCreated) {
     super(app);
     this.folderName = "";
@@ -5243,19 +6180,19 @@ var CreateFolderModal = class extends import_obsidian9.Modal {
   onOpen() {
     const { contentEl } = this;
     contentEl.createEl("h2", { text: "Create New Sub-Folder" });
-    new import_obsidian9.Setting(contentEl).setName("Folder Name").addText((text) => text.setPlaceholder("Enter folder name...").onChange((value) => this.folderName = value));
-    new import_obsidian9.Setting(contentEl).addButton((btn) => btn.setButtonText("Create").setCta().onClick(async () => {
+    new import_obsidian10.Setting(contentEl).setName("Folder Name").addText((text) => text.setPlaceholder("Enter folder name...").onChange((value) => this.folderName = value));
+    new import_obsidian10.Setting(contentEl).addButton((btn) => btn.setButtonText("Create").setCta().onClick(async () => {
       if (!this.folderName) {
-        new import_obsidian9.Notice("Please enter a folder name");
+        new import_obsidian10.Notice("Please enter a folder name");
         return;
       }
       try {
         const folder = await this.client.createFolder(this.folderName, this.parentId);
-        new import_obsidian9.Notice(`Folder "${this.folderName}" created`);
+        new import_obsidian10.Notice(`Folder "${this.folderName}" created`);
         this.onCreated(folder);
         this.close();
       } catch (error) {
-        new import_obsidian9.Notice("Failed to create folder: " + error.message);
+        new import_obsidian10.Notice("Failed to create folder: " + error.message);
       }
     }));
   }
@@ -5266,10 +6203,8 @@ var CreateFolderModal = class extends import_obsidian9.Modal {
 };
 
 // ui/setup-guide.ts
-var import_obsidian10 = require("obsidian");
-var PERSONAL_MODE_SETUP_URL = "https://console.cloud.google.com/auth/overview/personal";
-var TETHER_REDIRECT_URI = "https://llewellyn500.github.io/obsidian-tether/oauth/callback.html";
-var SetupGuideModal = class extends import_obsidian10.Modal {
+var import_obsidian11 = require("obsidian");
+var SetupGuideModal = class extends import_obsidian11.Modal {
   constructor(app) {
     super(app);
   }
@@ -5281,7 +6216,7 @@ var SetupGuideModal = class extends import_obsidian10.Modal {
     const guide = contentEl.createDiv({ cls: "setup-steps-scroll" });
     guide.setAttr("style", "max-height: 70vh; overflow-y: auto; padding-right: 10px; margin-bottom: 20px;");
     guide.createEl("p", {
-      text: "Use Personal mode to sync with your own Google account. Google skips app verification, the unverified-app warning, and the seven-day Testing token limit for this setup."
+      text: "First time only: create your personal OAuth client. Google Personal mode works with the account that created it, without the unverified-app warning or seven-day Testing token limit. Reuse these credentials on your own devices."
     });
     const steps = guide.createEl("ol");
     const createProject = steps.createEl("li");
@@ -5296,15 +6231,26 @@ var SetupGuideModal = class extends import_obsidian10.Modal {
     });
     const redirect = createClient.createEl("code", { text: TETHER_REDIRECT_URI });
     redirect.setAttr("style", "display: block; margin: 8px 0; padding: 8px; overflow-wrap: anywhere; user-select: all;");
+    createClient.createEl("button", { text: "Copy redirect URI" }).onClickEvent(async () => {
+      try {
+        await navigator.clipboard.writeText(TETHER_REDIRECT_URI);
+        new import_obsidian11.Notice("Redirect URI copied.");
+      } catch (e) {
+        new import_obsidian11.Notice("Select and copy the redirect URI above.");
+      }
+    });
+    steps.createEl("li", { text: "Create the client and select Download JSON before closing the dialog. Keep that file private." });
+    const enable = steps.createEl("li");
+    enable.createEl("a", { text: "Enable Google Drive API", href: DRIVE_API_SETUP_URL, cls: "external-link" });
+    enable.appendText(" in the SAME Google Cloud project.");
     const remainingSteps = [
-      "Create the client. Save the Client ID and Client Secret before closing the dialog.",
-      "In the same project, open APIs & Services \u2192 Library, search for Google Drive API, and select Enable.",
-      "Paste your credentials into Tether settings and select Continue.",
-      "Select Open Login Page, sign in with the same Google account, and grant the requested Drive permissions.",
-      "Copy the full URL from the callback page, paste it into Authorization URL, and select Verify Login.",
+      "Back in Tether, select Import JSON and choose the file you downloaded. Alternatively enter the Client ID and Client Secret yourself.",
+      "Select Sign in with Google and grant Drive access using the same Google account.",
+      "Select Open in Obsidian on the callback page. If your browser cannot open Obsidian, copy the full response URL and paste it into the Authorization URL field.",
       "Choose Create vault to create a new Drive folder, or Choose vault to use an existing Drive vault. The local vault name can differ."
     ];
     remainingSteps.forEach((text) => steps.createEl("li", { text }));
+    guide.createEl("p", { text: "On another device, reuse the credentials using Copy credentials and Paste credentials; sign in separately. Never transfer your complete plugin data file or Google sign-in tokens." });
     guide.createEl("h3", { text: "If you already have an External project" });
     guide.createEl("p", {
       text: "You can keep using your current project and billing setup. To remove the warning on that project, submit the Drive permissions in Google Auth Platform \u2192 Verification Center."
@@ -5320,37 +6266,80 @@ var SetupGuideModal = class extends import_obsidian10.Modal {
   }
 };
 
+// ui/encryption-modal.ts
+var import_obsidian12 = require("obsidian");
+function requestVaultPassphrase(app, creating) {
+  return new Promise((resolve, reject) => {
+    const modal = new import_obsidian12.Modal(app);
+    modal.contentEl.addClass("tether-encryption-modal");
+    let finished = false;
+    modal.contentEl.createEl("h3", { text: creating ? "Create encrypted vault" : "Unlock encrypted vault" });
+    modal.contentEl.createEl("p", { text: creating ? "Your file contents will be encrypted before reaching Drive. File names, folder names and approximate sizes remain visible. Your local vault stays readable." : "Enter the passphrase used when this vault was created. It unlocks sync for this Obsidian session, not the local files." });
+    if (creating)
+      modal.contentEl.createEl("p", { text: "Save this passphrase somewhere safe. Tether cannot recover it, and losing it means losing access to the encrypted Drive copies." });
+    const field = modal.contentEl.createEl("input", { attr: { type: "password", placeholder: "Passphrase", "aria-label": "Vault passphrase", autocomplete: creating ? "new-password" : "current-password" } });
+    const confirmation = creating ? modal.contentEl.createEl("input", { attr: { type: "password", placeholder: "Repeat passphrase", "aria-label": "Repeat vault passphrase", autocomplete: "new-password" } }) : void 0;
+    function submit() {
+      if (!field.value || creating && field.value.length < 12) {
+        new import_obsidian12.Notice("Use a passphrase of at least 12 characters.");
+        return;
+      }
+      if (creating && field.value !== (confirmation == null ? void 0 : confirmation.value)) {
+        new import_obsidian12.Notice("Passphrases do not match.");
+        return;
+      }
+      const passphrase = field.value;
+      field.value = "";
+      if (confirmation)
+        confirmation.value = "";
+      finished = true;
+      modal.close();
+      resolve(passphrase);
+    }
+    new import_obsidian12.Setting(modal.contentEl).addButton((b) => b.setButtonText("Cancel").onClick(() => modal.close())).addButton((b) => b.setButtonText(creating ? "Create encrypted vault" : "Unlock").setCta().onClick(submit));
+    modal.onClose = () => {
+      field.value = "";
+      if (confirmation)
+        confirmation.value = "";
+      if (!finished)
+        reject(new Error("Encrypted vault setup cancelled."));
+    };
+    modal.open();
+    field.focus();
+  });
+}
+
 // ui/vault-settings.ts
-var import_obsidian11 = require("obsidian");
+var import_obsidian13 = require("obsidian");
 function renderVaultSettings(section, state, choose, openDrive) {
   section.empty();
   section.createEl("h3", { text: "Your vault" });
   if (state.selected && state.syncing) {
-    const row = new import_obsidian11.Setting(section).setName(state.name || "Syncing your vault").setDesc("Sync in progress. Open the Tether sidebar to see the progress.");
+    const row = new import_obsidian13.Setting(section).setName(state.name || "Syncing your vault").setDesc("Sync in progress. Open the Tether sidebar to see the progress.");
     if (state.linked && state.driveId)
       row.addButton((button) => button.setButtonText("Open in Drive").onClick(() => {
         openDrive(state.driveId);
       }));
   } else if (state.linked && state.driveId) {
-    new import_obsidian11.Setting(section).setName(state.name || "Connected vault").setDesc(state.failed ? "The last sync needs attention. Open the Tether sidebar for details." : "Connected to Google Drive. This device can have a different vault name.").addButton((button) => button.setButtonText("Open in Drive").onClick(() => {
+    new import_obsidian13.Setting(section).setName(state.name || "Connected vault").setDesc(state.failed ? "The last sync needs attention. Open the Tether sidebar for details." : "Connected to Google Drive. This device can have a different vault name.").addButton((button) => button.setButtonText("Open in Drive").onClick(() => {
       openDrive(state.driveId);
     }));
     section.createEl("p", { text: "To link a different Drive vault, open a new empty Obsidian vault and set up Tether there.", cls: "tether-muted tether-vault-note" });
   } else {
     if (state.selected && state.failed) {
-      new import_obsidian11.Setting(section).setName("Vault sync needs attention").setDesc("Open the Tether sidebar for details, or use Sync now below to retry.");
+      new import_obsidian13.Setting(section).setName("Vault sync needs attention").setDesc("Open the Tether sidebar for details, or use Sync now below to retry.");
     }
-    new import_obsidian11.Setting(section).setName("Start a new vault").setDesc("Create a new folder in Google Drive using this vault's name.").addButton((button) => button.setButtonText("Create vault").onClick(() => {
+    new import_obsidian13.Setting(section).setName("Start a new vault").setDesc("Create a new folder in Google Drive using this vault's name.").addButton((button) => button.setButtonText("Create vault").onClick(() => {
       choose("new");
     }));
-    new import_obsidian11.Setting(section).setName("Use an existing vault").setDesc("Choose a vault folder in Drive and download it into this device. Its local name can be different.").addButton((button) => button.setButtonText("Choose vault").setCta().onClick(() => {
+    new import_obsidian13.Setting(section).setName("Use an existing vault").setDesc("Choose a vault folder in Drive and download it into this device. Its local name can be different.").addButton((button) => button.setButtonText("Choose vault").setCta().onClick(() => {
       choose("existing");
     }));
   }
 }
 
 // sync/handwriting-layout.ts
-var import_obsidian12 = require("obsidian");
+var import_obsidian14 = require("obsidian");
 function handwritingLayout(data) {
   var _a, _b;
   const page = data;
@@ -5413,7 +6402,7 @@ var HandwritingLayoutSupport = class {
       const live = /* @__PURE__ */ new Set();
       for (const leaf of app.workspace.getLeavesOfType("markdown")) {
         const view = leaf.view;
-        if (!(view instanceof import_obsidian12.MarkdownView))
+        if (!(view instanceof import_obsidian14.MarkdownView))
           continue;
         const file = view.file;
         if (!file)
@@ -5427,11 +6416,11 @@ var HandwritingLayoutSupport = class {
         }
         let layout = null;
         try {
-          const settings = JSON.parse(await app.vault.adapter.read((0, import_obsidian12.normalizePath)(`${app.vault.configDir || ".obsidian"}/plugins/handwriting/data.json`)).catch(() => "{}"));
+          const settings = JSON.parse(await app.vault.adapter.read((0, import_obsidian14.normalizePath)(`${app.vault.configDir || ".obsidian"}/plugins/handwriting/data.json`)).catch(() => "{}"));
           const folder = typeof settings.inkFolder === "string" ? settings.inkFolder : ".handwriting";
           if (folder.split(/[\\/]/).includes("..") || folder.startsWith("/") || folder.includes(":"))
             continue;
-          const path = (0, import_obsidian12.normalizePath)(`${folder}/${pageId}.json`);
+          const path = (0, import_obsidian14.normalizePath)(`${folder}/${pageId}.json`);
           const stat = await app.vault.adapter.stat(path);
           if (!stat)
             continue;
@@ -5509,6 +6498,7 @@ var DEFAULT_SETTINGS = {
   clientSecret: "",
   codeVerifier: "",
   authState: "",
+  authStartedAt: 0,
   userEmail: "",
   folderId: "",
   folderName: "",
@@ -5521,7 +6511,7 @@ var DEFAULT_SETTINGS = {
   initialPullComplete: false,
   lastPluginVersion: ""
 };
-var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
+var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
   constructor() {
     super(...arguments);
     this.isSyncing = false;
@@ -5533,6 +6523,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
     this.idlePolls = 0;
     this.lastActivityAt = Date.now();
     this.disposed = false;
+    this.loginBusy = false;
     this.folderIdReservations = /* @__PURE__ */ new Map();
   }
   async onload() {
@@ -5560,7 +6551,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
       if ((_a = this.syncEngine) == null ? void 0 : _a.shouldScheduleLocalChange(path, stat))
         enqueue(path, "write", false);
     }).start();
-    const markLocalChange = (file, kind, from) => enqueue(file.path, kind, !(file instanceof import_obsidian13.TFile), from);
+    const markLocalChange = (file, kind, from) => enqueue(file.path, kind, !(file instanceof import_obsidian15.TFile), from);
     this.app.workspace.onLayoutReady(() => {
       if (this.disposed)
         return;
@@ -5612,6 +6603,23 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
     this.addRibbonIcon("cloud", "Tether sync status", () => this.activateView()).addClass("gdrive-sync-ribbon-icon");
     this.addCommand({ id: "sync-google-drive", name: "Sync now", callback: () => this.manualSync() });
     this.addCommand({ id: "open-tether-conflicts", name: "Review conflicts", callback: () => this.activateConflictView() });
+    this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
+      if (!(file instanceof import_obsidian15.TFile) || !this.settings.folderId)
+        return;
+      menu.addItem((item) => item.setTitle("Tether: Version history").setIcon("history").onClick(() => this.openVersionHistory(file.path)));
+    }));
+    this.addCommand({
+      id: "tether-version-history",
+      name: "Version history",
+      checkCallback: (checking) => {
+        const file = this.app.workspace.getActiveFile();
+        if (!file || !this.settings.folderId)
+          return false;
+        if (!checking)
+          void this.openVersionHistory(file.path);
+        return true;
+      }
+    });
     this.addCommand({
       id: "open-gdrive-sync-status",
       name: "Open Sync Status Sidebar",
@@ -5619,6 +6627,14 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
     });
     this.settingTab = new GoogleDriveSyncSettingTab(this.app, this);
     this.addSettingTab(this.settingTab);
+    this.registerObsidianProtocolHandler("tether-oauth", async (params) => {
+      const response = new URLSearchParams();
+      for (const key of ["code", "state", "error"]) {
+        if (typeof params[key] === "string")
+          response.set(key, params[key]);
+      }
+      await this.finalizeLogin(response);
+    });
     if (shouldScheduleStartupPull) {
       this.scheduleStartupPullSync();
     } else {
@@ -5643,7 +6659,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
   async activateConflictView() {
     var _a, _b, _c;
     const workspace = this.app.workspace;
-    if (import_obsidian13.Platform.isMobileApp)
+    if (import_obsidian15.Platform.isMobileApp)
       workspace.rightSplit.collapse();
     let leaf = workspace.getLeavesOfType(VIEW_TYPE_CONFLICTS)[0];
     if (!leaf) {
@@ -5681,16 +6697,17 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
       clientId: this.settings.clientId,
       clientSecret: this.settings.clientSecret
     }, this.folderIdReservations);
+    this.client.vaultCipher = this.vaultCipher;
   }
   setupSyncEngine() {
     if (!this.settings.folderId)
       return;
     if (!this.syncEngine) {
       this.syncEngine = new SyncEngine(this.app, this.client, this.stateManager, this.settings.folderId, this.statusBarItem, (message) => new Promise((resolve) => {
-        const modal = new import_obsidian13.Modal(this.app);
+        const modal = new import_obsidian15.Modal(this.app);
         modal.contentEl.createEl("h3", { text: "Review sync" });
         modal.contentEl.createEl("p", { text: message });
-        new import_obsidian13.Setting(modal.contentEl).addButton((b) => b.setButtonText("Cancel").onClick(() => modal.close())).addButton((b) => b.setButtonText("Continue").setWarning().onClick(() => {
+        new import_obsidian15.Setting(modal.contentEl).addButton((b) => b.setButtonText("Cancel").onClick(() => modal.close())).addButton((b) => b.setButtonText("Continue").setWarning().onClick(() => {
           resolve(true);
           modal.close();
         }));
@@ -5703,17 +6720,51 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
     }
     this.syncEngine.selectedRootId = this.settings.vaultRootId;
     this.syncEngine.createNewVault = this.settings.vaultMode === "new";
+    this.syncEngine.encryption = this.settings.encryption;
+    if (this.encryptionLocked())
+      this.syncEngine.updateStatus("Vault locked", void 0, true);
+  }
+  encryptionLocked() {
+    var _a, _b;
+    return (!!this.settings.encryption || ((_b = (_a = this.stateManager) == null ? void 0 : _a.get(ROOT)) == null ? void 0 : _b.protocol) === ENCRYPTED_PROTOCOL) && !this.vaultCipher;
+  }
+  async unlockVault() {
+    if (this.isSyncing || this.activeSync)
+      throw new Error("Wait for the current sync to finish.");
+    const config = this.settings.encryption;
+    if (!config)
+      throw new Error("Encryption settings are missing. Reconnect this encrypted vault on a fresh local vault.");
+    const key = await VaultCipher.unlock(config, await requestVaultPassphrase(this.app, false));
+    if (this.isSyncing || this.activeSync || this.settings.encryption !== config)
+      throw new Error("Vault settings changed. Try again.");
+    this.vaultCipher = key;
+    this.initializeClient();
+    this.setupSyncEngine();
+    this.syncEngine.updateStatus("Idle", void 0, true);
+    this.refreshStatusViews();
+    this.wakeSync();
+  }
+  lockVault() {
+    if (this.isSyncing || this.activeSync)
+      throw new Error("Wait for the current sync to finish.");
+    this.clearAutomaticSyncTimers();
+    this.vaultCipher = void 0;
+    if (this.client)
+      this.client.vaultCipher = void 0;
+    this.initializeClient();
+    this.setupSyncEngine();
+    this.refreshStatusViews();
   }
   async saveSettings() {
     var _a, _b, _c;
     const hadStartupPullPending = this.startupPullTimeoutId !== null;
     const old = await this.loadData();
-    const folderChanged = !!this.settings.folderId && (this.settings.folderId !== (old == null ? void 0 : old.folderId) || this.settings.vaultRootId !== ((old == null ? void 0 : old.vaultRootId) || "") || this.settings.vaultMode !== ((old == null ? void 0 : old.vaultMode) || "legacy"));
+    const folderChanged = !!this.settings.folderId && (this.settings.folderId !== (old == null ? void 0 : old.folderId) || this.settings.vaultRootId !== ((old == null ? void 0 : old.vaultRootId) || "") || this.settings.vaultMode !== ((old == null ? void 0 : old.vaultMode) || "legacy") || JSON.stringify(this.settings.encryption) !== JSON.stringify(old == null ? void 0 : old.encryption));
     if (folderChanged) {
       this.settings.initialPullComplete = false;
     }
     if (folderChanged) {
-      new import_obsidian13.Notice("Sync folder changed. Resetting local sync state...");
+      new import_obsidian15.Notice("Sync folder changed. Resetting local sync state...");
       const statePath = (_c = (_b = (_a = this.stateManager) == null ? void 0 : _a.getStatePath) == null ? void 0 : _b.call(_a)) != null ? _c : `${this.app.vault.configDir || ".obsidian"}/gdrive-sync.json`;
       if (this.stateManager) {
         await this.stateManager.archiveConnection();
@@ -5733,8 +6784,8 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
     const shouldKeepStartupPullPending = hadStartupPullPending && (this.settings.syncOnStartup || this.settings.lastPluginVersion !== this.manifest.version);
     this.refreshAutomaticSyncTimers(shouldKeepStartupPullPending);
   }
-  async selectVault(folder, mode) {
-    var _a, _b;
+  async selectVault(folder, mode, encryptedNew = false) {
+    var _a, _b, _c;
     if (this.isSyncing)
       throw new Error("Wait for the current sync to finish.");
     if (this.settings.folderId && this.stateManager.pending.size)
@@ -5744,10 +6795,12 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
       throw new Error("Choose an available Drive folder.");
     if (mode === "existing" && !((_a = selected.parents) == null ? void 0 : _a.length))
       throw new Error("Choose the folder containing the vault, not My Drive itself.");
-    if (mode === "existing" && ((_b = selected.properties) == null ? void 0 : _b.tetherSync) && selected.properties.tetherSync !== "2") {
+    if (mode === "existing" && ((_b = selected.properties) == null ? void 0 : _b.tetherSync) && selected.properties.tetherSync !== "2" && selected.properties.tetherSync !== ENCRYPTED_PROTOCOL) {
       throw new Error("This vault uses an incompatible Tether version.");
     }
     if (mode === "new") {
+      if ((_c = selected.properties) == null ? void 0 : _c.tetherSync)
+        throw new Error("Choose a parent folder, not a linked vault.");
       const children = await this.client.listFolders(selected.id);
       if (children.some((item) => item.name.toLowerCase() === this.app.vault.getName().toLowerCase())) {
         throw new Error("A vault with this name already exists here. Choose Use existing vault instead.");
@@ -5762,8 +6815,15 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
     }
     if (currentRoot && mode === "existing" && currentRoot === selected.id)
       return;
+    const config = mode === "existing" ? encryptionConfig(selected.properties) : void 0;
+    const cipher = config ? await VaultCipher.unlock(config, await requestVaultPassphrase(this.app, false)) : mode === "new" && encryptedNew ? await VaultCipher.create(await requestVaultPassphrase(this.app, true)) : void 0;
+    if (this.isSyncing || this.activeSync || this.settings.folderId && this.stateManager.pending.size)
+      throw new Error("Sync or edits started during selection. Try again after saving.");
     this.clearAutomaticSyncTimers();
     const previousSettings = { ...this.settings };
+    const previousCipher = this.vaultCipher;
+    this.vaultCipher = cipher;
+    this.settings.encryption = cipher == null ? void 0 : cipher.config;
     this.settings.folderId = mode === "existing" ? selected.parents[0] : selected.id;
     this.settings.folderName = selected.name;
     this.settings.vaultRootId = mode === "existing" ? selected.id : "";
@@ -5776,6 +6836,9 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
       await this.saveSettings();
     } catch (error) {
       this.settings = previousSettings;
+      this.vaultCipher = previousCipher;
+      this.initializeClient();
+      this.setupSyncEngine();
       throw error;
     }
     void this.initialSync(mode === "existing" ? selected : void 0);
@@ -5798,7 +6861,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
   async ensureValidSession(showNotice = true) {
     if (!this.settings.accessToken) {
       if (showNotice) {
-        new import_obsidian13.Notice("Please log in to Google Drive first in settings.");
+        new import_obsidian15.Notice("Please log in to Google Drive first in settings.");
       }
       return false;
     }
@@ -5821,7 +6884,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
       } else {
         console.error("Session refresh failed", error);
         if (showNotice) {
-          new import_obsidian13.Notice("Could not refresh Google session: " + (error instanceof Error ? error.message : String(error)));
+          new import_obsidian15.Notice("Could not refresh Google session: " + (error instanceof Error ? error.message : String(error)));
         }
       }
       return false;
@@ -5833,6 +6896,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
     this.settings.refreshToken = "";
     this.settings.codeVerifier = "";
     this.settings.authState = "";
+    this.settings.authStartedAt = 0;
     this.settings.userEmail = "";
     await this.saveSettings();
     if (this.syncEngine) {
@@ -5843,7 +6907,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
       }, true);
     }
     if (showNotice) {
-      new import_obsidian13.Notice("Google session expired. Please log in again in Tether settings.");
+      new import_obsidian15.Notice("Google session expired. Please log in again in Tether settings.");
     }
   }
   async manualSync(options = {}) {
@@ -5870,7 +6934,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
       this.syncEngine.updateStatus("Auto sync stopped", { currentFile: "" }, true);
     }
     this.refreshStatusViews();
-    new import_obsidian13.Notice(wasSyncing ? "Tether auto sync stopped. Current sync is stopping..." : "Tether auto sync stopped.");
+    new import_obsidian15.Notice(wasSyncing ? "Tether auto sync stopped. Current sync is stopping..." : "Tether auto sync stopped.");
   }
   async resumeAutomaticSync() {
     this.settings.syncPaused = false;
@@ -5880,12 +6944,12 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
     }
     await this.backgroundSync();
     this.refreshStatusViews();
-    new import_obsidian13.Notice("Tether auto sync resumed.");
+    new import_obsidian15.Notice("Tether auto sync resumed.");
   }
   runSync(mode, options = {}) {
     if (this.activeSync || this.isSyncing) {
       if (!options.silent)
-        new import_obsidian13.Notice("Tether is already checking or syncing your changes.");
+        new import_obsidian15.Notice("Tether is already checking or syncing your changes.");
       return Promise.resolve(false);
     }
     const pass = this.runSyncPass(mode, options).finally(() => {
@@ -5894,6 +6958,65 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
     });
     this.activeSync = pass;
     return pass;
+  }
+  async openVersionHistory(path) {
+    if (this.encryptionLocked()) {
+      new import_obsidian15.Notice("Unlock your encrypted vault in Tether settings first.");
+      return;
+    }
+    if (this.disposed || !this.syncEngine || !await this.ensureValidSession(true)) {
+      new import_obsidian15.Notice("Connect Tether and sync this vault first.");
+      return;
+    }
+    const engine = this.syncEngine;
+    const folder = this.settings.folderId, root = this.settings.vaultRootId, account = this.settings.userEmail;
+    const check = () => {
+      if (this.disposed || this.syncEngine !== engine || this.settings.folderId !== folder || this.settings.vaultRootId !== root || this.settings.userEmail !== account || !this.settings.accessToken) {
+        throw new Error("The connected vault changed. Close history and reopen it.");
+      }
+    };
+    new VersionHistoryModal(this.app, path, {
+      snapshot: async () => {
+        check();
+        return engine.historySnapshot(path);
+      },
+      page: async (snapshot, token) => {
+        check();
+        return engine.historyPage(snapshot, token);
+      },
+      open: async (snapshot, revision, keep) => {
+        check();
+        return engine.openHistoryVersion(snapshot, revision, keep);
+      },
+      restore: async (snapshot, revision, asCopy) => {
+        check();
+        return this.applyHistoryVersion(snapshot, revision, asCopy, check);
+      }
+    }).open();
+  }
+  async applyHistoryVersion(snapshot, revision, asCopy, check) {
+    while (this.activeSync)
+      await this.activeSync;
+    check();
+    let restored, failure;
+    await this.runSync("sync", {
+      revealStatus: false,
+      showStartNotice: false,
+      prepare: async () => {
+        check();
+        try {
+          restored = await this.syncEngine.restoreHistoryVersion(snapshot, revision, asCopy);
+        } catch (error) {
+          failure = error;
+          throw error;
+        }
+      }
+    });
+    if (failure)
+      throw failure;
+    if (!restored)
+      throw new Error("Could not restore the version. Reconnect and try again.");
+    return restored;
   }
   async applyConflictReview(review, choice, draft, applying) {
     if (this.reviewingConflict)
@@ -5946,35 +7069,41 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
     });
   }
   async runSyncPass(mode, options) {
-    var _a, _b, _c, _d, _e;
+    var _a, _b, _c, _d, _e, _f;
+    if (this.encryptionLocked()) {
+      (_a = this.syncEngine) == null ? void 0 : _a.updateStatus("Vault locked", void 0, true);
+      if (!options.silent)
+        new import_obsidian15.Notice("Unlock your encrypted vault in Tether settings.");
+      return false;
+    }
     if (this.isSyncing) {
       if (!options.silent)
-        new import_obsidian13.Notice("Tether is already checking or syncing your changes.");
+        new import_obsidian15.Notice("Tether is already checking or syncing your changes.");
       return false;
     }
     if (!this.settings.accessToken) {
-      new import_obsidian13.Notice("Please log in to Google Drive first in settings.");
+      new import_obsidian15.Notice("Please log in to Google Drive first in settings.");
       return false;
     }
     if (!this.settings.folderId) {
-      new import_obsidian13.Notice("Please select a Google Drive folder in settings.");
+      new import_obsidian15.Notice("Please select a Google Drive folder in settings.");
       return false;
     }
     this.isSyncing = true;
-    (_a = this.settingTab) == null ? void 0 : _a.refreshVaultSection();
+    (_b = this.settingTab) == null ? void 0 : _b.refreshVaultSection();
     const started = Date.now();
     try {
       if (!await this.ensureValidSession(!options.silent)) {
         if (this.settings.accessToken)
-          (_b = this.syncEngine) == null ? void 0 : _b.updateStatus("Failed", { failed: 1, errors: [{ path: "Google Drive", message: "Check your connection and retry sign-in." }] }, true);
+          (_c = this.syncEngine) == null ? void 0 : _c.updateStatus("Failed", { failed: 1, errors: [{ path: "Google Drive", message: "Check your connection and retry sign-in." }] }, true);
         return false;
       }
-      if ((_c = options.revealStatus) != null ? _c : true)
+      if ((_d = options.revealStatus) != null ? _d : true)
         await this.activateView();
       this.setupSyncEngine();
-      await ((_d = options.prepare) == null ? void 0 : _d.call(options));
-      if (!options.silent && ((_e = options.showStartNotice) != null ? _e : true)) {
-        new import_obsidian13.Notice("Syncing vault\u2026");
+      await ((_e = options.prepare) == null ? void 0 : _e.call(options));
+      if (!options.silent && ((_f = options.showStartNotice) != null ? _f : true)) {
+        new import_obsidian15.Notice("Syncing vault\u2026");
       }
       await this.syncEngine.sync({ mode, silent: options.silent, selectedVault: options.selectedVault });
       const syncCompleted = this.syncEngine.stats.status === "Synced";
@@ -5995,13 +7124,13 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
       if (error instanceof SyncStoppedError) {
         this.syncEngine.updateStatus("Stopped", { currentFile: "" }, true);
         if (!options.silent) {
-          new import_obsidian13.Notice("Sync stopped.");
+          new import_obsidian15.Notice("Sync stopped.");
         }
       } else if (isSessionExpiredError(error)) {
         await this.handleExpiredSession(true);
       } else if (!options.silent) {
         console.error(`${mode} failed`, error);
-        new import_obsidian13.Notice(`Sync failed: ${error instanceof Error ? error.message : String(error)}`);
+        new import_obsidian15.Notice(`Sync failed: ${error instanceof Error ? error.message : String(error)}`);
       } else {
         console.error(`${mode} failed`, error);
       }
@@ -6020,7 +7149,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
   }
   async backgroundSync() {
     var _a, _b;
-    if (!this.backgroundSyncEnabled() || this.isSyncing || this.startupPullTimeoutId !== null || import_obsidian13.Platform.isMobileApp && document.visibilityState === "hidden")
+    if (!this.backgroundSyncEnabled() || this.isSyncing || this.startupPullTimeoutId !== null || import_obsidian15.Platform.isMobileApp && document.visibilityState === "hidden")
       return;
     if (!navigator.onLine) {
       (_a = this.syncEngine) == null ? void 0 : _a.updateStatus("Offline", void 0, true);
@@ -6039,7 +7168,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
     void this.backgroundSync();
   }
   backgroundSyncEnabled() {
-    return !this.disposed && !this.settings.syncPaused && !!this.settings.accessToken && !!this.settings.folderId && this.settings.syncInterval > 0;
+    return !this.disposed && !this.encryptionLocked() && !this.settings.syncPaused && !!this.settings.accessToken && !!this.settings.folderId && this.settings.syncInterval > 0;
   }
   scheduleLocalSync() {
     if (this.localSyncTimeoutId !== null)
@@ -6055,7 +7184,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
   scheduleStartupPullSync() {
     this.clearStartupPullTimeout();
     this.clearBackgroundSyncInterval();
-    if (this.settings.syncPaused || !this.settings.accessToken || !this.settings.folderId)
+    if (this.encryptionLocked() || this.settings.syncPaused || !this.settings.accessToken || !this.settings.folderId)
       return;
     this.startupPullTimeoutId = window.setTimeout(async () => {
       this.startupPullTimeoutId = null;
@@ -6071,7 +7200,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
   scheduleBackgroundSync() {
     var _a, _b;
     this.clearBackgroundSyncInterval();
-    if (!this.backgroundSyncEnabled() || !navigator.onLine || import_obsidian13.Platform.isMobileApp && document.visibilityState === "hidden")
+    if (!this.backgroundSyncEnabled() || !navigator.onLine || import_obsidian15.Platform.isMobileApp && document.visibilityState === "hidden")
       return;
     const constrained = (_a = navigator.connection) == null ? void 0 : _a.saveData;
     const failed = ((_b = this.syncEngine) == null ? void 0 : _b.stats.status) === "Failed";
@@ -6125,74 +7254,112 @@ var GoogleDriveSyncPlugin = class extends import_obsidian13.Plugin {
       (_d = (_c = leaf.view).updateStats) == null ? void 0 : _d.call(_c, ((_b = this.syncEngine) == null ? void 0 : _b.stats) || {});
     }
   }
-  async startLogin() {
-    if (!this.settings.clientId || !this.settings.clientSecret) {
-      new import_obsidian13.Notice("Add your Google client ID and secret before opening the login page.");
-      return;
+  async setGoogleCredentials(clientId, clientSecret) {
+    if (this.settings.accessToken || this.isSyncing || this.loginBusy) {
+      throw new Error("Log out and let any active sync finish before changing credentials.");
     }
-    const verifier = await OAuthManager.generateCodeVerifier();
-    const authState = await OAuthManager.generateCodeVerifier();
-    this.settings.codeVerifier = verifier;
-    this.settings.authState = authState;
-    await this.saveSettings();
-    const challenge = await OAuthManager.generateCodeChallenge(verifier);
-    const url = await OAuthManager.getAuthUrl(this.settings.clientId, challenge, authState);
-    const opened = window.open(url, "_blank");
-    if (!opened) {
-      showSelectableText(this.app, "Google sign-in", "If the login page did not open, copy this link into your browser.", url, 5);
+    const credentials = validateCredentials(clientId, clientSecret);
+    const previous = { ...this.settings };
+    this.loginBusy = true;
+    Object.assign(this.settings, credentials, {
+      codeVerifier: "",
+      authState: "",
+      authStartedAt: 0,
+      refreshToken: ""
+    });
+    try {
+      await this.saveSettings();
+    } catch (error) {
+      this.settings = previous;
+      throw error;
+    } finally {
+      this.loginBusy = false;
+    }
+  }
+  async startLogin() {
+    if (this.loginBusy || this.settings.accessToken)
+      return;
+    this.loginBusy = true;
+    try {
+      validateCredentials(this.settings.clientId, this.settings.clientSecret);
+      const verifier = await OAuthManager.generateCodeVerifier();
+      const authState = await OAuthManager.generateCodeVerifier();
+      const challenge = await OAuthManager.generateCodeChallenge(verifier);
+      const url = await OAuthManager.getAuthUrl(this.settings.clientId, challenge, authState);
+      this.settings.codeVerifier = verifier;
+      this.settings.authState = authState;
+      this.settings.authStartedAt = Date.now();
+      await this.saveSettings();
+      const opened = window.open(url, "_blank");
+      if (!opened) {
+        showSelectableText(this.app, "Google sign-in", "If the login page did not open, copy this link into your browser.", url, 5);
+      }
+    } catch (error) {
+      new import_obsidian15.Notice(error instanceof Error ? error.message : "Could not start Google sign-in.");
+    } finally {
+      this.loginBusy = false;
     }
   }
   async finalizeLogin(input) {
+    if (this.loginBusy || this.settings.accessToken)
+      return false;
+    this.loginBusy = true;
     try {
-      const params = this.extractOAuthParams(input);
-      const oauthError = params.get("error");
-      if (oauthError) {
-        throw new Error(params.get("error_description") || oauthError);
+      const code = parseLoginResponse(input, this.settings);
+      const attempt = { ...this.settings };
+      const tokens = await OAuthManager.exchangeCodeForToken(code, attempt.codeVerifier, attempt.clientId, attempt.clientSecret);
+      checkLoginTokens(tokens);
+      const candidate = new GoogleDriveClient(tokens.access_token);
+      const [userInfo] = await Promise.all([candidate.getUserInfo(), candidate.getStartPageToken()]);
+      if (!(userInfo == null ? void 0 : userInfo.email))
+        throw new Error("Google did not return an account email.");
+      const linkedEntry = this.stateManager.get(ROOT);
+      const linkedRoot = attempt.folderId && (attempt.vaultRootId || !(linkedEntry == null ? void 0 : linkedEntry.pendingCreate) && (linkedEntry == null ? void 0 : linkedEntry.driveId) || attempt.folderId);
+      if (linkedRoot) {
+        try {
+          const folder = await candidate.getFile(linkedRoot);
+          if (folder.trashed || folder.mimeType !== "application/vnd.google-apps.folder")
+            throw new Error();
+        } catch (e) {
+          throw new Error("This account cannot access the linked Drive vault. Sign in with the account that owns it.");
+        }
       }
-      let code = params.get("code") || input.trim();
-      const returnedState = params.get("state");
-      if (returnedState && this.settings.authState && returnedState !== this.settings.authState) {
-        throw new Error("Authorization response did not match this login attempt. Please start login again.");
+      if (this.disposed || this.settings.authState !== attempt.authState || this.settings.clientId !== attempt.clientId || this.settings.clientSecret !== attempt.clientSecret) {
+        throw new Error("Google sign-in changed before it finished. Please try again.");
       }
-      code = decodeURIComponent(code);
-      const tokens = await OAuthManager.exchangeCodeForToken(code, this.settings.codeVerifier, this.settings.clientId, this.settings.clientSecret);
+      const previous = { ...this.settings };
+      this.settings.refreshToken = "";
       this.applyTokenResponse(tokens);
       this.settings.codeVerifier = "";
       this.settings.authState = "";
-      const client = new GoogleDriveClient(tokens.access_token);
-      const userInfo = await client.getUserInfo();
+      this.settings.authStartedAt = 0;
       this.settings.userEmail = userInfo.email;
-      await this.saveSettings();
-      new import_obsidian13.Notice(`Successfully logged in as ${userInfo.email}!`);
+      try {
+        await this.saveSettings();
+      } catch (error) {
+        this.settings = previous;
+        throw error;
+      }
+      new import_obsidian15.Notice("Successfully logged in as " + userInfo.email + "!");
+      if (this.settingTab) {
+        this.settingTab.authCode = "";
+        this.settingTab.display();
+      }
+      return true;
     } catch (error) {
-      console.error("Login failed", error);
-      new import_obsidian13.Notice("Login failed: " + (error instanceof Error ? error.message : String(error)));
-    }
-  }
-  extractOAuthParams(input) {
-    const trimmed = input.trim();
-    try {
-      const url = new URL(trimmed);
-      const params = new URLSearchParams(url.search);
-      if (url.hash) {
-        const hashParams = new URLSearchParams(url.hash.slice(1));
-        hashParams.forEach((value, key) => params.set(key, value));
-      }
-      return params;
-    } catch (e) {
-      const normalized = trimmed.startsWith("?") || trimmed.startsWith("#") ? trimmed.slice(1) : trimmed;
-      if (normalized.includes("=")) {
-        return new URLSearchParams(normalized);
-      }
-      return new URLSearchParams({ code: normalized });
+      const message = error instanceof GoogleDriveApiError && error.hint ? error.hint : error instanceof Error ? error.message : "Please start sign-in again.";
+      new import_obsidian15.Notice("Login failed: " + message, 1e4);
+      return false;
+    } finally {
+      this.loginBusy = false;
     }
   }
 };
-var GoogleDriveSyncSettingTab = class extends import_obsidian13.PluginSettingTab {
+var GoogleDriveSyncSettingTab = class extends import_obsidian15.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
     this.authCode = "";
-    this.showCredentials = false;
+    this.editingCredentials = false;
     this.vaultSignature = "";
     this.plugin = plugin;
   }
@@ -6215,22 +7382,42 @@ var GoogleDriveSyncSettingTab = class extends import_obsidian13.PluginSettingTab
       name,
       syncing: this.plugin.isSyncing && (!linked || !settings.initialPullComplete),
       failed: !this.plugin.isSyncing && ((_a = this.plugin.syncEngine) == null ? void 0 : _a.stats.status) === "Failed",
-      driveId: linked ? root == null ? void 0 : root.driveId : void 0
+      driveId: linked ? root == null ? void 0 : root.driveId : void 0,
+      encrypted: !!settings.encryption,
+      locked: this.plugin.encryptionLocked()
     };
     const signature = JSON.stringify(state);
     if (signature === this.vaultSignature)
       return;
     this.vaultSignature = signature;
-    renderVaultSettings(section, state, async (mode) => {
+    const choose = async (mode, encrypted = false) => {
       if (!await this.plugin.ensureValidSession(true)) {
         this.display();
         return;
       }
       new FolderSuggestModal(this.app, this.plugin.client, async (folder) => {
-        await this.plugin.selectVault(folder, mode);
+        await this.plugin.selectVault(folder, mode, encrypted);
         this.display();
       }, mode).open();
-    }, (id) => window.open("https://drive.google.com/open?id=" + encodeURIComponent(id)));
+    };
+    renderVaultSettings(section, state, choose, (id) => window.open("https://drive.google.com/open?id=" + encodeURIComponent(id)));
+    if (state.encrypted || state.locked) {
+      new import_obsidian15.Setting(section).setName(state.locked ? "Encrypted vault locked" : "Content encryption enabled").setDesc(state.locked ? "Unlock once per Obsidian session to sync. Local notes remain readable." : "Drive only receives encrypted contents. File and folder names remain visible.").addButton((button) => button.setButtonText(state.locked ? "Unlock" : "Lock sync").onClick(async () => {
+        try {
+          if (state.locked)
+            await this.plugin.unlockVault();
+          else
+            this.plugin.lockVault();
+          this.display();
+        } catch (error) {
+          new import_obsidian15.Notice(error instanceof Error ? error.message : String(error));
+        }
+      }));
+    } else if (!state.selected) {
+      new import_obsidian15.Setting(section).setName("Start a new encrypted vault").setDesc("Optional. Encrypt file contents before uploading to a separate new Drive folder. Existing vaults will not be converted in place.").addButton((button) => button.setButtonText("Create encrypted vault").onClick(() => {
+        void choose("new", true);
+      }));
+    }
   }
   display() {
     this.vaultSection = void 0;
@@ -6242,60 +7429,117 @@ var GoogleDriveSyncSettingTab = class extends import_obsidian13.PluginSettingTab
     header.createEl("p", { text: "Created by Llewellyn Paintsil", cls: "tether-author-credit" });
     const step1 = containerEl.createEl("div", { cls: "gdrive-setup-step" });
     step1.createEl("h3", { text: "Google Cloud credentials" });
-    const hasKeys = this.plugin.settings.clientId && this.plugin.settings.clientSecret;
-    if (hasKeys) {
-      new import_obsidian13.Setting(step1).setName("Credentials configured").setDesc("Your Client ID and Secret are configured.").addButton((btn) => btn.setButtonText("Edit Keys").onClick(() => {
-        this.plugin.settings.clientId = "";
-        this.plugin.settings.clientSecret = "";
-        this.showCredentials = false;
+    const hasKeys = !!(this.plugin.settings.clientId && this.plugin.settings.clientSecret);
+    if (hasKeys && !this.editingCredentials) {
+      new import_obsidian15.Setting(step1).setName("Credentials configured").setDesc("Reuse the same Google Cloud credentials for your other vaults and devices.").addButton((btn) => btn.setButtonText("Edit Keys").setDisabled(!!this.plugin.settings.accessToken).onClick(() => {
+        this.editingCredentials = true;
         this.display();
       }));
-      new import_obsidian13.Setting(step1).setName("Another vault setup").setDesc("Show your saved Client ID and Secret to paste into Tether on another vault or device.").addButton((btn) => btn.setButtonText(this.showCredentials ? "Hide credentials" : "Show credentials").onClick(() => {
-        this.showCredentials = !this.showCredentials;
-        this.display();
-      }));
-      if (this.showCredentials) {
-        new import_obsidian13.Setting(step1).setName("Client ID").addText((text) => text.setValue(this.plugin.settings.clientId).setDisabled(true));
-        new import_obsidian13.Setting(step1).setName("Client Secret").addText((text) => text.setValue(this.plugin.settings.clientSecret).setDisabled(true));
-        new import_obsidian13.Setting(step1).setName("Use credentials on another device").addButton((btn) => btn.setButtonText("Select credentials").onClick(() => showSelectableText(this.app, "Google credentials", "Copy these values only to your own devices.", `Client ID: ${this.plugin.settings.clientId}
-Client Secret: ${this.plugin.settings.clientSecret}`, 4)));
-      }
+      new import_obsidian15.Setting(step1).setName("Another vault or device").setDesc("Transfer your OAuth client credentials privately. Each device signs in separately.").addButton((btn) => btn.setButtonText("Copy credentials").onClick(() => showSelectableText(this.app, "Google credentials", "These credentials are private. Copy only to your own device, then use Paste credentials in Tether. No sign-in tokens are included.", "Client ID: " + this.plugin.settings.clientId + "\nClient Secret: " + this.plugin.settings.clientSecret, 3)));
     } else {
-      new import_obsidian13.Setting(step1).setName("Setup Guide").setDesc("First, follow this guide to get your keys.").addButton((button) => button.setButtonText("Open Guide").onClick(() => new SetupGuideModal(this.app).open()));
-      new import_obsidian13.Setting(step1).setName("Client ID").addText((text) => text.setPlaceholder("Enter Client ID").setValue(this.plugin.settings.clientId).onChange(async (value) => {
-        this.plugin.settings.clientId = value;
-        await this.plugin.saveSettings();
+      let clientId = this.plugin.settings.clientId;
+      let clientSecret = this.plugin.settings.clientSecret;
+      const save = async () => {
+        try {
+          await this.plugin.setGoogleCredentials(clientId, clientSecret);
+          this.editingCredentials = false;
+          this.display();
+        } catch (error) {
+          new import_obsidian15.Notice(error instanceof Error ? error.message : "Could not save credentials.");
+        }
+      };
+      const importText = async (value) => {
+        try {
+          const credentials = importCredentials(value);
+          clientId = credentials.clientId;
+          clientSecret = credentials.clientSecret;
+          await this.plugin.setGoogleCredentials(clientId, clientSecret);
+          this.editingCredentials = false;
+          this.display();
+          return true;
+        } catch (error) {
+          new import_obsidian15.Notice(error instanceof Error ? error.message : "Could not import credentials.");
+          return false;
+        }
+      };
+      new import_obsidian15.Setting(step1).setName("First time setup").setDesc("Create your private Google Cloud OAuth client once.").addButton((button) => button.setButtonText("Open Guide").onClick(() => new SetupGuideModal(this.app).open()));
+      const upload = step1.createEl("input", { attr: { type: "file", accept: ".json,application/json", "aria-label": "Google OAuth credentials JSON" } });
+      upload.hidden = true;
+      upload.addEventListener("change", async () => {
+        var _a;
+        const file = (_a = upload.files) == null ? void 0 : _a[0];
+        upload.value = "";
+        if (!file)
+          return;
+        if (file.size > 64 * 1024) {
+          new import_obsidian15.Notice("Choose a Google OAuth credentials JSON file.");
+          return;
+        }
+        try {
+          await importText(await file.text());
+        } catch (e) {
+          new import_obsidian15.Notice("Unable to read the credentials file.");
+        }
+      });
+      new import_obsidian15.Setting(step1).setName("Import Google credentials").setDesc("Use the JSON downloaded from Google Cloud. Read only on this device.").addButton((btn) => btn.setButtonText("Import JSON").setCta().onClick(() => upload.click()));
+      new import_obsidian15.Setting(step1).setName("Already set up on another device?").setDesc("Copy the credentials from Tether on that device. No need to create a new Google Cloud project.").addButton((btn) => btn.setButtonText("Paste credentials").onClick(() => {
+        const modal = new import_obsidian15.Modal(this.app);
+        modal.titleEl.setText("Import your private credentials");
+        modal.contentEl.createEl("p", { text: "Paste the two lines copied from Tether, or the contents of your Google credentials JSON. No sign-in token is transferred." });
+        const field = modal.contentEl.createEl("textarea", { cls: "tether-selectable-text", attr: { "aria-label": "Private credentials" } });
+        field.rows = 4;
+        new import_obsidian15.Setting(modal.contentEl).addButton((button) => button.setButtonText("Import").setCta().onClick(async () => {
+          if (await importText(field.value))
+            modal.close();
+        }));
+        modal.onClose = () => {
+          field.value = "";
+        };
+        modal.open();
       }));
-      new import_obsidian13.Setting(step1).setName("Client Secret").addText((text) => text.setPlaceholder("Enter Client Secret").setValue(this.plugin.settings.clientSecret).onChange(async (value) => {
-        this.plugin.settings.clientSecret = value;
-        await this.plugin.saveSettings();
+      new import_obsidian15.Setting(step1).setName("Client ID").addText((text) => text.setPlaceholder("Google OAuth Client ID").setValue(clientId).onChange((value) => {
+        clientId = value;
       }));
-      new import_obsidian13.Setting(step1).addButton((btn) => btn.setButtonText("Continue").setCta().onClick(() => this.display()));
+      new import_obsidian15.Setting(step1).setName("Client Secret").addText((text) => {
+        text.inputEl.type = "password";
+        text.setPlaceholder("Google OAuth Client Secret").setValue(clientSecret).onChange((value) => {
+          clientSecret = value;
+        });
+      });
+      new import_obsidian15.Setting(step1).addButton((btn) => btn.setButtonText("Continue").setCta().onClick(save)).addButton((btn) => btn.setButtonText("Cancel").setDisabled(!hasKeys).onClick(() => {
+        this.editingCredentials = false;
+        this.display();
+      }));
       return;
     }
     const step2 = containerEl.createEl("div", { cls: "gdrive-setup-step" });
     step2.createEl("h3", { text: "Google account" });
     const isLoggedIn = !!this.plugin.settings.accessToken;
     if (isLoggedIn) {
-      new import_obsidian13.Setting(step2).setName("Signed in").setDesc(`Account: ${this.plugin.settings.userEmail}`).addButton((btn) => btn.setButtonText("Log Out").onClick(async () => {
+      new import_obsidian15.Setting(step2).setName("Signed in").setDesc(`Account: ${this.plugin.settings.userEmail}`).addButton((btn) => btn.setButtonText("Log Out").onClick(async () => {
+        if (this.plugin.isSyncing) {
+          new import_obsidian15.Notice("Wait for the current sync to finish before logging out.");
+          return;
+        }
         this.plugin.settings.accessToken = "";
         this.plugin.settings.accessTokenExpiresAt = 0;
         this.plugin.settings.refreshToken = "";
         this.plugin.settings.codeVerifier = "";
         this.plugin.settings.authState = "";
+        this.plugin.settings.authStartedAt = 0;
         this.plugin.settings.userEmail = "";
         await this.plugin.saveSettings();
         this.display();
       }));
     } else {
-      new import_obsidian13.Setting(step2).setName("Authorize Plugin").setDesc("Click to open Google login in your browser.").addButton((btn) => btn.setButtonText("Open Login Page").setCta().onClick(() => this.plugin.startLogin()));
-      new import_obsidian13.Setting(step2).setName("Authorization URL").setDesc("After logging in, copy the full redirected URL from your browser and paste it here.").addText((text) => text.setPlaceholder("Paste full URL here...").onChange((value) => this.authCode = value)).addButton((btn) => btn.setButtonText("Verify Login").onClick(async () => {
+      new import_obsidian15.Setting(step2).setName("Sign in with Google").setDesc("Approve Drive access in your browser, then choose Open in Obsidian on the callback page.").addButton((btn) => btn.setButtonText("Sign in with Google").setCta().onClick(() => this.plugin.startLogin()));
+      new import_obsidian15.Setting(step2).setName("Authorization URL").setDesc("If the browser cannot return to Obsidian, paste the full callback URL here.").addText((text) => text.setPlaceholder("Paste full URL here...").onChange((value) => this.authCode = value)).addButton((btn) => btn.setButtonText("Verify Login").onClick(async () => {
         if (!this.authCode) {
-          new import_obsidian13.Notice("Please paste the redirected URL first.");
+          new import_obsidian15.Notice("Please paste the redirected URL first.");
           return;
         }
-        await this.plugin.finalizeLogin(this.authCode);
-        this.display();
+        if (await this.plugin.finalizeLogin(this.authCode))
+          this.authCode = "";
       }));
       return;
     }
@@ -6306,7 +7550,7 @@ Client Secret: ${this.plugin.settings.clientSecret}`, 4)));
       return;
     const step4 = containerEl.createDiv({ cls: "gdrive-setup-step" });
     step4.createEl("h3", { text: "Synchronisation" });
-    new import_obsidian13.Setting(step4).setName("Automatic sync").setDesc("Sync changes as you work and check Drive when Obsidian opens.").addToggle((toggle) => toggle.setValue(!this.plugin.settings.syncPaused && this.plugin.settings.syncInterval > 0).onChange(async (on) => {
+    new import_obsidian15.Setting(step4).setName("Automatic sync").setDesc("Sync changes as you work and check Drive when Obsidian opens.").addToggle((toggle) => toggle.setValue(!this.plugin.settings.syncPaused && this.plugin.settings.syncInterval > 0).onChange(async (on) => {
       if (on) {
         if (this.plugin.settings.syncInterval <= 0)
           this.plugin.settings.syncInterval = DEFAULT_CLOUD_CHECK_MINUTES;
@@ -6316,7 +7560,7 @@ Client Secret: ${this.plugin.settings.clientSecret}`, 4)));
         await this.plugin.stopAutomaticSync();
       this.display();
     }));
-    new import_obsidian13.Setting(step4).setName("Maximum time between cloud checks").setDesc("Tether checks sooner when you make changes. Shorter waits can use more battery and data. Tether slows checks on constrained networks or repeated errors.").addDropdown((dropdown) => {
+    new import_obsidian15.Setting(step4).setName("Maximum time between cloud checks").setDesc("Tether checks sooner when you make changes. Shorter waits can use more battery and data. Tether slows checks on constrained networks or repeated errors.").addDropdown((dropdown) => {
       const choices = { [String(5 / 60)]: "5 seconds", "0.25": "15 seconds (recommended)", "0.5": "30 seconds", "1": "1 minute", "5": "5 minutes", "15": "15 minutes" };
       const value = String(this.plugin.settings.syncInterval > 0 ? this.plugin.settings.syncInterval : DEFAULT_CLOUD_CHECK_MINUTES);
       dropdown.addOptions(choices);
@@ -6327,8 +7571,8 @@ Client Secret: ${this.plugin.settings.clientSecret}`, 4)));
         await this.plugin.saveSettings();
       });
     });
-    new import_obsidian13.Setting(step4).setName("Sync now").setDesc("Check both this device and Google Drive.").addButton((b) => b.setButtonText("Sync now").setCta().onClick(() => this.plugin.manualSync()));
-    new import_obsidian13.Setting(step4).setName("Conflicts").setDesc("Compare different versions and choose what to keep.").addButton((b) => b.setButtonText("Review conflicts").onClick(() => this.plugin.activateConflictView()));
+    new import_obsidian15.Setting(step4).setName("Sync now").setDesc("Check both this device and Google Drive.").addButton((b) => b.setButtonText("Sync now").setCta().onClick(() => this.plugin.manualSync()));
+    new import_obsidian15.Setting(step4).setName("Conflicts").setDesc("Compare different versions and choose what to keep.").addButton((b) => b.setButtonText("Review conflicts").onClick(() => this.plugin.activateConflictView()));
     if (hasFolder) {
       const account = containerEl.createEl("details", { cls: "tether-account-details" });
       account.createEl("summary", { text: "Google account and connection settings" });

@@ -585,3 +585,16 @@ test('history modal lists dates, requests explicit keep before preview, safely r
  assert.match(content.allText, /Saved Note.md/);
  history.onClose();
 });
+
+
+test('locked encrypted vault shows an unlock action, not an automatic-sync promise', async () => {
+ let unlocks = 0;
+ const plugin = { settings: {folderId: 'parent', accessToken: 'fake', folderName: 'Vault', syncInterval: 1}, stateManager: {pending: new Map(), get: () => ({remoteName: 'Encrypted vault'})}, syncEngine: {stats: {...stats, status: 'Vault locked'}}, encryptionLocked: () => true, unlockVault: () => {unlocks++;} };
+ const ui = new SyncStatusView({} as any);
+ const main = view(ui, plugin);
+ await ui.onOpen();
+ assert.match(main.allText, /Encrypted vault locked/);
+ assert.doesNotMatch(main.allText, /Auto sync on/);
+ await main.button('Unlock vault').callback!();
+ assert.equal(unlocks, 1);
+});
