@@ -2,6 +2,9 @@ import { App, Plugin, PluginSettingTab, Setting, Notice, addIcon, WorkspaceLeaf,
 import { StateManager, ROOT } from './sync/state';
 import { GoogleDriveClient, DriveFile, isSessionExpiredError } from './sync/gdrive';
 import { SyncEngine, SyncMode, SyncStoppedError } from './sync/engine';
+import type { HistorySnapshot } from './sync/engine';
+import type { DriveRevision } from './sync/gdrive';
+import { VersionHistoryModal } from './ui/history-modal';
 import { showSelectableText } from './ui/selectable-text';
 import { FolderSuggestModal } from './ui/folder-modal';
 import { SetupGuideModal } from './ui/setup-guide';
@@ -165,6 +168,23 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		this.addRibbonIcon('cloud', 'Tether sync status', () => this.activateView()).addClass('gdrive-sync-ribbon-icon');
 		this.addCommand({ id: 'sync-google-drive', name: 'Sync now', callback: () => this.manualSync() });
 		this.addCommand({ id: 'open-tether-conflicts', name: 'Review conflicts', callback: () => this.activateConflictView() });
+
+		// File-specific history is reachable from the file menu (desktop and
+		// mobile) or the command palette with the current note selected.
+		this.registerEvent(this.app.workspace.on('file-menu', (menu, file) => {
+			if (!(file instanceof TFile) || !this.settings.folderId) return;
+			menu.addItem(item => item.setTitle('Tether: Version history').setIcon('history').onClick(() => this.openVersionHistory(file.path)));
+		}));
+		this.addCommand({
+			id: 'tether-version-history', name: 'Version history',
+			checkCallback: checking => {
+				const file = this.app.workspace.getActiveFile();
+				if (!file || !this.settings.folderId) return false;
+				if (!checking) void this.openVersionHistory(file.path);
+				return true;
+			}
+		});
+
 
 		this.addCommand({
 			id: 'open-gdrive-sync-status',
@@ -519,6 +539,45 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		});
 		this.activeSync = pass;
 		return pass;
+	}
+
+	async openVersionHistory(path: string) {
+		if (this.encryptionLocked()) { new Notice('Unlock your encrypted vault in Tether settings first.'); return; }
+		if (this.disposed || !this.syncEngine || !await this.ensureValidSession(true)) {
+			new Notice('Connect Tether and sync this vault first.');
+			return;
+		}
+		const engine = this.syncEngine;
+		const folder = this.settings.folderId, root = this.settings.vaultRootId, account = this.settings.userEmail;
+		const check = () => {
+			if (this.disposed || this.syncEngine !== engine || this.settings.folderId !== folder ||
+				this.settings.vaultRootId !== root || this.settings.userEmail !== account || !this.settings.accessToken) {
+				throw new Error('The connected vault changed. Close history and reopen it.');
+			}
+		};
+		new VersionHistoryModal(this.app, path, {
+			snapshot: async () => { check(); return engine.historySnapshot(path); },
+			page: async (snapshot, token) => { check(); return engine.historyPage(snapshot, token); },
+			open: async (snapshot, revision, keep) => { check(); return engine.openHistoryVersion(snapshot, revision, keep); },
+			restore: async (snapshot, revision, asCopy) => { check(); return this.applyHistoryVersion(snapshot, revision, asCopy, check); }
+		}).open();
+	}
+
+	private async applyHistoryVersion(snapshot: HistorySnapshot, revision: DriveRevision, asCopy: boolean, check: () => void) {
+		while (this.activeSync) await this.activeSync;
+		check();
+		let restored: string | undefined, failure: unknown;
+		await this.runSync('sync', {
+			revealStatus: false, showStartNotice: false,
+			prepare: async () => {
+				check();
+				try { restored = await this.syncEngine.restoreHistoryVersion(snapshot, revision, asCopy); }
+				catch (error) { failure = error; throw error; }
+			}
+		});
+		if (failure) throw failure;
+		if (!restored) throw new Error('Could not restore the version. Reconnect and try again.');
+		return restored;
 	}
 
 	async applyConflictReview(review: Review, choice?: ReviewChoice, draft?: string, applying?: () => void) {

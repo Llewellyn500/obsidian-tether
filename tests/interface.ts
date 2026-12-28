@@ -7,6 +7,7 @@ import { ConflictFileView, openConflictFile, VIEW_TYPE_CONFLICT_FILE } from '../
 import { TFile } from 'obsidian';
 import { FolderSuggestModal } from '../ui/folder-modal';
 import { renderVaultSettings } from '../ui/vault-settings';
+import { VersionHistoryModal } from '../ui/history-modal';
 
 class ElementStub {
  children: ElementStub[] = [];
@@ -544,4 +545,43 @@ test('a blocked choice retains its conflict and a persistent retry instruction',
  ui.updateStats({status:'Syncing',conflicts:[],deferred:[]});
  assert.match(main.allText,/Close the original note tab/);
  assert.match(main.allText,/Note.md/);
+});
+
+
+test('history modal lists dates, requests explicit keep before preview, safely renders text and confirms restore separately', async () => {
+ const old = { id: 'old', modifiedTime: '2026-01-01', size: '40', md5Checksum: 'fake' };
+ const snapshot = { path: 'Note.md', rootId: 'vault', localHash: 'hash', file: { id: 'file', headRevisionId: 'current' } };
+ const requests: any[] = [];
+ const history = new VersionHistoryModal({} as any, 'Note.md', {
+  snapshot: async () => snapshot as any,
+  page: async () => ({ revisions: [old, { ...old, id: 'current', modifiedTime: '2026-01-02' }] }),
+  open: async (_, revision, keep) => { requests.push(['open', revision.id, keep]); return new TextEncoder().encode('<script>alert(1)</script> historical text').buffer; },
+  restore: async (_, revision, asCopy) => { requests.push(['restore', revision.id, asCopy]); return 'Note.md'; }
+ });
+ const content = new ElementStub();
+ (history as any).contentEl = content;
+ const wait = () => new Promise(resolve => setTimeout(resolve, 0));
+ history.onOpen();
+ await wait();
+ const rows = content.walk().filter(el => el.cls === 'tether-history-row');
+ assert.equal(rows.length, 2);
+ assert.equal(rows[0].disabled, true);
+ assert.match(rows[0].allText, /Current version/);
+ rows[1].fire('click');
+ content.button('Keep to preview').fire('click');
+ assert.match(content.allText, /kept permanently/);
+ assert.deepEqual(requests, []);
+ content.button('Keep and preview').fire('click');
+ await wait();
+ assert.deepEqual(requests, [['open', 'old', true]]);
+ assert.equal(content.walk().find(el => el.tag === 'pre')?.text, '<script>alert(1)</script> historical text');
+ assert.equal(content.walk().filter(el => el.tag === 'script').length, 0);
+ content.button('Restore this version').fire('click');
+ assert.match(content.allText, /current Drive revision will first be kept/);
+ assert.equal(requests.length, 1);
+ content.button('Restore version').fire('click');
+ await wait();
+ assert.deepEqual(requests, [['open', 'old', true], ['restore', 'old', false]]);
+ assert.match(content.allText, /Saved Note.md/);
+ history.onClose();
 });

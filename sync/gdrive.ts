@@ -3,6 +3,8 @@ import { OAuthManager, OAuthTokenResponse } from '../auth/oauth';
 import { syncDiagnostics } from './diagnostics';
 import type { Content } from './content';
 import { VaultCipher, ENCRYPTED_HEADER_PROPERTY, ENCRYPTED_MIME } from './encryption';
+import { md5 } from '@noble/hashes/legacy';
+import { bytesToHex } from '@noble/hashes/utils';
 
 export interface DriveFile {
 	id: string;
@@ -25,6 +27,17 @@ export interface DriveFilePage {
 	files: DriveFile[];
 	nextPageToken?: string;
 }
+
+export interface DriveRevision {
+	id: string;
+	modifiedTime: string;
+	keepForever?: boolean;
+	size?: string;
+	md5Checksum?: string;
+}
+
+export const HISTORY_DOWNLOAD_LIMIT = 8 * 1024 * 1024;
+const REVISION_FIELDS = 'id,modifiedTime,keepForever,size,md5Checksum';
 
 export interface DriveDownloadChunk {
 	content: ArrayBuffer;
@@ -521,6 +534,64 @@ export class GoogleDriveClient {
 		const response = await this.request({ url, method: 'GET' });
 		return this.decodeRevisionContent(fileId, response.arrayBuffer);
 	}
+
+	// Version history is read only until the user explicitly elects to keep a
+	// revision. Drive requires keepForever to download older blob revisions.
+	private revisionUrl(fileId: string, revisionId?: string) {
+		return 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(fileId) + '/revisions' +
+			(revisionId === undefined ? '' : '/' + encodeURIComponent(revisionId));
+	}
+
+	async listRevisionsPage(fileId: string, pageToken?: string): Promise<{ revisions: DriveRevision[]; nextPageToken?: string }> {
+		const params = new URLSearchParams({ fields: 'nextPageToken,revisions(' + REVISION_FIELDS + ')', pageSize: '1000' });
+		if (pageToken) params.set('pageToken', pageToken);
+		const response = await this.request({ url: this.revisionUrl(fileId) + '?' + params, method: 'GET' });
+		const data = response.json;
+		if (!Array.isArray(data?.revisions) || data.revisions.some((r: DriveRevision) => !r || typeof r.id !== 'string' || typeof r.modifiedTime !== 'string')) {
+			throw new Error('Drive returned incomplete version history. Retry.');
+		}
+		return data;
+	}
+
+	async getRevision(fileId: string, revisionId: string): Promise<DriveRevision> {
+		const response = await this.request({
+			url: this.revisionUrl(fileId, revisionId) + '?fields=' + REVISION_FIELDS,
+			method: 'GET'
+		});
+		const data = response.json;
+		if (data?.id !== revisionId) throw new Error('Drive returned a different version than requested.');
+		return data;
+	}
+
+	async pinRevision(fileId: string, revisionId: string): Promise<void> {
+		const existing = await this.getRevision(fileId, revisionId);
+		if (existing.keepForever) return;
+		const response = await this.request({
+			url: this.revisionUrl(fileId, revisionId) + '?fields=id,keepForever',
+			method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ keepForever: true })
+		});
+		if (response.json?.id !== revisionId || !response.json?.keepForever) throw new Error('Drive could not keep this version.');
+	}
+
+	async downloadRevision(fileId: string, revisionId: string): Promise<ArrayBuffer> {
+		const revision = await this.getRevision(fileId, revisionId);
+		const length = revision.size === undefined ? NaN : Number(revision.size);
+		if (!revision.keepForever) throw new Error('Keep this version before opening it.');
+		if (!Number.isSafeInteger(length) || length < 0 || length > HISTORY_DOWNLOAD_LIMIT || !revision.md5Checksum) {
+			throw new Error('This version is too large or has incomplete integrity information. Open Manage versions in Google Drive.');
+		}
+		const response = await this.request({ url: this.revisionUrl(fileId, revisionId) + '?alt=media', method: 'GET' });
+		const bytes: ArrayBuffer = response.arrayBuffer;
+		// Drive exposes MD5 for blob revisions; use this for accidental transport
+		// corruption detection, not as cryptographic authenticity. Encryption
+		// independently authenticates the payload before it can be returned.
+		if (bytes.byteLength !== length || bytesToHex(md5(new Uint8Array(bytes))) !== revision.md5Checksum.toLowerCase()) {
+			throw new Error('Downloaded version failed integrity verification.');
+		}
+		return this.decodeRevisionContent(fileId, bytes);
+	}
+
 
 	async getFile(fileId: string): Promise<DriveFile> {
 		return this.decodeVaultFile(await this.getRawFile(fileId));

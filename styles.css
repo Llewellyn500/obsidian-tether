@@ -374,3 +374,14 @@
 .is-mobile .tether-preview-content { padding-bottom: calc(104px + env(safe-area-inset-bottom,0px)); }
 
 .tether-encryption-modal input[type=password] { display: block; width: 100%; margin: .75em 0; }
+
+/* Version history: use Obsidian theme colours and native controls. */
+.tether-history-path { overflow-wrap: anywhere; color: var(--text-muted); }
+.tether-history-muted { font-size: var(--font-ui-small); color: var(--text-muted); }
+.tether-history-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.tether-history-list { max-height: min(55vh, 440px); overflow-y: auto; display: grid; gap: 6px; }
+.tether-history-row { display: grid; text-align: start; justify-content: start; width: 100%; height: auto; padding: 10px 12px; gap: 4px; }
+.tether-history-row span { color: var(--text-muted); font-size: var(--font-ui-small); }
+.tether-history-preview { max-height: min(48vh, 400px); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px; border: 1px solid var(--background-modifier-border); border-radius: var(--radius-m); font-size: var(--font-text-size); user-select: text; }
+.tether-history-error { color: var(--text-error); }
+.tether-history-success { color: var(--text-success); }
