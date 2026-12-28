@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import './reconciliation';
+import './encryption';
 import './interface';
 import test from 'node:test';
 import { createHash } from 'node:crypto';

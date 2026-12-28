@@ -3,6 +3,7 @@ import type { Stat } from 'obsidian';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { GoogleDriveClient, DriveFile, GoogleDriveApiError, isSessionExpiredError } from './gdrive';
+import { encryptionConfig, encryptionProperties, ENCRYPTED_PROTOCOL, sameEncryption, type EncryptionConfig } from './encryption';
 import { StateManager, Operation, ROOT, isHiddenSyncPath } from './state';
 import { localContent, digest, ChunkSource, openRangeSource, LocalFileChangedError } from './content';
 import { mergeMarkdown } from './merge';
@@ -530,7 +531,7 @@ export class SyncEngine {
 			seen.add(pageToken);
 			const page = await this.client.listChangesPage(pageToken);
 			for (const change of page.changes) {
-				const file = change.file;
+				let file = change.file;
 				const tracked = paths?.has(change.fileId);
 				if (change.fileId === root) {
 					if (!file || file.trashed || change.removed) throw new Error('The linked vault folder is unavailable.');
@@ -544,6 +545,7 @@ export class SyncEngine {
 				removed.delete(change.fileId);
 				const parent = file.parents?.[0];
 				if (!tracked && parent !== root && (!parent || !paths?.has(parent))) continue;
+				if (this.client.decodeVaultFile) file = await this.client.decodeVaultFile(file);
 				if (file.mimeType === GOOGLE_FOLDER_MIME_TYPE && !tracked && !file.trashed) {
 					const folder = this.remotePath(parent === root ? '' : paths.get(parent!)!, file.name);
 					if (this.isExcluded(folder)) continue;
@@ -1493,7 +1495,7 @@ export class SyncEngine {
 		const base = remote?.headRevisionId || '';
 		const key = { hash: local.checksum, base, size: local.stat.size, parent, name: nameOf(path) };
 		const saved = state.get(path)?.transfer;
-		const checkpoint = local.stat.size > 1024 * 1024 ? {
+		const checkpoint = !this.encryption && local.stat.size > 1024 * 1024 ? {
 			url: saved && Object.entries(key).every(([k, v]) => saved[k as keyof typeof key] === v) ? saved.url : undefined,
 			async save(url?: string) {
 				const entry = state.get(path);
@@ -1503,8 +1505,8 @@ export class SyncEngine {
 			}
 		} : undefined;
 		const result = remote
-			? await this.client.updateFile(id, local.content, mime, progress, remote.headRevisionId, checkpoint)
-			: await this.client.uploadFile(nameOf(path), parent, local.content, mime, progress, id, checkpoint);
+			? await this.client.updateFile(id, local.content, mime, progress, remote.headRevisionId, checkpoint, local.checksum)
+			: await this.client.uploadFile(nameOf(path), parent, local.content, mime, progress, id, checkpoint, local.checksum);
 		if (result.id !== id || result.sha256Checksum !== local.checksum) throw new Error('Drive did not confirm the uploaded checksum.');
 		if (remote && state.get(path)?.upload) await this.auditUpload(path, result);
 		const head = await this.client.getFile(id);
@@ -2061,9 +2063,13 @@ export class SyncEngine {
 		return parent ? `${parent}/${name}` : name;
 	}
 
+	encryption?: EncryptionConfig;
+
 	private async ensureVaultRoot(name: string, selectedVault?: DriveFile) {
 		const state = this.stateManager;
 		const entry = state.get(ROOT);
+		const encrypted = this.encryption;
+		if (encrypted && (!this.client.vaultCipher || !sameEncryption(encrypted, this.client.vaultCipher.config))) throw new Error('Unlock your encrypted vault in Tether settings.');
 		let root: DriveFile | undefined;
 		let created = false;
 		const parent = this.folderId === 'root' ? (this.actualDriveRoot ||= (await this.client.getFile('root')).id) : this.folderId;
@@ -2073,7 +2079,7 @@ export class SyncEngine {
 			}
 			root = await this.client.getFile(entry.driveId);
 		} else if (this.selectedRootId) {
-			root = selectedVault?.id === this.selectedRootId ? selectedVault : await this.client.getFile(this.selectedRootId);
+			root = !encrypted && selectedVault?.id === this.selectedRootId ? selectedVault : await this.client.getFile(this.selectedRootId);
 		} else {
 			const folders = await this.client.listFolders(parent);
 			const matches = folders.filter(folder => folder.name.toLowerCase() === name.toLowerCase());
@@ -2083,7 +2089,7 @@ export class SyncEngine {
 			}
 			root = entry?.pendingCreate ? matches.find(folder => folder.id === entry.driveId) : matches[0];
 			if (!root) {
-				root = await this.createFolder(ROOT, name, parent);
+				root = await this.createFolder(ROOT, name, parent, encrypted ? encryptionProperties(encrypted) : undefined);
 				created = true;
 			}
 		}
@@ -2093,7 +2099,10 @@ export class SyncEngine {
 			throw new Error('The linked vault folder changed. Check your Drive folder and account.');
 		}
 		const protocol = root.properties?.tetherSync;
-		if (protocol && protocol !== '2' || !protocol && entry?.protocol) {
+		if (encrypted && (protocol !== ENCRYPTED_PROTOCOL || !sameEncryption(encrypted, encryptionConfig(root.properties)))) {
+			throw new Error('This folder is not the expected encrypted vault. No sync changes were made.');
+		}
+		if (!encrypted && (protocol && protocol !== '2' || !protocol && entry?.protocol)) {
 			throw new Error('Incompatible Drive vault. Check the Tether version on all devices.');
 		}
 		if (!protocol) {
@@ -2103,7 +2112,7 @@ export class SyncEngine {
 			root = await this.client.patchFile(root.id, { properties: { tetherSync: '2' } });
 		}
 		if (!entry?.protocol || entry.pendingCreate) {
-			state.set(ROOT, { driveId: root.id, lastSyncedMtime: 0, remoteMtime: root.modifiedTime, etag: '', folder: true, protocol: '2', remoteName: root.name });
+			state.set(ROOT, { driveId: root.id, lastSyncedMtime: 0, remoteMtime: root.modifiedTime, etag: '', folder: true, protocol: encrypted ? ENCRYPTED_PROTOCOL : '2', remoteName: root.name });
 			await state.save();
 		} else if (entry.remoteName !== root.name) {
 			state.set(ROOT, { ...entry, remoteName: root.name });
@@ -2112,7 +2121,7 @@ export class SyncEngine {
 		return root.id;
 	}
 
-	private async createFolder(path: string, name: string, parent: string) {
+	private async createFolder(path: string, name: string, parent: string, properties?: Record<string, string>) {
 		const state = this.stateManager;
 		const previous = state.get(path);
 		if (previous && !previous.pendingCreate && !previous.deletedAt) throw new Error(`Missing Drive folder: ${path}. Check access before retrying.`);
@@ -2122,7 +2131,7 @@ export class SyncEngine {
 			state.set(path, { driveId: reserved, folder: true, etag: '', lastSyncedMtime: 0, remoteMtime: '', pendingCreate: true });
 			await state.save();
 		}
-		return this.client.createFolder(name, parent, reserved);
+		return this.client.createFolder(name, parent, reserved, properties);
 	}
 
 	private async download(path: string, remoteFile: DriveFile, expectedLocal: Stat | null = null) {

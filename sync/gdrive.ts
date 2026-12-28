@@ -2,6 +2,7 @@ import { requestUrl, RequestUrlParam } from 'obsidian';
 import { OAuthManager, OAuthTokenResponse } from '../auth/oauth';
 import { syncDiagnostics } from './diagnostics';
 import type { Content } from './content';
+import { VaultCipher, ENCRYPTED_HEADER_PROPERTY, ENCRYPTED_MIME } from './encryption';
 
 export interface DriveFile {
 	id: string;
@@ -151,6 +152,34 @@ export class GoogleDriveClient {
 	refreshParams?: { refreshToken: string, clientId: string, clientSecret: string };
 	private refreshPromise?: Promise<void>;
 	private requestQueue = new RequestQueue();
+	// The unlocked key is never persisted in Drive credentials or sync state.
+	vaultCipher?: VaultCipher;
+	private decoded = new WeakSet<DriveFile>();
+	private headers = new Map<string, Awaited<ReturnType<VaultCipher['readHeader']>>>();
+
+	async decodeVaultFile(file: DriveFile): Promise<DriveFile> {
+		if (file.mimeType === 'application/vnd.google-apps.folder' || this.decoded.has(file)) return file;
+		const property = file.properties?.[ENCRYPTED_HEADER_PROPERTY];
+		if (!this.vaultCipher) {
+			if (property) throw new Error('Encrypted Drive file. Unlock its Tether vault before syncing.');
+			return file;
+		}
+		if (!property || file.mimeType !== ENCRYPTED_MIME) throw new Error('Unexpected unencrypted file in an encrypted vault. Move it outside the vault before syncing.');
+		const header = await this.vaultCipher.readHeader(file.id, property);
+		if (!file.size || Number(file.size) !== header.wireSize) throw new Error('Encrypted file metadata does not match its content length.');
+		// Never expose the plaintext digest to Google. The core compares only
+		// authenticated plaintext metadata after this boundary.
+		const result = { ...file, size: String(header.size), sha256Checksum: header.checksum, md5Checksum: undefined };
+		this.decoded.add(result);
+		this.headers.delete(file.id);
+		this.headers.set(file.id, header);
+		if (this.headers.size > 128) this.headers.delete(this.headers.keys().next().value!);
+		return result;
+	}
+
+	protected async decodeRevisionContent(fileId: string, bytes: ArrayBuffer): Promise<ArrayBuffer> {
+		return this.vaultCipher ? this.vaultCipher.open(fileId, bytes) : bytes;
+	}
 	get recentRateLimit() { return this.requestQueue.rateLimited; }
 	private folderIdReservations: Map<string, Promise<string>>;
 
@@ -478,16 +507,26 @@ export class GoogleDriveClient {
 	}
 
 	async listFilesPage(folderId: string, pageToken?: string): Promise<DriveFilePage> {
-		return this.listChildrenPage(folderId, false, pageToken);
+		const page = await this.listChildrenPage(folderId, false, pageToken);
+		const files: DriveFile[] = [];
+		// Bound crypto work even when Drive returns a 1,000-item page.
+		for (let start = 0; start < page.files.length; start += 8) {
+			files.push(...await Promise.all(page.files.slice(start, start + 8).map(file => this.decodeVaultFile(file))));
+		}
+		return { ...page, files };
 	}
 
 	async downloadFile(fileId: string): Promise<ArrayBuffer> {
 		const url = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
 		const response = await this.request({ url, method: 'GET' });
-		return response.arrayBuffer;
+		return this.decodeRevisionContent(fileId, response.arrayBuffer);
 	}
 
 	async getFile(fileId: string): Promise<DriveFile> {
+		return this.decodeVaultFile(await this.getRawFile(fileId));
+	}
+
+	private async getRawFile(fileId: string): Promise<DriveFile> {
 		const params = new URLSearchParams({ fields: DRIVE_FILE_FIELDS });
 		const response = await this.request({
 			url: `https://www.googleapis.com/drive/v3/files/${fileId}?${params.toString()}`,
@@ -523,6 +562,21 @@ export class GoogleDriveClient {
 	}
 
 	async downloadFileRange(fileId: string, start: number, end: number): Promise<DriveDownloadChunk> {
+		if (this.vaultCipher) {
+			if (!this.headers.has(fileId)) await this.getFile(fileId);
+			const header = this.headers.get(fileId);
+			if (!header) throw new Error('Encrypted file header unavailable.');
+			const content = await this.vaultCipher.openRange(fileId, header, start, end, async (lo, hi) => {
+				const response = await this.downloadRawRange(fileId, lo, hi);
+				if (response.status !== 206) throw new Error('Drive did not honor the encrypted byte range.');
+				return response.content;
+			});
+			return { content, status: 206 };
+		}
+		return this.downloadRawRange(fileId, start, end);
+	}
+
+	private async downloadRawRange(fileId: string, start: number, end: number): Promise<DriveDownloadChunk> {
 		const url = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
 		const response = await this.request({
 			url,
@@ -580,7 +634,7 @@ export class GoogleDriveClient {
 		};
 	}
 
-	async createFolder(name: string, parentId?: string, reservedId?: string): Promise<DriveFile> {
+	async createFolder(name: string, parentId?: string, reservedId?: string, properties?: Record<string, string>): Promise<DriveFile> {
 		const reservationKey = JSON.stringify([parentId || '', name.toLowerCase()]);
 		const reservation = reservedId ? Promise.resolve(reservedId) : this.reserveFolderId(reservationKey);
 		const id = await reservation;
@@ -588,7 +642,8 @@ export class GoogleDriveClient {
 			id,
 			name,
 			mimeType: 'application/vnd.google-apps.folder',
-			parents: parentId ? [parentId] : []
+			parents: parentId ? [parentId] : [],
+			...(properties ? { properties } : {})
 		};
 		const params = new URLSearchParams({ fields: DRIVE_FILE_FIELDS });
 
@@ -666,7 +721,7 @@ export class GoogleDriveClient {
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify(name ? { name } : {})
 		});
-		return response.json;
+		return this.decodeVaultFile(response.json);
 	}
 
 	async renameFile(fileId: string, name: string): Promise<DriveFile> {
@@ -677,17 +732,30 @@ export class GoogleDriveClient {
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({ name })
 		});
-		return response.json;
+		return this.decodeVaultFile(response.json);
 	}
 
-	async uploadFile(name: string, folderId: string, content: Content, mimeType = 'text/markdown', onProgress?: UploadProgressCallback, reservedId?: string, checkpoint?: UploadCheckpoint): Promise<DriveFile> {
-		const resumed = await this.resumeSavedUpload(checkpoint, content, mimeType, onProgress);
-		if (resumed) return resumed;
+	async uploadFile(name: string, folderId: string, content: Content, mimeType = 'text/markdown', onProgress?: UploadProgressCallback, reservedId?: string, checkpoint?: UploadCheckpoint, plaintextHash?: string): Promise<DriveFile> {
+		if (!this.vaultCipher) {
+			const resumed = await this.resumeSavedUpload(checkpoint, content, mimeType, onProgress);
+			if (resumed) return resumed;
+		}
+		const id = reservedId ?? await this.generateFileId();
+		const sealed = this.vaultCipher ? await this.vaultCipher.seal(id, content, plaintextHash || '') : undefined;
+		if (sealed) {
+			content = sealed.source; mimeType = ENCRYPTED_MIME;
+			// Retrying a persisted encrypted session would risk nonce reuse if
+			// the local file changed. Start a new revision with a fresh key.
+			checkpoint = undefined;
+			const callback = onProgress;
+			onProgress = (done, total) => callback?.(Math.floor(done / total * sealed.size), sealed.size);
+		}
 		const metadata = {
-			id: reservedId ?? await this.generateFileId(),
+			id,
 			name,
 			parents: [folderId],
-			mimeType
+			mimeType,
+			...(sealed ? { properties: { [ENCRYPTED_HEADER_PROPERTY]: sealed.property } } : {})
 		};
 		const contentLength = this.getContentLength(content);
 
@@ -708,10 +776,18 @@ export class GoogleDriveClient {
 		if (!uploadUrl) throw new Error('Failed to get resumable upload URL');
 
 		if (checkpoint) await checkpoint.save(this.validSessionUrl(uploadUrl));
-		return this.uploadResumableContent(uploadUrl, content, mimeType, onProgress, 0, checkpoint);
+		const result = await this.uploadResumableContent(uploadUrl, content, mimeType, onProgress, 0, checkpoint);
+		if (sealed && (result.properties?.[ENCRYPTED_HEADER_PROPERTY] !== sealed.property || result.sha256Checksum !== sealed.wireChecksum())) throw new Error('Drive did not confirm the encrypted upload.');
+		return this.decodeVaultFile(result);
 	}
 
-	async updateFile(fileId: string, content: Content, mimeType = 'text/markdown', onProgress?: UploadProgressCallback, baseRevision?: string, checkpoint?: UploadCheckpoint): Promise<DriveFile> {
+	async updateFile(fileId: string, content: Content, mimeType = 'text/markdown', onProgress?: UploadProgressCallback, baseRevision?: string, checkpoint?: UploadCheckpoint, plaintextHash?: string): Promise<DriveFile> {
+		const sealed = this.vaultCipher ? await this.vaultCipher.seal(fileId, content, plaintextHash || '') : undefined;
+		if (sealed) {
+			content = sealed.source; mimeType = ENCRYPTED_MIME; checkpoint = undefined;
+			const callback = onProgress;
+			onProgress = (done, total) => callback?.(Math.floor(done / total * sealed.size), sealed.size);
+		}
 		const resumed = await this.resumeSavedUpload(checkpoint, content, mimeType, onProgress);
 		if (resumed) return resumed;
 		const contentLength = this.getContentLength(content);
@@ -725,14 +801,16 @@ export class GoogleDriveClient {
 				'X-Upload-Content-Type': mimeType,
 				'X-Upload-Content-Length': String(contentLength),
 			},
-			body: JSON.stringify(baseRevision ? { properties: { tetherBaseRevision: baseRevision } } : {})
+			body: JSON.stringify(baseRevision || sealed ? { properties: { ...(baseRevision ? { tetherBaseRevision: baseRevision } : {}), ...(sealed ? { [ENCRYPTED_HEADER_PROPERTY]: sealed.property } : {}) } } : {})
 		});
 
 		const uploadUrl = initResponse.headers['location'] || initResponse.headers['Location'];
 		if (!uploadUrl) throw new Error('Failed to get resumable update URL');
 
 		if (checkpoint) await checkpoint.save(this.validSessionUrl(uploadUrl));
-		return this.uploadResumableContent(uploadUrl, content, mimeType, onProgress, 0, checkpoint);
+		const result = await this.uploadResumableContent(uploadUrl, content, mimeType, onProgress, 0, checkpoint);
+		if (sealed && (result.properties?.[ENCRYPTED_HEADER_PROPERTY] !== sealed.property || result.sha256Checksum !== sealed.wireChecksum())) throw new Error('Drive did not confirm the encrypted upload.');
+		return this.decodeVaultFile(result);
 	}
 
 	// Drive accepts stale If-Match values on resumable updates. Check the
@@ -881,7 +959,7 @@ export class GoogleDriveClient {
 			url: `https://www.googleapis.com/drive/v3/files/${id}?fields=${encodeURIComponent(DRIVE_FILE_FIELDS)}`,
 			method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(metadata)
 		});
-		return response.json;
+		return this.decodeVaultFile(response.json);
 	}
 
 	async trashFile(fileId: string): Promise<void> {

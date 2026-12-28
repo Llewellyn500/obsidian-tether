@@ -372,3 +372,5 @@
 .tether-preview-content { margin-top: 16px; }
 .tether-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; padding: 12px; border-radius: 6px; background: var(--background-secondary); color: var(--text-normal); font-family: var(--font-monospace); font-size: var(--font-text-size-smaller, 14px); line-height: 1.55; user-select: text; -webkit-user-select: text; }
 .is-mobile .tether-preview-content { padding-bottom: calc(104px + env(safe-area-inset-bottom,0px)); }
+
+.tether-encryption-modal input[type=password] { display: block; width: 100%; margin: .75em 0; }

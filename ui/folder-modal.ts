@@ -82,7 +82,7 @@ export class FolderSuggestModal extends Modal {
 			for (const folder of [...folders].sort((a,b) => Number(!!b.properties?.tetherSync) - Number(!!a.properties?.tetherSync) || a.name.localeCompare(b.name))) {
 				const row = new Setting(listEl).setName(folder.name);
 				rows.push({ name: folder.name.toLocaleLowerCase(), element: row.settingEl });
-				if (folder.properties?.tetherSync) row.setDesc('Tether vault');
+				if (folder.properties?.tetherSync) row.setDesc(folder.properties.tetherSync === '3' ? 'Encrypted Tether vault' : 'Tether vault');
 				row.addButton(b => b.setButtonText('Open').onClick(async () => {
 					if (this.selecting) return;
 					this.pathStack.push({ id: folder.id, name: folder.name });

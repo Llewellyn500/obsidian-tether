@@ -1,0 +1,171 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { VaultCipher, ENCRYPTED_CHUNK_BYTES, ENCRYPTED_HEADER_PROPERTY, encryptionConfig, encryptionProperties } from '../sync/encryption';
+import { GoogleDriveClient, GoogleDriveApiError, type DriveFile } from '../sync/gdrive';
+import { digest } from '../sync/content';
+import { ROOT } from '../sync/state';
+import { disposableVault } from './vault';
+
+const passphrase = 'example test passphrase only';
+const bytes = (text: string) => new TextEncoder().encode(text).buffer;
+const FOLDER = 'application/vnd.google-apps.folder';
+async function wire(cipher: VaultCipher, id: string, plain: ArrayBuffer) {
+	const sealed = await cipher.seal(id, plain, digest(plain));
+	const result = new Uint8Array(sealed.source.byteLength);
+	for (let start = 0; start < result.length; start += ENCRYPTED_CHUNK_BYTES) {
+		result.set(new Uint8Array(await sealed.source.read(start, Math.min(start + ENCRYPTED_CHUNK_BYTES, result.length))), start);
+	}
+	assert.equal(sealed.wireChecksum(), digest(result.buffer));
+	return { result, property: sealed.property };
+}
+
+test('encrypted format authenticates the whole file, header, every range and original file identity', async () => {
+	const cipher = await VaultCipher.create(passphrase), second = await VaultCipher.unlock(cipher.config, passphrase);
+	await assert.rejects(VaultCipher.unlock(cipher.config, 'wrong passphrase'), /does not unlock/);
+	assert.deepEqual(encryptionConfig(encryptionProperties(cipher.config)), cipher.config);
+	for (const plain of [bytes('private note'), new ArrayBuffer(0), new Uint8Array(ENCRYPTED_CHUNK_BYTES * 2 + 73).map((_, i) => i % 251).buffer]) {
+		const { result, property } = await wire(cipher, 'test-file-id', plain);
+		assert.ok(property.length + ENCRYPTED_HEADER_PROPERTY.length <= 124);
+		const header = await second.readHeader('test-file-id', property);
+		assert.equal(header.size, plain.byteLength); assert.equal(header.checksum, digest(plain));
+		assert.deepEqual(await second.open('test-file-id', result.buffer), plain);
+		const another = await wire(cipher, 'test-file-id', plain);
+		assert.notDeepEqual(result, another.result, 'same content uses a fresh revision key');
+		await assert.rejects(second.open('other-id', result.buffer), /authentication/);
+		const corrupted = result.slice(); corrupted[corrupted.length - 1] ^= 1;
+		await assert.rejects(second.open('test-file-id', corrupted.buffer), /authentication/);
+		await assert.rejects(second.open('test-file-id', result.buffer.slice(0, -1)), /authentication/);
+		if (plain.byteLength > ENCRYPTED_CHUNK_BYTES) {
+			const lo = ENCRYPTED_CHUNK_BYTES - 19, hi = ENCRYPTED_CHUNK_BYTES + 103;
+			assert.deepEqual(await second.openRange('test-file-id', header, lo, hi, async (start, end) => result.buffer.slice(start, end + 1)), plain.slice(lo, hi + 1));
+			await assert.rejects(second.openRange('test-file-id', header, lo, hi, async (start, end) => {
+				const range = new Uint8Array(result.buffer.slice(start, end + 1)); range[range.length - 1] ^= 1; return range.buffer;
+			}), /authentication/);
+		}
+	}
+});
+
+test('encrypted streaming upload reads a sequential bounded source and fails before final commit on changed content', async () => {
+	const cipher = await VaultCipher.create(passphrase);
+	const original = new Uint8Array(ENCRYPTED_CHUNK_BYTES * 4 + 3).fill(23);
+	const source = { byteLength: original.length, read: async (start: number, end: number) => {
+		assert.ok(end - start <= ENCRYPTED_CHUNK_BYTES);
+		const part = original.slice(start, end); if (end === original.length) part[0] ^= 1; return part.buffer;
+	}};
+	const sealed = await cipher.seal('file', source, digest(original.buffer));
+	await assert.rejects(async () => {
+		for (let s = 0; s < sealed.source.byteLength; s += ENCRYPTED_CHUNK_BYTES) await sealed.source.read(s, Math.min(s + ENCRYPTED_CHUNK_BYTES, sealed.source.byteLength));
+	}, /changed while encrypting/);
+});
+
+// Transport fixture exercises the actual Drive client and sync engine, including
+// resumable HTTP payloads and change pages. It never reaches a real account.
+class Transport {
+	files = new Map<string, DriveFile>();
+	contents = new Map<string, ArrayBuffer>();
+	revisions = new Map<string, string[]>();
+	events: string[] = [];
+	sessions = new Map<string, { meta: DriveFile; data: Uint8Array; position: number; }>();
+	next = 0;
+	constructor() { this.files.set('parent', { id: 'parent', name: 'Parent', mimeType: FOLDER, modifiedTime: '2026-01-01' }); }
+	set(file: DriveFile) { this.files.set(file.id, file); this.events.push(file.id); return file; }
+	client(cipher?: VaultCipher) {
+		const api = new GoogleDriveClient('not-a-token'); api.vaultCipher = cipher;
+		(api as any).request = async ({ url, method = 'GET', body, headers }: any) => {
+			const u = new URL(url), path = u.pathname;
+			const json = (value: unknown) => ({ json: value, status: 200 });
+			const get = (id: string) => { const f = this.files.get(id); if (!f) throw new GoogleDriveApiError(404, 'missing'); return f; };
+			if (path.endsWith('/generateIds')) return json({ ids: ['item-' + (++this.next)] });
+			if (path.endsWith('/startPageToken')) return json({ startPageToken: String(this.events.length) });
+			if (path.endsWith('/changes')) return json({ changes: [...new Set(this.events.slice(Number(u.searchParams.get('pageToken'))))].map(fileId => ({fileId, file: get(fileId)})), newStartPageToken: String(this.events.length) });
+			if (path.startsWith('/upload/') && method !== 'PUT') {
+				const id = path.split('/').pop()!;
+				const metadata = JSON.parse(body);
+				const meta = method === 'PATCH' ? { ...get(id), ...metadata, properties: { ...get(id).properties, ...metadata.properties } } : metadata;
+				const key = 'upload-' + (++this.next);
+				this.sessions.set(key, { meta, position: 0, data: new Uint8Array(Number(headers['X-Upload-Content-Length'])) });
+				return { headers: { location: 'https://www.googleapis.com/upload/drive/v3/files/' + key } };
+			}
+			if (path.startsWith('/upload/') && method === 'PUT') {
+				const session = this.sessions.get(path.split('/').pop()!)!;
+				const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(headers['Content-Range'])!;
+				assert.equal(Number(range[1]), session.position);
+				session.data.set(new Uint8Array(body), session.position); session.position = Number(range[2]) + 1;
+				if (session.position < session.data.length) return { status: 308, headers: { range: 'bytes=0-' + (session.position - 1) } };
+				const revision = 'rev-' + this.events.length;
+				const result = this.set({ ...session.meta, modifiedTime: new Date(1_700_000_000_000 + this.events.length * 1000).toISOString(),
+					headRevisionId: revision, size: String(session.data.length), sha256Checksum: digest(session.data.buffer) });
+				this.contents.set(result.id, session.data.buffer);
+				this.revisions.set(result.id, [...(this.revisions.get(result.id) || []), revision]);
+				return json(result);
+			}
+			if (path === '/drive/v3/files' && method === 'POST') return json(this.set({ ...JSON.parse(body), modifiedTime: '2026-01-01' }));
+			if (path === '/drive/v3/files') {
+				const q = u.searchParams.get('q') || '', parent = /^'([^']+)' in parents/.exec(q)?.[1];
+				return json({ files: [...this.files.values()].filter(f => f.parents?.includes(parent!) && !f.trashed && (!q.includes('mimeType =') || f.mimeType === FOLDER)) });
+			}
+			const parts = path.split('/'), id = parts[4];
+			if (parts[5] === 'revisions') return json({ revisions: (this.revisions.get(id) || []).map(id => ({ id })) });
+			if (method === 'PATCH') {
+				const old = get(id), updated = JSON.parse(body);
+				return json(this.set({ ...old, ...updated, ...(u.searchParams.has('addParents') ? { parents: [u.searchParams.get('addParents')!] } : {}) }));
+			}
+			if (u.searchParams.get('alt') === 'media') {
+				const content = this.contents.get(id)!;
+				if (headers?.Range) {
+					const match = /^bytes=(\d+)-(\d+)$/.exec(headers.Range)!;
+					return { status: 206, arrayBuffer: content.slice(Number(match[1]), Number(match[2]) + 1) };
+				}
+				return { status: 200, arrayBuffer: content };
+			}
+			return json(get(id));
+		};
+		return api;
+	}
+}
+
+test('new encrypted vault restores on another device, uses encrypted revisions and rejects old clients', async t => {
+	const cipher = await VaultCipher.create(passphrase), storage = new Transport();
+	const a = await disposableVault(storage.client(cipher), 'parent'), b = await disposableVault(storage.client(await VaultCipher.unlock(cipher.config, passphrase)), 'parent');
+	const old = await disposableVault(storage.client(), 'parent');
+	t.after(async () => { await a.cleanup(); await b.cleanup(); await old.cleanup(); });
+	const left = await a.restart(); left.encryption = cipher.config; left.createNewVault = true;
+	const large = new Uint8Array(5 * 1024 * 1024 + 7).fill(27).buffer;
+	await a.adapter.write('Note.md', 'secret top\nsecret bottom\n'); await a.adapter.writeBinary('attachment.bin', large);
+	await a.adapter.write('Empty.md', '');
+	await left.sync();
+	assert.equal(left.stats.status, 'Synced');
+	const root = left.stateManager.get(ROOT)!.driveId;
+	assert.equal(storage.files.get(root)!.properties?.tetherSync, '3');
+	const note = left.stateManager.get('Note.md')!.driveId;
+	assert.notEqual(digest(storage.contents.get(note)!), digest(bytes('secret top\nsecret bottom\n')));
+	assert.ok(!JSON.stringify(storage.files.get(note)).includes(digest(bytes('secret top\nsecret bottom\n'))));
+	assert.ok(!new TextDecoder().decode(storage.contents.get(note)!).includes('secret'));
+	const right = await b.restart(); right.encryption = cipher.config; right.selectedRootId = root;
+	await right.sync();
+	assert.equal(await b.adapter.read('Note.md'), 'secret top\nsecret bottom\n');
+	assert.equal(await b.adapter.read('Empty.md'), '');
+	assert.equal(digest(await b.adapter.readBinary('attachment.bin')), digest(large));
+	await a.adapter.write('Note.md', 'new top\nsecret bottom\n'); await left.queueChange('Note.md', {kind:'write'}); await left.sync();
+	await right.sync(); assert.equal(await b.adapter.read('Note.md'), 'new top\nsecret bottom\n');
+	const oldEngine = await old.restart(); oldEngine.selectedRootId = root;
+	await assert.rejects(oldEngine.sync(), /Incompatible Drive vault/);
+	assert.equal(await old.adapter.exists('Note.md'), false);
+	const locked = await old.restart(); locked.encryption = cipher.config; locked.selectedRootId = root;
+	await assert.rejects(locked.sync(), /Unlock your encrypted vault/);
+});
+
+test('encrypted restore never overwrites a readable local file with unauthenticated content', async t => {
+	const cipher = await VaultCipher.create(passphrase), storage = new Transport();
+	const a = await disposableVault(storage.client(cipher), 'parent'), b = await disposableVault(storage.client(cipher), 'parent');
+	t.after(async () => { await a.cleanup(); await b.cleanup(); });
+	const left = await a.restart(); left.encryption = cipher.config; left.createNewVault = true;
+	await a.adapter.write('Note.md', 'initial data'); await left.sync();
+	const right = await b.restart(); right.encryption = cipher.config; right.selectedRootId = left.stateManager.get(ROOT)!.driveId; await right.sync();
+	await a.adapter.write('Note.md', 'new private data'); await left.queueChange('Note.md', {kind:'write'}); await left.sync();
+	const id = left.stateManager.get('Note.md')!.driveId;
+	const tampered = new Uint8Array(storage.contents.get(id)!); tampered[tampered.length - 1] ^= 1;
+	await assert.rejects(right.sync(), /authentication/);
+	assert.equal(await b.adapter.read('Note.md'), 'initial data');
+	assert.equal(await b.adapter.exists('Note.md.tether-part'), false);
+});

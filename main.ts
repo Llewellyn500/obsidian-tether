@@ -5,6 +5,8 @@ import { SyncEngine, SyncMode, SyncStoppedError } from './sync/engine';
 import { showSelectableText } from './ui/selectable-text';
 import { FolderSuggestModal } from './ui/folder-modal';
 import { SetupGuideModal } from './ui/setup-guide';
+import { VaultCipher, encryptionConfig, ENCRYPTED_PROTOCOL, type EncryptionConfig } from './sync/encryption';
+import { requestVaultPassphrase } from './ui/encryption-modal';
 import { renderVaultSettings } from './ui/vault-settings';
 import { OAuthManager, OAuthTokenResponse } from './auth/oauth';
 import { SyncStatusView, ConflictView, VIEW_TYPE_SYNC_STATUS, VIEW_TYPE_CONFLICTS } from './ui/sync-view';
@@ -34,6 +36,7 @@ interface GoogleDriveSyncSettings {
 	folderName: string;
 	vaultRootId: string;
 	vaultMode: 'legacy' | 'new' | 'existing';
+	encryption?: EncryptionConfig;
 	syncInterval: number;
 	pollPolicyVersion: number;
 	syncOnStartup: boolean;
@@ -81,6 +84,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 	private lastActivityAt = Date.now();
 	private disposed = false;
 	private settingTab?: GoogleDriveSyncSettingTab;
+	private vaultCipher?: VaultCipher;
 	private folderIdReservations = new Map<string, Promise<string>>();
 
 	async onload() {
@@ -243,6 +247,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			},
 			this.folderIdReservations
 		);
+		this.client.vaultCipher = this.vaultCipher;
 	}
 
 	setupSyncEngine() {
@@ -269,13 +274,43 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		}
 		this.syncEngine.selectedRootId = this.settings.vaultRootId;
 		this.syncEngine.createNewVault = this.settings.vaultMode === 'new';
+		this.syncEngine.encryption = this.settings.encryption;
+		if (this.encryptionLocked()) this.syncEngine.updateStatus('Vault locked', undefined, true);
+	}
+
+	encryptionLocked() {
+		return (!!this.settings.encryption || this.stateManager?.get(ROOT)?.protocol === ENCRYPTED_PROTOCOL) && !this.vaultCipher;
+	}
+
+	async unlockVault() {
+		if (this.isSyncing || this.activeSync) throw new Error('Wait for the current sync to finish.');
+		const config = this.settings.encryption;
+		if (!config) throw new Error('Encryption settings are missing. Reconnect this encrypted vault on a fresh local vault.');
+		const key = await VaultCipher.unlock(config, await requestVaultPassphrase(this.app, false));
+		if (this.isSyncing || this.activeSync || this.settings.encryption !== config) throw new Error('Vault settings changed. Try again.');
+		this.vaultCipher = key;
+		this.initializeClient(); this.setupSyncEngine();
+		this.syncEngine.updateStatus('Idle', undefined, true);
+		this.refreshStatusViews(); this.wakeSync();
+	}
+
+	lockVault() {
+		if (this.isSyncing || this.activeSync) throw new Error('Wait for the current sync to finish.');
+		this.clearAutomaticSyncTimers();
+		this.vaultCipher = undefined;
+		if (this.client) this.client.vaultCipher = undefined;
+		this.initializeClient();
+		this.setupSyncEngine();
+		this.refreshStatusViews();
+
 	}
 
 	async saveSettings() {
 		const hadStartupPullPending = this.startupPullTimeoutId !== null;
 		const old = await this.loadData();
 		const folderChanged = !!this.settings.folderId && (this.settings.folderId !== old?.folderId ||
-			this.settings.vaultRootId !== (old?.vaultRootId || '') || this.settings.vaultMode !== (old?.vaultMode || 'legacy'));
+			this.settings.vaultRootId !== (old?.vaultRootId || '') || this.settings.vaultMode !== (old?.vaultMode || 'legacy') ||
+			JSON.stringify(this.settings.encryption) !== JSON.stringify(old?.encryption));
 		if (folderChanged) {
 			this.settings.initialPullComplete = false;
 		}
@@ -303,16 +338,17 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		this.refreshAutomaticSyncTimers(shouldKeepStartupPullPending);
 	}
 
-	async selectVault(folder: DriveFile, mode: 'new' | 'existing') {
+	async selectVault(folder: DriveFile, mode: 'new' | 'existing', encryptedNew = false) {
 		if (this.isSyncing) throw new Error('Wait for the current sync to finish.');
 		if (this.settings.folderId && this.stateManager.pending.size) throw new Error('Resolve or sync all pending changes before changing vaults.');
 		const selected = await this.client.getFile(folder.id);
 		if (selected.trashed || selected.mimeType !== 'application/vnd.google-apps.folder') throw new Error('Choose an available Drive folder.');
 		if (mode === 'existing' && !selected.parents?.length) throw new Error('Choose the folder containing the vault, not My Drive itself.');
-		if (mode === 'existing' && selected.properties?.tetherSync && selected.properties.tetherSync !== '2') {
+		if (mode === 'existing' && selected.properties?.tetherSync && selected.properties.tetherSync !== '2' && selected.properties.tetherSync !== ENCRYPTED_PROTOCOL) {
 			throw new Error('This vault uses an incompatible Tether version.');
 		}
 		if (mode === 'new') {
+			if (selected.properties?.tetherSync) throw new Error('Choose a parent folder, not a linked vault.');
 			const children = await this.client.listFolders(selected.id);
 			if (children.some(item => item.name.toLowerCase() === this.app.vault.getName().toLowerCase())) {
 				throw new Error('A vault with this name already exists here. Choose Use existing vault instead.');
@@ -325,8 +361,15 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			throw new Error('This local vault is already linked. Create an empty Obsidian vault to connect to a different Drive vault.');
 		}
 		if (currentRoot && mode === 'existing' && currentRoot === selected.id) return;
+		const config = mode === 'existing' ? encryptionConfig(selected.properties) : undefined;
+		const cipher = config ? await VaultCipher.unlock(config, await requestVaultPassphrase(this.app, false))
+			: mode === 'new' && encryptedNew ? await VaultCipher.create(await requestVaultPassphrase(this.app, true)) : undefined;
+		if (this.isSyncing || this.activeSync || (this.settings.folderId && this.stateManager.pending.size)) throw new Error('Sync or edits started during selection. Try again after saving.');
 		this.clearAutomaticSyncTimers();
 		const previousSettings = { ...this.settings };
+		const previousCipher = this.vaultCipher;
+		this.vaultCipher = cipher;
+		this.settings.encryption = cipher?.config;
 		this.settings.folderId = mode === 'existing' ? selected.parents![0] : selected.id;
 		this.settings.folderName = selected.name;
 		this.settings.vaultRootId = mode === 'existing' ? selected.id : '';
@@ -334,7 +377,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		this.settings.syncPaused = false;
 		this.settings.syncOnStartup = true;
 		if (this.settings.syncInterval <= 0) this.settings.syncInterval = DEFAULT_CLOUD_CHECK_MINUTES;
-		try { await this.saveSettings(); } catch (error) { this.settings = previousSettings; throw error; }
+		try { await this.saveSettings(); } catch (error) { this.settings = previousSettings; this.vaultCipher = previousCipher; this.initializeClient(); this.setupSyncEngine(); throw error; }
 		void this.initialSync(mode === 'existing' ? selected : undefined);
 	}
 
@@ -524,6 +567,11 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 	}
 
 	private async runSyncPass(mode: SyncMode, options: RunOptions): Promise<boolean> {
+		if (this.encryptionLocked()) {
+			this.syncEngine?.updateStatus('Vault locked', undefined, true);
+			if (!options.silent) new Notice('Unlock your encrypted vault in Tether settings.');
+			return false;
+		}
 		if (this.isSyncing) {
 			if (!options.silent) new Notice('Tether is already checking or syncing your changes.');
 			return false;
@@ -614,7 +662,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 	}
 
 	private backgroundSyncEnabled(): boolean {
-		return !this.disposed && !this.settings.syncPaused && !!this.settings.accessToken && !!this.settings.folderId &&
+		return !this.disposed && !this.encryptionLocked() && !this.settings.syncPaused && !!this.settings.accessToken && !!this.settings.folderId &&
 			this.settings.syncInterval > 0;
 	}
 
@@ -632,7 +680,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		this.clearStartupPullTimeout();
 		this.clearBackgroundSyncInterval();
 
-		if (this.settings.syncPaused || !this.settings.accessToken || !this.settings.folderId) return;
+		if (this.encryptionLocked() || this.settings.syncPaused || !this.settings.accessToken || !this.settings.folderId) return;
 
 		this.startupPullTimeoutId = window.setTimeout(async () => {
 			this.startupPullTimeoutId = null;
@@ -817,17 +865,30 @@ class GoogleDriveSyncSettingTab extends PluginSettingTab {
 			: settings.vaultMode === 'new' ? this.app.vault.getName() : settings.folderName;
 		const state = { selected: !!settings.folderId, linked, name, syncing: this.plugin.isSyncing && (!linked || !settings.initialPullComplete),
 			failed: !this.plugin.isSyncing && this.plugin.syncEngine?.stats.status === 'Failed',
-			driveId: linked ? root?.driveId : undefined };
+			driveId: linked ? root?.driveId : undefined, encrypted: !!settings.encryption, locked: this.plugin.encryptionLocked() };
 		const signature = JSON.stringify(state);
 		if (signature === this.vaultSignature) return;
 		this.vaultSignature = signature;
-		renderVaultSettings(section, state, async mode => {
+		const choose = async (mode: 'new' | 'existing', encrypted = false) => {
 			if (!(await this.plugin.ensureValidSession(true))) { this.display(); return; }
 			new FolderSuggestModal(this.app, this.plugin.client, async folder => {
-				await this.plugin.selectVault(folder, mode);
+				await this.plugin.selectVault(folder, mode, encrypted);
 				this.display();
 			}, mode).open();
-		}, id => window.open('https://drive.google.com/open?id=' + encodeURIComponent(id)));
+		};
+		renderVaultSettings(section, state, choose, id => window.open('https://drive.google.com/open?id=' + encodeURIComponent(id)));
+		if (state.encrypted || state.locked) {
+			new Setting(section).setName(state.locked ? 'Encrypted vault locked' : 'Content encryption enabled')
+				.setDesc(state.locked ? 'Unlock once per Obsidian session to sync. Local notes remain readable.' : 'Drive only receives encrypted contents. File and folder names remain visible.')
+				.addButton(button => button.setButtonText(state.locked ? 'Unlock' : 'Lock sync').onClick(async () => {
+					try { if (state.locked) await this.plugin.unlockVault(); else this.plugin.lockVault(); this.display(); }
+					catch (error) { new Notice(error instanceof Error ? error.message : String(error)); }
+				}));
+		} else if (!state.selected) {
+			new Setting(section).setName('Start a new encrypted vault')
+				.setDesc('Optional. Encrypt file contents before uploading to a separate new Drive folder. Existing vaults will not be converted in place.')
+				.addButton(button => button.setButtonText('Create encrypted vault').onClick(() => { void choose('new', true); }));
+		}
 	}
 
 	display(): void {
