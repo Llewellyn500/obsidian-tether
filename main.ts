@@ -1,6 +1,6 @@
 import { App, Plugin, PluginSettingTab, Setting, Notice, addIcon, WorkspaceLeaf, TAbstractFile, TFile, Modal, Platform } from 'obsidian';
 import { StateManager, ROOT } from './sync/state';
-import { GoogleDriveClient, DriveFile, isSessionExpiredError } from './sync/gdrive';
+import { GoogleDriveClient, DriveFile, GoogleDriveApiError, isSessionExpiredError } from './sync/gdrive';
 import { SyncEngine, SyncMode, SyncStoppedError } from './sync/engine';
 import type { HistorySnapshot } from './sync/engine';
 import type { DriveRevision } from './sync/gdrive';
@@ -12,6 +12,7 @@ import { VaultCipher, encryptionConfig, ENCRYPTED_PROTOCOL, type EncryptionConfi
 import { requestVaultPassphrase } from './ui/encryption-modal';
 import { renderVaultSettings } from './ui/vault-settings';
 import { OAuthManager, OAuthTokenResponse } from './auth/oauth';
+import { checkLoginTokens, importCredentials, parseLoginResponse, validateCredentials } from './auth/setup';
 import { SyncStatusView, ConflictView, VIEW_TYPE_SYNC_STATUS, VIEW_TYPE_CONFLICTS } from './ui/sync-view';
 import type { Review, ReviewChoice } from './ui/conflict-view';
 import { ConflictFileView, VIEW_TYPE_CONFLICT_FILE } from './ui/conflict-file-view';
@@ -34,6 +35,7 @@ interface GoogleDriveSyncSettings {
 	clientSecret: string;
 	codeVerifier: string;
 	authState: string;
+	authStartedAt: number;
 	userEmail: string;
 	folderId: string;
 	folderName: string;
@@ -56,6 +58,7 @@ const DEFAULT_SETTINGS: GoogleDriveSyncSettings = {
 	clientSecret: '',
 	codeVerifier: '',
 	authState: '',
+	authStartedAt: 0,
 	userEmail: '',
 	folderId: '',
 	folderName: '',
@@ -88,6 +91,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 	private disposed = false;
 	private settingTab?: GoogleDriveSyncSettingTab;
 	private vaultCipher?: VaultCipher;
+	private loginBusy = false;
 	private folderIdReservations = new Map<string, Promise<string>>();
 
 	async onload() {
@@ -195,6 +199,15 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		// Add settings tab
 		this.settingTab = new GoogleDriveSyncSettingTab(this.app, this);
 		this.addSettingTab(this.settingTab);
+		this.registerObsidianProtocolHandler('tether-oauth', async params => {
+			// The callback contains no vault name. Only the vault with the matching
+			// pending state and PKCE verifier can complete it.
+			const response = new URLSearchParams();
+			for (const key of ['code', 'state', 'error']) {
+				if (typeof params[key] === 'string') response.set(key, params[key]);
+			}
+			await this.finalizeLogin(response);
+		});
 
 		if (shouldScheduleStartupPull) {
 			this.scheduleStartupPullSync();
@@ -465,6 +478,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		this.settings.refreshToken = '';
 		this.settings.codeVerifier = '';
 		this.settings.authState = '';
+		this.settings.authStartedAt = 0;
 		this.settings.userEmail = '';
 		await this.saveSettings();
 
@@ -811,96 +825,100 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		}
 	}
 
-	async startLogin() {
-		if (!this.settings.clientId || !this.settings.clientSecret) {
-			new Notice('Add your Google client ID and secret before opening the login page.');
-			return;
+	async setGoogleCredentials(clientId: string, clientSecret: string) {
+		if (this.settings.accessToken || this.isSyncing || this.loginBusy) {
+			throw new Error('Log out and let any active sync finish before changing credentials.');
 		}
-
-		const verifier = await OAuthManager.generateCodeVerifier();
-		const authState = await OAuthManager.generateCodeVerifier();
-		this.settings.codeVerifier = verifier;
-		this.settings.authState = authState;
-		await this.saveSettings();
-
-		const challenge = await OAuthManager.generateCodeChallenge(verifier);
-		const url = await OAuthManager.getAuthUrl(this.settings.clientId, challenge, authState);
-		
-		const opened = window.open(url, '_blank');
-		if (!opened) {
-			showSelectableText(this.app, 'Google sign-in', 'If the login page did not open, copy this link into your browser.', url, 5);
-		}
+		const credentials = validateCredentials(clientId, clientSecret);
+		const previous = { ...this.settings };
+		this.loginBusy = true;
+		Object.assign(this.settings, credentials, {
+			codeVerifier: '', authState: '', authStartedAt: 0, refreshToken: ''
+		});
+		try { await this.saveSettings(); }
+		catch (error) { this.settings = previous; throw error; }
+		finally { this.loginBusy = false; }
 	}
 
-	async finalizeLogin(input: string) {
+	async startLogin() {
+		if (this.loginBusy || this.settings.accessToken) return;
+		this.loginBusy = true;
 		try {
-			const params = this.extractOAuthParams(input);
-			const oauthError = params.get('error');
-			if (oauthError) {
-				throw new Error(params.get('error_description') || oauthError);
+			validateCredentials(this.settings.clientId, this.settings.clientSecret);
+			const verifier = await OAuthManager.generateCodeVerifier();
+			const authState = await OAuthManager.generateCodeVerifier();
+			const challenge = await OAuthManager.generateCodeChallenge(verifier);
+			const url = await OAuthManager.getAuthUrl(this.settings.clientId, challenge, authState);
+			this.settings.codeVerifier = verifier;
+			this.settings.authState = authState;
+			this.settings.authStartedAt = Date.now();
+			await this.saveSettings();
+			const opened = window.open(url, '_blank');
+			if (!opened) {
+				showSelectableText(this.app, 'Google sign-in', 'If the login page did not open, copy this link into your browser.', url, 5);
 			}
+		} catch (error) {
+			new Notice(error instanceof Error ? error.message : 'Could not start Google sign-in.');
+		} finally { this.loginBusy = false; }
+	}
 
-			let code = params.get('code') || input.trim();
-			const returnedState = params.get('state');
-			if (returnedState && this.settings.authState && returnedState !== this.settings.authState) {
-				throw new Error('Authorization response did not match this login attempt. Please start login again.');
+	async finalizeLogin(input: string | URLSearchParams): Promise<boolean> {
+		if (this.loginBusy || this.settings.accessToken) return false;
+		this.loginBusy = true;
+		try {
+			const code = parseLoginResponse(input, this.settings);
+			const attempt = { ...this.settings };
+			const tokens = await OAuthManager.exchangeCodeForToken(code, attempt.codeVerifier,
+				attempt.clientId, attempt.clientSecret);
+			// Do not persist a partial authorization or start sync until Drive works.
+			checkLoginTokens(tokens);
+			const candidate = new GoogleDriveClient(tokens.access_token);
+			const [userInfo] = await Promise.all([candidate.getUserInfo(), candidate.getStartPageToken()]);
+			if (!userInfo?.email) throw new Error('Google did not return an account email.');
+			const linkedEntry = this.stateManager.get(ROOT);
+			const linkedRoot = attempt.folderId && (attempt.vaultRootId || (!linkedEntry?.pendingCreate && linkedEntry?.driveId) || attempt.folderId);
+			if (linkedRoot) {
+				try {
+					const folder = await candidate.getFile(linkedRoot);
+					if (folder.trashed || folder.mimeType !== 'application/vnd.google-apps.folder') throw new Error();
+				} catch {
+					throw new Error('This account cannot access the linked Drive vault. Sign in with the account that owns it.');
+				}
 			}
-			code = decodeURIComponent(code);
-			
-			const tokens = await OAuthManager.exchangeCodeForToken(
-				code, 
-				this.settings.codeVerifier, 
-				this.settings.clientId, 
-				this.settings.clientSecret
-			);
-			
+			if (this.disposed || this.settings.authState !== attempt.authState ||
+				this.settings.clientId !== attempt.clientId || this.settings.clientSecret !== attempt.clientSecret) {
+				throw new Error('Google sign-in changed before it finished. Please try again.');
+			}
+			const previous = { ...this.settings };
+			this.settings.refreshToken = '';
 			this.applyTokenResponse(tokens);
 			this.settings.codeVerifier = '';
 			this.settings.authState = '';
-			
-			const client = new GoogleDriveClient(tokens.access_token);
-			const userInfo = await client.getUserInfo();
+			this.settings.authStartedAt = 0;
 			this.settings.userEmail = userInfo.email;
-
-			await this.saveSettings();
-			new Notice(`Successfully logged in as ${userInfo.email}!`);
+			try { await this.saveSettings(); } catch (error) { this.settings = previous; throw error; }
+			new Notice('Successfully logged in as ' + userInfo.email + '!');
+			if (this.settingTab) {
+				this.settingTab.authCode = '';
+				this.settingTab.display();
+			}
+			return true;
 		} catch (error) {
-			console.error('Login failed', error);
-			new Notice('Login failed: ' + (error instanceof Error ? error.message : String(error)));
-		}
+			// Never log OAuth codes, tokens or credentials in diagnostics.
+			const message = error instanceof GoogleDriveApiError && error.hint
+				? error.hint
+				: error instanceof Error ? error.message : 'Please start sign-in again.';
+			new Notice('Login failed: ' + message, 10000);
+			return false;
+		} finally { this.loginBusy = false; }
 	}
 
-	private extractOAuthParams(input: string): URLSearchParams {
-		const trimmed = input.trim();
-
-		try {
-			const url = new URL(trimmed);
-			const params = new URLSearchParams(url.search);
-
-			if (url.hash) {
-				const hashParams = new URLSearchParams(url.hash.slice(1));
-				hashParams.forEach((value, key) => params.set(key, value));
-			}
-
-			return params;
-		} catch (e) {
-			const normalized = trimmed.startsWith('?') || trimmed.startsWith('#')
-				? trimmed.slice(1)
-				: trimmed;
-
-			if (normalized.includes('=')) {
-				return new URLSearchParams(normalized);
-			}
-
-			return new URLSearchParams({ code: normalized });
-		}
-	}
 }
 
 class GoogleDriveSyncSettingTab extends PluginSettingTab {
 	plugin: GoogleDriveSyncPlugin;
 	authCode: string = '';
-	private showCredentials = false;
+	private editingCredentials = false;
 	private vaultSection?: HTMLElement;
 	private vaultSignature = '';
 
@@ -963,82 +981,91 @@ class GoogleDriveSyncSettingTab extends PluginSettingTab {
 		const step1 = containerEl.createEl('div', { cls: 'gdrive-setup-step' });
 		step1.createEl('h3', { text: 'Google Cloud credentials' });
 		
-		const hasKeys = this.plugin.settings.clientId && this.plugin.settings.clientSecret;
-		
-		if (hasKeys) {
+		const hasKeys = !!(this.plugin.settings.clientId && this.plugin.settings.clientSecret);
+		if (hasKeys && !this.editingCredentials) {
 			new Setting(step1)
 				.setName('Credentials configured')
-				.setDesc('Your Client ID and Secret are configured.')
+				.setDesc('Reuse the same Google Cloud credentials for your other vaults and devices.')
 				.addButton(btn => btn
 					.setButtonText('Edit Keys')
-					.onClick(() => {
-						this.plugin.settings.clientId = '';
-						this.plugin.settings.clientSecret = '';
-						this.showCredentials = false;
-						this.display();
-					}));
+					.setDisabled(!!this.plugin.settings.accessToken)
+					.onClick(() => { this.editingCredentials = true; this.display(); }));
 			new Setting(step1)
-				.setName('Another vault setup')
-				.setDesc('Show your saved Client ID and Secret to paste into Tether on another vault or device.')
-				.addButton(btn => btn
-					.setButtonText(this.showCredentials ? 'Hide credentials' : 'Show credentials')
-					.onClick(() => {
-						this.showCredentials = !this.showCredentials;
-						this.display();
-					}));
-			if (this.showCredentials) {
-				new Setting(step1)
-					.setName('Client ID')
-					.addText(text => text
-						.setValue(this.plugin.settings.clientId)
-						.setDisabled(true));
-				new Setting(step1)
-					.setName('Client Secret')
-					.addText(text => text
-						.setValue(this.plugin.settings.clientSecret)
-						.setDisabled(true));
-				new Setting(step1)
-					.setName('Use credentials on another device')
-					.addButton(btn => btn
-						.setButtonText('Select credentials')
-						.onClick(() => showSelectableText(this.app, 'Google credentials',
-							'Copy these values only to your own devices.',
-							`Client ID: ${this.plugin.settings.clientId}\nClient Secret: ${this.plugin.settings.clientSecret}`, 4)));
-			}
+				.setName('Another vault or device')
+				.setDesc('Transfer your OAuth client credentials privately. Each device signs in separately.')
+				.addButton(btn => btn.setButtonText('Copy credentials').onClick(() =>
+					showSelectableText(this.app, 'Google credentials',
+						'These credentials are private. Copy only to your own device, then use Paste credentials in Tether. No sign-in tokens are included.',
+						'Client ID: ' + this.plugin.settings.clientId + '\nClient Secret: ' + this.plugin.settings.clientSecret, 3)));
 		} else {
-			new Setting(step1)
-				.setName('Setup Guide')
-				.setDesc('First, follow this guide to get your keys.')
-				.addButton(button => button
-					.setButtonText('Open Guide')
-					.onClick(() => new SetupGuideModal(this.app).open()));
-
+			let clientId = this.plugin.settings.clientId;
+			let clientSecret = this.plugin.settings.clientSecret;
+			const save = async () => {
+				try {
+					await this.plugin.setGoogleCredentials(clientId, clientSecret);
+					this.editingCredentials = false;
+					this.display();
+				} catch (error) { new Notice(error instanceof Error ? error.message : 'Could not save credentials.'); }
+			};
+			const importText = async (value: string) => {
+				try {
+					const credentials = importCredentials(value);
+					clientId = credentials.clientId;
+					clientSecret = credentials.clientSecret;
+					await this.plugin.setGoogleCredentials(clientId, clientSecret);
+					this.editingCredentials = false;
+					this.display();
+					return true;
+				} catch (error) {
+					new Notice(error instanceof Error ? error.message : 'Could not import credentials.');
+					return false;
+				}
+			};
+			new Setting(step1).setName('First time setup')
+				.setDesc('Create your private Google Cloud OAuth client once.')
+				.addButton(button => button.setButtonText('Open Guide').onClick(() => new SetupGuideModal(this.app).open()));
+			const upload = step1.createEl('input', { attr: { type: 'file', accept: '.json,application/json', 'aria-label': 'Google OAuth credentials JSON' } });
+			upload.hidden = true;
+			upload.addEventListener('change', async () => {
+				const file = upload.files?.[0];
+				upload.value = '';
+				if (!file) return;
+				if (file.size > 64 * 1024) { new Notice('Choose a Google OAuth credentials JSON file.'); return; }
+				try { await importText(await file.text()); } catch { new Notice('Unable to read the credentials file.'); }
+			});
+			new Setting(step1).setName('Import Google credentials')
+				.setDesc('Use the JSON downloaded from Google Cloud. Read only on this device.')
+				.addButton(btn => btn.setButtonText('Import JSON').setCta().onClick(() => upload.click()));
+			new Setting(step1).setName('Already set up on another device?')
+				.setDesc('Copy the credentials from Tether on that device. No need to create a new Google Cloud project.')
+				.addButton(btn => btn.setButtonText('Paste credentials').onClick(() => {
+					const modal = new Modal(this.app);
+					modal.titleEl.setText('Import your private credentials');
+					modal.contentEl.createEl('p', { text: 'Paste the two lines copied from Tether, or the contents of your Google credentials JSON. No sign-in token is transferred.' });
+					const field = modal.contentEl.createEl('textarea', { cls: 'tether-selectable-text', attr: { 'aria-label': 'Private credentials' } });
+					field.rows = 4;
+					new Setting(modal.contentEl).addButton(button => button.setButtonText('Import').setCta()
+						.onClick(async () => { if (await importText(field.value)) modal.close(); }));
+					modal.onClose = () => { field.value = ''; };
+					modal.open();
+				}));
 			new Setting(step1)
 				.setName('Client ID')
-				.addText(text => text
-					.setPlaceholder('Enter Client ID')
-					.setValue(this.plugin.settings.clientId)
-					.onChange(async (value) => {
-						this.plugin.settings.clientId = value;
-						await this.plugin.saveSettings();
-					}));
-
+				.addText(text => text.setPlaceholder('Google OAuth Client ID').setValue(clientId)
+					.onChange(value => { clientId = value; }));
 			new Setting(step1)
 				.setName('Client Secret')
-				.addText(text => text
-					.setPlaceholder('Enter Client Secret')
-					.setValue(this.plugin.settings.clientSecret)
-					.onChange(async (value) => {
-						this.plugin.settings.clientSecret = value;
-						await this.plugin.saveSettings();
-					}));
-			
+				.addText(text => {
+					text.inputEl.type = 'password';
+					text.setPlaceholder('Google OAuth Client Secret').setValue(clientSecret)
+						.onChange(value => { clientSecret = value; });
+				});
 			new Setting(step1)
-				.addButton(btn => btn
-					.setButtonText('Continue')
-					.setCta()
-					.onClick(() => this.display()));
-			return; // Stop here until keys are set
+				.addButton(btn => btn.setButtonText('Continue').setCta().onClick(save))
+				.addButton(btn => btn.setButtonText('Cancel').setDisabled(!hasKeys).onClick(() => {
+					this.editingCredentials = false; this.display();
+				}));
+			return;
 		}
 
 		// STEP 2: AUTHENTICATION
@@ -1054,27 +1081,29 @@ class GoogleDriveSyncSettingTab extends PluginSettingTab {
 				.addButton(btn => btn
 					.setButtonText('Log Out')
 					.onClick(async () => {
+						if (this.plugin.isSyncing) { new Notice('Wait for the current sync to finish before logging out.'); return; }
 						this.plugin.settings.accessToken = '';
 						this.plugin.settings.accessTokenExpiresAt = 0;
 						this.plugin.settings.refreshToken = '';
 						this.plugin.settings.codeVerifier = '';
 						this.plugin.settings.authState = '';
+						this.plugin.settings.authStartedAt = 0;
 						this.plugin.settings.userEmail = '';
 						await this.plugin.saveSettings();
 						this.display();
 					}));
 		} else {
 			new Setting(step2)
-				.setName('Authorize Plugin')
-				.setDesc('Click to open Google login in your browser.')
+				.setName('Sign in with Google')
+				.setDesc('Approve Drive access in your browser, then choose Open in Obsidian on the callback page.')
 				.addButton(btn => btn
-					.setButtonText('Open Login Page')
+					.setButtonText('Sign in with Google')
 					.setCta()
 					.onClick(() => this.plugin.startLogin()));
 
 			new Setting(step2)
 				.setName('Authorization URL')
-				.setDesc('After logging in, copy the full redirected URL from your browser and paste it here.')
+				.setDesc('If the browser cannot return to Obsidian, paste the full callback URL here.')
 				.addText(text => text
 					.setPlaceholder('Paste full URL here...')
 					.onChange(value => this.authCode = value))
@@ -1085,8 +1114,7 @@ class GoogleDriveSyncSettingTab extends PluginSettingTab {
 							new Notice('Please paste the redirected URL first.');
 							return;
 						}
-						await this.plugin.finalizeLogin(this.authCode);
-						this.display();
+						if (await this.plugin.finalizeLogin(this.authCode)) this.authCode = '';
 					}));
 			return; // Stop here until logged in
 		}

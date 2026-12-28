@@ -1,7 +1,7 @@
 import { requestUrl } from 'obsidian';
+import { TETHER_REDIRECT_URI as REDIRECT_URI } from './setup';
 
 const SCOPES = 'https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/drive.metadata.readonly openid email';
-const REDIRECT_URI = 'https://llewellyn500.github.io/obsidian-tether/oauth/callback.html';
 
 export interface OAuthTokenResponse {
 	access_token: string;

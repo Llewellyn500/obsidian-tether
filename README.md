@@ -44,7 +44,7 @@ Sync your notes, folders and attachments without an additional Tether subscripti
 
 ### 1. Install Tether
 
-**Community plugins:** once Tether is available in the directory, open Obsidian's **Settings > Community plugins > Browse**, search for Tether, then install and enable it.
+**Community plugins:** open Obsidian's **Settings > Community plugins > Browse**, search for Tether, then install and enable it.
 
 **Manual installation:**
 
@@ -58,9 +58,11 @@ You'll need a Google account and your own Google Cloud OAuth client. Setting thi
 
 1. Open **Tether** in Obsidian settings.
 2. Select **Open Guide** and follow the Google Cloud Personal mode instructions.
-3. Enter your **Client ID** and **Client Secret**, then select **Continue**.
-4. Select **Open Login Page**, sign in to Google and grant Drive access.
-5. Copy the full callback URL, paste it into **Authorization URL**, and select **Verify Login**.
+3. Select **Import JSON** with the downloaded Google OAuth credentials file, or enter your Client ID and Client Secret.
+4. Select **Sign in with Google** and grant Drive access.
+5. Select **Open in Obsidian** on the callback page. If the browser cannot return to Obsidian, copy the callback URL, paste it into **Authorization URL**, and select **Verify Login**.
+
+On your other devices, use **Copy credentials** and **Paste credentials** to reuse your private OAuth client without creating a new project. Each device signs in independently.
 
 [Follow the step-by-step Google Cloud setup](https://llewellyn500.github.io/obsidian-tether/setup.html) if you're doing this for the first time. The [detailed user guide](USER_GUIDE.md#full-google-cloud-setup) also explains older External projects and permission errors.
 

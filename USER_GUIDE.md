@@ -98,7 +98,7 @@ Use **Personal mode** when you sync with your own Google account. Only the accou
 https://llewellyn500.github.io/obsidian-tether/oauth/callback.html
 ```
 
-4. Create the client. Save the `Client ID` and `Client Secret` before closing the dialog.
+4. Create the client. Download its JSON file (or save the Client ID and Client Secret) before closing the dialog. Keep it private.
 
 ### 2. Enable the Google Drive API
 
@@ -107,9 +107,11 @@ https://llewellyn500.github.io/obsidian-tether/oauth/callback.html
 
 ### 3. Connect Tether
 
-1. In Obsidian, open Tether settings, paste your `Client ID` and `Client Secret`, and select `Continue`.
-2. Select `Open Login Page`, sign in with the Google account that created the Personal mode app, and grant the requested Drive permissions.
-3. Copy the full URL shown on Tether's callback page, paste it into `Authorization URL`, and select `Verify Login`.
+1. In Obsidian, open Tether settings and select Import JSON to read the OAuth credentials downloaded from Google Cloud. Alternatively enter the Client ID and Client Secret and select Continue.
+2. Select Sign in with Google, sign in with the account that created the Personal mode app, and grant Drive access.
+3. Select Open in Obsidian on the callback page. If the browser cannot return to the original vault, copy the full callback URL and paste it into Authorization URL in that vault, then select Verify Login. Complete the attempt within 20 minutes.
+
+For another device, copy credentials from a configured Tether settings page and transfer them privately; paste them via Paste credentials. Each device signs in independently. Do not share or copy the entire Tether plugin data file.
 
 ### 4. Choose a sync folder
 

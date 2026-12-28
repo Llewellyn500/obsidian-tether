@@ -4,8 +4,9 @@
 	<meta charset="utf-8">
 	<meta name="viewport" content="width=device-width, initial-scale=1">
 	<meta name="color-scheme" content="light dark">
+	<meta name="referrer" content="no-referrer">
 	<title>Tether OAuth Callback</title>
-	<meta name="description" content="Copy the Google OAuth response URL back into Tether.">
+	<meta name="description" content="Return to Tether in Obsidian to finish signing in.">
 	<link rel="icon" href="../assets/tether-google-cloud-logo.png">
 	<link rel="stylesheet" href="../assets/site.css?v=2">
 </head>
@@ -24,10 +25,11 @@
 	<main class="section">
 		<section class="callback-panel">
 			<h1>Finish signing in to Tether</h1>
-			<p>Copy the full URL below. In Obsidian, paste it into Authorization URL in Tether settings and select Verify Login.</p>
+			<p>Select Open in Obsidian to finish signing in. If your browser does not open Obsidian, copy the full URL below and paste it into Authorization URL in Tether settings, then select Verify Login.</p>
 			<textarea id="callback-url" class="copy-box" aria-label="Authorization URL" readonly></textarea>
 			<div class="inline-actions" style="margin-top: 14px;">
-				<button id="copy-button" class="button" type="button">Copy URL</button>
+				<a id="open-button" class="button" hidden>Open in Obsidian</a>
+				<button id="copy-button" class="button secondary" type="button">Copy URL</button>
 				<a class="button secondary" href="../setup.html">Setup guide</a>
 			</div>
 			<p id="status" aria-live="polite"></p>
@@ -39,10 +41,19 @@
 			var field = document.getElementById('callback-url');
 			var button = document.getElementById('copy-button');
 			var status = document.getElementById('status');
+			var openButton = document.getElementById('open-button');
 			field.value = window.location.href;
-
-			var params = new URL(window.location.href).searchParams;
-			if (!params.has('code')) {
+			var url = new URL(field.value);
+			// Keep the full URL for the manual fallback, but remove the transient
+			// authorization code from the browser address bar and history entry.
+			try { history.replaceState(null, '', url.origin + url.pathname); } catch (_) {}
+			var params = url.searchParams;
+			if (params.getAll('code').length === 1 && params.get('code') &&
+				params.getAll('state').length === 1 && params.get('state') && !params.has('error')) {
+				var callback = new URLSearchParams({code: params.get('code'), state: params.get('state')});
+				openButton.href = 'obsidian://tether-oauth?' + callback.toString();
+				openButton.hidden = false;
+			} else {
 				status.textContent = params.has('error')
 					? 'Google sign-in did not finish. Try signing in again from Tether settings.'
 					: 'Start Google sign-in from Tether settings to get an authorization URL.';
@@ -59,7 +70,7 @@
 
 			function showResult(copied) {
 				status.textContent = copied
-					? 'URL copied. Paste it into Tether settings.'
+					? 'URL copied. Paste it into Tether settings and select Verify Login.'
 					: 'Copy the selected URL manually, then paste it into Tether settings.';
 			}
 
