@@ -18,6 +18,12 @@ const unb64 = (value: string) => Uint8Array.from(atob(value), c => c.charCodeAt(
 const equal = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((v, i) => v === b[i]);
 const integrity = () => new Error('Encrypted file failed authentication. No file was replaced. Check the passphrase and Drive version.');
 export type EncryptionConfig = { salt: string; verifier: string };
+
+// Historical versions can predate encryption or a later decryption. The
+// embedded format marker identifies candidates for authenticated decoding.
+export function hasEncryptedHeader(bytes: ArrayBuffer) {
+	return bytes.byteLength >= MAGIC.length && equal(new Uint8Array(bytes, 0, MAGIC.length), MAGIC);
+}
 type Header = { bytes: Uint8Array; key: CryptoKey; size: number; checksum: string; wireSize: number };
 
 export function encryptionConfig(properties?: Record<string, string>): EncryptionConfig | undefined {

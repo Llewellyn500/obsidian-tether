@@ -1,6 +1,6 @@
 import { App, Modal } from 'obsidian';
 import type { HistorySnapshot } from '../sync/engine';
-import { DriveRevision, HISTORY_DOWNLOAD_LIMIT } from '../sync/gdrive';
+import { DriveRevision, HISTORY_DOWNLOAD_LIMIT, type HistoryProtection } from '../sync/gdrive';
 import { changedSections } from './conflict-view';
 
 export interface VersionHistoryActions {
@@ -8,7 +8,7 @@ export interface VersionHistoryActions {
 	page(snapshot: HistorySnapshot, token?: string): Promise<{ revisions: DriveRevision[]; nextPageToken?: string }>;
 	current(snapshot: HistorySnapshot): Promise<ArrayBuffer>;
 	setAutoKeep?(enabled: boolean): Promise<void>;
-	open(snapshot: HistorySnapshot, revision: DriveRevision, keep: boolean): Promise<ArrayBuffer>;
+	open(snapshot: HistorySnapshot, revision: DriveRevision, keep: boolean, onProtection?: (protection: HistoryProtection) => void): Promise<ArrayBuffer>;
 	restore(snapshot: HistorySnapshot, revision: DriveRevision, asCopy: boolean): Promise<string>;
 }
 
@@ -63,6 +63,7 @@ export class VersionHistoryModal extends Modal {
 	private nextToken?: string;
 	private selected?: DriveRevision;
 	private preview?: string;
+	private previewProtection?: HistoryProtection;
 	private currentText?: string;
 	private currentError = '';
 	private picture?: string;
@@ -84,6 +85,7 @@ export class VersionHistoryModal extends Modal {
 	}
 	private clearPreview() {
 		this.preview = undefined;
+		this.previewProtection = undefined;
 		this.loaded = false;
 		if (this.picture) URL.revokeObjectURL(this.picture);
 		this.picture = undefined;
@@ -176,8 +178,10 @@ export class VersionHistoryModal extends Modal {
 	}
 	private async loadOlder(keep: boolean) {
 		const snapshot = this.snapshot!, revision = this.selected!;
-		const bytes = await this.actions.open(snapshot, revision, keep);
+		let protection: HistoryProtection | undefined;
+		const bytes = await this.actions.open(snapshot, revision, keep, value => { protection = value; });
 		if (this.closed) return;
+		this.previewProtection = protection;
 		this.selected = { ...revision, keepForever: true };
 		this.revisions = this.revisions.map(item => item.id === revision.id ? this.selected! : item);
 		this.confirmation = undefined;
@@ -326,6 +330,9 @@ export class VersionHistoryModal extends Modal {
 			}
 			return;
 		}
+		if (!current && this.previewProtection) panel.createEl('p', { cls: 'tether-history-muted', text: this.previewProtection === 'encrypted'
+			? 'Encrypted historical version · authenticated on this device.'
+			: 'Historical version stored without Tether encryption.' });
 		if (this.showChanges && !current && this.preview !== undefined && this.currentText !== undefined) this.renderComparison(panel);
 		else if (this.preview !== undefined) this.renderText(panel, this.preview);
 		else if (this.picture) panel.createEl('img', { cls: 'tether-history-image', attr: { src: this.picture, alt: 'Selected version of ' + this.path } });

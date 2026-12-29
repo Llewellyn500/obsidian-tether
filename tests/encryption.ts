@@ -409,3 +409,74 @@ test('parallel conversion drains started workers on error and resumes only uncon
 	assert.equal(storage.files.get(root)?.properties?.tetherSync, '2');
 	for (let i = 0; i < 7; i++) assert.deepEqual(storage.contents.get(engine.stateManager.get('Note-' + i + '.md')!.driveId), bytes('note ' + i));
 });
+
+test('history reads revisions across lock and unlock without weakening current-file authentication', async t => {
+	const cipher = await VaultCipher.create(passphrase), storage = new Transport();
+	const local = await disposableVault(storage.client(), 'parent');
+	t.after(() => local.cleanup());
+	const engine = await local.restart(); engine.createNewVault = true;
+	await local.adapter.write('Note.md', 'before encryption');
+	await engine.sync();
+	const root = engine.stateManager.get(ROOT)!.driveId;
+	const id = engine.stateManager.get('Note.md')!.driveId;
+	const original = storage.files.get(id)!.headRevisionId!;
+	await convertDriveVault(storage.client(), root, 'encrypt', cipher, () => {});
+	const locked = storage.files.get(id)!.headRevisionId!;
+	engine.client = storage.client(cipher); engine.encryption = cipher.config;
+	engine.stateManager.set(ROOT, {...engine.stateManager.get(ROOT)!, protocol:'3'});
+	await engine.sync();
+	await local.adapter.write('Note.md', 'while encrypted'); await engine.queueChange('Note.md',{kind:'write'}); await engine.sync();
+	const encryptedEdit = storage.files.get(id)!.headRevisionId!;
+	let protection = '';
+	const snapshot = await engine.historySnapshot('Note.md');
+	const revisions = (await engine.historyPage(snapshot)).revisions;
+	const old = revisions.find(r=>r.id===original)!;
+	const encrypted = revisions.find(r=>r.id===locked)!;
+	assert.deepEqual(await engine.openHistoryVersion(snapshot,old,true,{onProtection:value=>{protection=value;}}),bytes('before encryption'));
+	assert.equal(protection,'readable');
+	assert.deepEqual(await engine.openHistoryVersion(snapshot,encrypted,true,{onProtection:value=>{protection=value;}}),bytes('before encryption'));
+	assert.equal(protection,'encrypted');
+	// The selected historical data never changes the current head.
+	assert.equal(storage.files.get(id)!.headRevisionId,encryptedEdit);
+	assert.equal(await local.adapter.read('Note.md'),'while encrypted');
+	// A damaged encrypted historical payload still fails authenticated decoding,
+	// even if the fixture supplies a matching Drive transport checksum.
+	const correctHistoricalWire=storage.revisionData.get(locked)!;
+	const corrupted=new Uint8Array(correctHistoricalWire.slice(0));
+	corrupted[corrupted.length-1]^=1; storage.revisionData.set(locked,corrupted.buffer);
+	await assert.rejects(engine.openHistoryVersion(snapshot,encrypted,false),/authentication/);
+	storage.revisionData.set(locked,correctHistoricalWire);
+	// Ordinary encrypted downloads cannot accept a plaintext substitution.
+	const encryptedHead=storage.contents.get(id)!;
+	storage.contents.set(id,bytes('plaintext substitution'));
+	await assert.rejects(engine.client.downloadFile(id),/authentication/);
+	storage.contents.set(id,encryptedHead);
+	// Restore a readable historical note while the current cloud stays encrypted.
+	const file=Object.assign(new TFile(),{path:'Note.md'});
+	Object.assign(engine.app.vault,{getAbstractFileByPath:()=>file,process:async (_:unknown,fn:(current:string)=>string)=>local.adapter.write('Note.md',fn(await local.adapter.read('Note.md')))});
+	assert.equal(snapshot.localHash,digest(bytes('while encrypted')),'encrypted head agreement should permit restore');
+	await engine.restoreHistoryVersion(snapshot,old,false);
+	await engine.sync();
+	assert.equal(await local.adapter.read('Note.md'),'before encryption');
+	assert.equal(storage.files.get(root)?.properties?.tetherSync,'3');
+	assert.deepEqual(await cipher.open(id,storage.contents.get(id)!),bytes('before encryption'));
+	// After unlocking, the current client must remain readable while a
+	// separate historical cipher can unlock past encrypted revisions.
+	await convertDriveVault(storage.client(),root,'decrypt',cipher,()=>{});
+	engine.client=storage.client(); engine.encryption=undefined;
+	engine.stateManager.set(ROOT,{...engine.stateManager.get(ROOT)!,protocol:'2'});
+	await engine.sync();
+	const readable=await engine.historySnapshot('Note.md');
+	const oldEncrypted=(await engine.historyPage(readable)).revisions.find(r=>r.id===encryptedEdit)!;
+	await assert.rejects(engine.openHistoryVersion(readable,oldEncrypted,true),/original vault password/);
+	let requested=0;
+	const opts={resolveCipher:async()=>{requested++;return cipher;},onProtection:(value:string)=>{protection=value;}};
+	assert.deepEqual(await engine.openHistoryVersion(readable,oldEncrypted,true,opts),bytes('while encrypted'));
+	assert.equal(protection,'encrypted'); assert.equal(requested,1);
+	assert.equal(engine.client.vaultCipher,undefined);
+	assert.equal(readable.localHash,digest(bytes('before encryption')),'decrypted head agreement should permit restore');
+	await engine.restoreHistoryVersion(readable,oldEncrypted,false,opts);
+	await engine.sync();
+	assert.deepEqual(storage.contents.get(id),bytes('while encrypted'));
+	assert.equal(storage.files.get(root)?.properties?.tetherSync,'2');
+});

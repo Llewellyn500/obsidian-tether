@@ -1001,6 +1001,9 @@ var b64 = (bytes) => btoa(String.fromCharCode(...bytes));
 var unb64 = (value) => Uint8Array.from(atob(value), (c) => c.charCodeAt(0));
 var equal = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
 var integrity = () => new Error("Encrypted file failed authentication. No file was replaced. Check the passphrase and Drive version.");
+function hasEncryptedHeader(bytes) {
+  return bytes.byteLength >= MAGIC.length && equal(new Uint8Array(bytes, 0, MAGIC.length), MAGIC);
+}
 function encryptionConfig(properties) {
   if ((properties == null ? void 0 : properties.tetherSync) !== ENCRYPTED_PROTOCOL)
     return;
@@ -1412,8 +1415,20 @@ var GoogleDriveClient = class {
       this.headers.delete(this.headers.keys().next().value);
     return result;
   }
-  async decodeRevisionContent(fileId, bytes) {
-    return this.vaultCipher ? this.vaultCipher.open(fileId, bytes) : bytes;
+  async decodeRevisionContent(fileId, bytes, history) {
+    var _a, _b, _c, _d;
+    if (!history)
+      return this.vaultCipher ? this.vaultCipher.open(fileId, bytes) : bytes;
+    if (!hasEncryptedHeader(bytes)) {
+      (_a = history.onProtection) == null ? void 0 : _a.call(history, "readable");
+      return bytes;
+    }
+    const cipher = (_c = this.vaultCipher) != null ? _c : await ((_b = history.resolveCipher) == null ? void 0 : _b.call(history));
+    if (!cipher)
+      throw new Error("This version was encrypted. Enter its original vault password to preview it.");
+    const plaintext = await cipher.open(fileId, bytes);
+    (_d = history.onProtection) == null ? void 0 : _d.call(history, "encrypted");
+    return plaintext;
   }
   get recentRateLimit() {
     return this.requestQueue.rateLimited;
@@ -1710,7 +1725,7 @@ var GoogleDriveClient = class {
     if (((_a = response.json) == null ? void 0 : _a.id) !== revisionId || !((_b = response.json) == null ? void 0 : _b.keepForever))
       throw new Error("Drive could not keep this version.");
   }
-  async downloadRevision(fileId, revisionId) {
+  async downloadRevision(fileId, revisionId, history = {}) {
     const revision = await this.getRevision(fileId, revisionId);
     const length = revision.size === void 0 ? NaN : Number(revision.size);
     if (!revision.keepForever)
@@ -1723,9 +1738,7 @@ var GoogleDriveClient = class {
     if (bytes.byteLength !== length || bytesToHex(md5(new Uint8Array(bytes))) !== revision.md5Checksum.toLowerCase()) {
       throw new Error("Downloaded version failed integrity verification.");
     }
-    if (!this.vaultCipher && new Uint8Array(bytes, 0, Math.min(4, bytes.byteLength)).join(",") === "84,69,84,49")
-      throw new Error("This older version is encrypted. Lock the Drive vault with its original password to open it.");
-    return this.decodeRevisionContent(fileId, bytes);
+    return this.decodeRevisionContent(fileId, bytes, history);
   }
   async getFile(fileId) {
     return this.decodeVaultFile(await this.getRawFile(fileId));
@@ -3649,7 +3662,7 @@ var SyncEngine = class {
     await this.verifyHistorySnapshot(snapshot);
     return bytes;
   }
-  async openHistoryVersion(snapshot, revision, keep) {
+  async openHistoryVersion(snapshot, revision, keep, history) {
     await this.verifyHistorySnapshot(snapshot);
     if (revision.id === snapshot.file.headRevisionId)
       throw new Error("This is the current version.");
@@ -3663,15 +3676,22 @@ var SyncEngine = class {
         throw new Error("Choose Keep and preview to open this version.");
       await this.client.pinRevision(snapshot.file.id, revision.id);
     }
-    const bytes = await this.client.downloadRevision(snapshot.file.id, revision.id);
+    const bytes = await this.client.downloadRevision(snapshot.file.id, revision.id, history);
+    if (this.markdown(snapshot.path)) {
+      try {
+        new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      } catch (e) {
+        throw new Error("This historical note is not valid UTF-8 text. Nothing was replaced.");
+      }
+    }
     await this.verifyHistorySnapshot(snapshot);
     return bytes;
   }
-  async restoreHistoryVersion(snapshot, revision, asCopy) {
+  async restoreHistoryVersion(snapshot, revision, asCopy, history) {
     if (this.running)
       throw new Error("Wait for sync to finish before restoring a version.");
     const path = snapshot.path;
-    const bytes = await this.openHistoryVersion(snapshot, revision, false);
+    const bytes = await this.openHistoryVersion(snapshot, revision, false, history);
     if (asCopy) {
       const dot = path.lastIndexOf(".");
       const stem = dot > path.lastIndexOf("/") + 1 ? path.slice(0, dot) : path;
@@ -4902,8 +4922,12 @@ var SyncEngine = class {
     }
     if (stat.type !== "file")
       throw new Error(`A local folder already exists at ${path}.`);
-    if ((entry == null ? void 0 : entry.etag) && !entry.upload && !entry.preserved && entry.etag === remote.sha256Checksum && entry.driveId === remote.id && !entry.deletedAt && !this.forceRead.has(path) && this.unchanged(entry, stat) && (!this.markdown(path) || entry.revision))
+    if ((entry == null ? void 0 : entry.etag) && !entry.upload && !entry.preserved && entry.etag === remote.sha256Checksum && entry.driveId === remote.id && !entry.deletedAt && !this.forceRead.has(path) && this.unchanged(entry, stat) && (!this.markdown(path) || entry.revision)) {
+      const revision = this.revision(remote);
+      if (entry.revision !== revision || entry.remoteMtime !== remote.modifiedTime)
+        this.stateManager.set(path, { ...entry, revision, remoteMtime: remote.modifiedTime });
       return;
+    }
     const local = await this.readStableLocalFile(path, stat, remote.sha256Checksum);
     if (local)
       await this.reconcileFile(path, remote, stat, local);
@@ -6031,6 +6055,7 @@ var VersionHistoryModal = class extends import_obsidian9.Modal {
   }
   clearPreview() {
     this.preview = void 0;
+    this.previewProtection = void 0;
     this.loaded = false;
     if (this.picture)
       URL.revokeObjectURL(this.picture);
@@ -6164,9 +6189,13 @@ var VersionHistoryModal = class extends import_obsidian9.Modal {
   }
   async loadOlder(keep) {
     const snapshot = this.snapshot, revision = this.selected;
-    const bytes = await this.actions.open(snapshot, revision, keep);
+    let protection;
+    const bytes = await this.actions.open(snapshot, revision, keep, (value) => {
+      protection = value;
+    });
     if (this.closed)
       return;
+    this.previewProtection = protection;
     this.selected = { ...revision, keepForever: true };
     this.revisions = this.revisions.map((item) => item.id === revision.id ? this.selected : item);
     this.confirmation = void 0;
@@ -6351,6 +6380,8 @@ var VersionHistoryModal = class extends import_obsidian9.Modal {
       }
       return;
     }
+    if (!current && this.previewProtection)
+      panel.createEl("p", { cls: "tether-history-muted", text: this.previewProtection === "encrypted" ? "Encrypted historical version \xB7 authenticated on this device." : "Historical version stored without Tether encryption." });
     if (this.showChanges && !current && this.preview !== void 0 && this.currentText !== void 0)
       this.renderComparison(panel);
     else if (this.preview !== void 0)
@@ -6629,8 +6660,8 @@ function requestVaultPassphrase(app, creating, conversion) {
     const modal = new import_obsidian12.Modal(app);
     modal.contentEl.addClass("tether-encryption-modal");
     let finished = false;
-    modal.contentEl.createEl("h3", { text: conversion === "encrypt" ? "Lock Drive vault" : conversion === "decrypt" ? "Unlock Drive vault" : creating ? "Create encrypted vault" : "Enter vault password" });
-    modal.contentEl.createEl("p", { text: creating ? "Your file contents will be encrypted before reaching Drive. File names, folder names and approximate sizes remain visible. Your local vault stays readable. Tether remembers the encryption key on this device." : conversion === "decrypt" ? "Enter the original passphrase to decrypt the current Drive files. Your local files stay readable." : "Enter the passphrase used when this vault was created. Tether remembers the encryption key on this device for automatic sync. Your local files stay readable." });
+    modal.contentEl.createEl("h3", { text: conversion === "encrypt" ? "Lock Drive vault" : conversion === "decrypt" ? "Unlock Drive vault" : conversion === "history" ? "Open encrypted version" : creating ? "Create encrypted vault" : "Enter vault password" });
+    modal.contentEl.createEl("p", { text: creating ? "Your file contents will be encrypted before reaching Drive. File names, folder names and approximate sizes remain visible. Your local vault stays readable. Tether remembers the encryption key on this device." : conversion === "decrypt" ? "Enter the original passphrase to decrypt the current Drive files. Your local files stay readable." : conversion === "history" ? "Enter the original vault password to view this encrypted version. Current Drive files will not be changed." : "Enter the passphrase used when this vault was created. Tether remembers the encryption key on this device for automatic sync. Your local files stay readable." });
     if (creating)
       modal.contentEl.createEl("p", { text: "Save this passphrase somewhere safe. Tether cannot recover it, and losing it means losing access to the encrypted Drive copies." });
     const field = modal.contentEl.createEl("input", { attr: { type: "password", placeholder: "Passphrase", spellcheck: "false", autocapitalize: "none", autocorrect: "off", "aria-label": "Vault passphrase", autocomplete: creating ? "new-password" : "current-password" } });
@@ -7848,10 +7879,40 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     const engine = this.syncEngine;
     const folder = this.settings.folderId, root = this.settings.vaultRootId, account = this.settings.userEmail;
     const check = () => {
-      if (this.disposed || this.syncEngine !== engine || this.settings.folderId !== folder || this.settings.vaultRootId !== root || this.settings.userEmail !== account || !this.settings.accessToken) {
+      if (this.disposed || this.privacyBusy || this.settings.conversionPending || this.syncEngine !== engine || this.settings.folderId !== folder || this.settings.vaultRootId !== root || this.settings.userEmail !== account || !this.settings.accessToken) {
         throw new Error("The connected vault changed. Close history and reopen it.");
       }
     };
+    let historicalKey;
+    const resolveHistoryCipher = async (snapshot) => {
+      var _a, _b;
+      check();
+      const liveRoot = await engine.client.getRawFile(snapshot.rootId);
+      check();
+      if (liveRoot.trashed || liveRoot.id !== ((_a = this.stateManager.get(ROOT)) == null ? void 0 : _a.driveId) || ((_b = liveRoot.properties) == null ? void 0 : _b.tetherSync) !== "2")
+        throw new Error("Drive vault changed. Refresh history and try again.");
+      const config = retainedEncryptionConfig(liveRoot);
+      if (!config)
+        throw new Error("The original encryption key is unavailable for this historical version.");
+      if (historicalKey && sameEncryption(config, historicalKey.config))
+        return historicalKey;
+      historicalKey = void 0;
+      try {
+        historicalKey = await restoreDeviceKey(folder, config);
+      } catch (e) {
+      }
+      if (!historicalKey) {
+        historicalKey = await VaultCipher.unlock(config, await requestVaultPassphrase(this.app, false, "history"));
+        check();
+        await this.rememberTrustedDevice(historicalKey);
+      }
+      check();
+      return historicalKey;
+    };
+    const historyOptions = (snapshot, onProtection) => ({
+      resolveCipher: () => resolveHistoryCipher(snapshot),
+      onProtection
+    });
     new VersionHistoryModal(this.app, path, {
       snapshot: async () => {
         check();
@@ -7876,17 +7937,17 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
           throw error;
         }
       },
-      open: async (snapshot, revision, keep) => {
+      open: async (snapshot, revision, keep, onProtection) => {
         check();
-        return engine.openHistoryVersion(snapshot, revision, keep);
+        return engine.openHistoryVersion(snapshot, revision, keep, historyOptions(snapshot, onProtection));
       },
       restore: async (snapshot, revision, asCopy) => {
         check();
-        return this.applyHistoryVersion(snapshot, revision, asCopy, check);
+        return this.applyHistoryVersion(snapshot, revision, asCopy, check, historyOptions(snapshot));
       }
     }, this.settings.historyManualPreview !== true).open();
   }
-  async applyHistoryVersion(snapshot, revision, asCopy, check) {
+  async applyHistoryVersion(snapshot, revision, asCopy, check, history) {
     while (this.activeSync)
       await this.activeSync;
     check();
@@ -7897,7 +7958,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
       prepare: async () => {
         check();
         try {
-          restored = await this.syncEngine.restoreHistoryVersion(snapshot, revision, asCopy);
+          restored = await this.syncEngine.restoreHistoryVersion(snapshot, revision, asCopy, history);
         } catch (error) {
           failure = error;
           throw error;

@@ -682,7 +682,7 @@ test('history opens older versions by selection automatically, without prompting
   page:async()=>({revisions:old}),
   current:async()=>new TextEncoder().encode('new').buffer,
   setAutoKeep:async enabled=>{saved=enabled;calls.push(['consent',enabled]);},
-  open:async(_,version,keep)=>{calls.push(['open',version.id,keep]);return new TextEncoder().encode(version.id).buffer;},
+  open:async(_,version,keep,onProtection)=>{calls.push(['open',version.id,keep]);onProtection?.(version.id==='a'?'readable':'encrypted');return new TextEncoder().encode(version.id).buffer;},
   restore:async()=>{throw new Error('unexpected restore');}
  });
  const content=new ElementStub(); (history as any).contentEl=content;
@@ -695,9 +695,11 @@ test('history opens older versions by selection automatically, without prompting
  assert.doesNotMatch(content.allText,/Open older versions automatically|Always open on selection/);
  assert.match(content.allText,/permanently in Drive/);
  assert.equal(content.walk().find(el=>el.tag==='pre')?.text,'a');
+ assert.match(content.allText,/Historical version stored without Tether encryption/);
  rows=content.walk().filter(el=>el.cls.startsWith('tether-history-row')); rows[2].fire('click'); await wait();
  assert.deepEqual(calls,[['open','a',true],['open','b',true]]);
  assert.equal(content.walk().find(el=>el.tag==='pre')?.text,'b');
+ assert.match(content.allText,/authenticated on this device/);
  content.button('Turn off auto previews').fire('click'); await wait(); assert.equal(saved,false);
  history.onClose();
  assert.equal((history as any).preview,undefined);

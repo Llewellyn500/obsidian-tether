@@ -2,7 +2,7 @@ import { requestUrl, RequestUrlParam } from 'obsidian';
 import { OAuthManager, OAuthTokenResponse } from '../auth/oauth';
 import { syncDiagnostics } from './diagnostics';
 import type { Content } from './content';
-import { VaultCipher, ENCRYPTED_HEADER_PROPERTY, ENCRYPTED_MIME } from './encryption';
+import { VaultCipher, ENCRYPTED_HEADER_PROPERTY, ENCRYPTED_MIME, hasEncryptedHeader } from './encryption';
 import { md5 } from '@noble/hashes/legacy';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
@@ -38,6 +38,11 @@ export interface DriveRevision {
 }
 
 export const HISTORY_DOWNLOAD_LIMIT = 8 * 1024 * 1024;
+export type HistoryProtection = 'encrypted' | 'readable';
+export type HistoryReadOptions = {
+	resolveCipher?: () => Promise<VaultCipher | undefined>;
+	onProtection?: (protection: HistoryProtection) => void;
+};
 const REVISION_FIELDS = 'id,modifiedTime,keepForever,size,md5Checksum';
 
 export interface DriveDownloadChunk {
@@ -196,8 +201,20 @@ export class GoogleDriveClient {
 		return result;
 	}
 
-	protected async decodeRevisionContent(fileId: string, bytes: ArrayBuffer): Promise<ArrayBuffer> {
-		return this.vaultCipher ? this.vaultCipher.open(fileId, bytes) : bytes;
+	protected async decodeRevisionContent(fileId: string, bytes: ArrayBuffer, history?: HistoryReadOptions): Promise<ArrayBuffer> {
+		// Ordinary current-file downloads MUST follow the current vault mode.
+		// Only the separately verified historical revision API accepts mixed modes.
+		if (!history) return this.vaultCipher ? this.vaultCipher.open(fileId, bytes) : bytes;
+		if (!hasEncryptedHeader(bytes)) {
+			history.onProtection?.('readable');
+			return bytes; // Legacy plaintext has Drive's checksum, not an AEAD tag.
+		}
+		const cipher = this.vaultCipher ?? await history.resolveCipher?.();
+		if (!cipher) throw new Error('This version was encrypted. Enter its original vault password to preview it.');
+		// Never fall back to plaintext after a failed authentication.
+		const plaintext = await cipher.open(fileId, bytes);
+		history.onProtection?.('encrypted');
+		return plaintext;
 	}
 	get recentRateLimit() { return this.requestQueue.rateLimited; }
 	private folderIdReservations: Map<string, Promise<string>>;
@@ -580,7 +597,7 @@ export class GoogleDriveClient {
 		if (response.json?.id !== revisionId || !response.json?.keepForever) throw new Error('Drive could not keep this version.');
 	}
 
-	async downloadRevision(fileId: string, revisionId: string): Promise<ArrayBuffer> {
+	async downloadRevision(fileId: string, revisionId: string, history: HistoryReadOptions = {}): Promise<ArrayBuffer> {
 		const revision = await this.getRevision(fileId, revisionId);
 		const length = revision.size === undefined ? NaN : Number(revision.size);
 		if (!revision.keepForever) throw new Error('Keep this version before opening it.');
@@ -595,8 +612,7 @@ export class GoogleDriveClient {
 		if (bytes.byteLength !== length || bytesToHex(md5(new Uint8Array(bytes))) !== revision.md5Checksum.toLowerCase()) {
 			throw new Error('Downloaded version failed integrity verification.');
 		}
-		if (!this.vaultCipher && new Uint8Array(bytes, 0, Math.min(4, bytes.byteLength)).join(',') === '84,69,84,49') throw new Error('This older version is encrypted. Lock the Drive vault with its original password to open it.');
-		return this.decodeRevisionContent(fileId, bytes);
+		return this.decodeRevisionContent(fileId, bytes, history);
 	}
 
 

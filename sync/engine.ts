@@ -2,7 +2,7 @@ import { App, Notice, Platform, TFile } from 'obsidian';
 import type { Stat } from 'obsidian';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
-import { GoogleDriveClient, DriveFile, DriveRevision, HISTORY_DOWNLOAD_LIMIT, GoogleDriveApiError, isSessionExpiredError } from './gdrive';
+import { GoogleDriveClient, DriveFile, DriveRevision, HISTORY_DOWNLOAD_LIMIT, GoogleDriveApiError, isSessionExpiredError, type HistoryReadOptions } from './gdrive';
 import { encryptionConfig, encryptionProperties, ENCRYPTED_PROTOCOL, sameEncryption, type EncryptionConfig } from './encryption';
 import { StateManager, Operation, ROOT, isHiddenSyncPath } from './state';
 import { localContent, digest, ChunkSource, openRangeSource, LocalFileChangedError } from './content';
@@ -351,7 +351,7 @@ export class SyncEngine {
 		return bytes;
 	}
 
-	async openHistoryVersion(snapshot: HistorySnapshot, revision: DriveRevision, keep: boolean): Promise<ArrayBuffer> {
+	async openHistoryVersion(snapshot: HistorySnapshot, revision: DriveRevision, keep: boolean, history?: HistoryReadOptions): Promise<ArrayBuffer> {
 		await this.verifyHistorySnapshot(snapshot);
 		if (revision.id === snapshot.file.headRevisionId) throw new Error('This is the current version.');
 		const latest = await this.client.getRevision(snapshot.file.id, revision.id);
@@ -363,7 +363,13 @@ export class SyncEngine {
 			if (!keep) throw new Error('Choose Keep and preview to open this version.');
 			await this.client.pinRevision(snapshot.file.id, revision.id);
 		}
-		const bytes = await this.client.downloadRevision(snapshot.file.id, revision.id);
+		// Readable historic Markdown is legitimate after enabling encryption,
+		// but damaged binary data must never be treated as restorable text.
+		const bytes = await this.client.downloadRevision(snapshot.file.id, revision.id, history);
+		if (this.markdown(snapshot.path)) {
+			try { new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+			catch { throw new Error('This historical note is not valid UTF-8 text. Nothing was replaced.'); }
+		}
 		await this.verifyHistorySnapshot(snapshot);
 		return bytes;
 	}
@@ -371,10 +377,10 @@ export class SyncEngine {
 	// Called while the plugin holds its sync slot. Restoring an older revision
 	// is a local edit followed by ordinary reconciliation, never a blind PATCH
 	// of the Drive head. Simultaneous remote edits still use conflict handling.
-	async restoreHistoryVersion(snapshot: HistorySnapshot, revision: DriveRevision, asCopy: boolean): Promise<string> {
+	async restoreHistoryVersion(snapshot: HistorySnapshot, revision: DriveRevision, asCopy: boolean, history?: HistoryReadOptions): Promise<string> {
 		if (this.running) throw new Error('Wait for sync to finish before restoring a version.');
 		const path = snapshot.path;
-		const bytes = await this.openHistoryVersion(snapshot, revision, false);
+		const bytes = await this.openHistoryVersion(snapshot, revision, false, history);
 		if (asCopy) {
 			// Attachments and notes can always be restored non-destructively.
 			// Use Obsidian's create API: it refuses to overwrite existing files.
@@ -1524,7 +1530,15 @@ export class SyncEngine {
 		}
 		if (stat.type !== 'file') throw new Error(`A local folder already exists at ${path}.`);
 		if (entry?.etag && !entry.upload && !entry.preserved && entry.etag === remote.sha256Checksum && entry.driveId === remote.id && !entry.deletedAt &&
-			!this.forceRead.has(path) && this.unchanged(entry, stat) && (!this.markdown(path) || entry.revision)) return;
+			!this.forceRead.has(path) && this.unchanged(entry, stat) && (!this.markdown(path) || entry.revision)) {
+			// Encryption conversions commit new Drive revisions with the same
+			// verified plaintext hash. Advance the agreed head without reading or
+			// uploading the unchanged local file, so history restore stays usable.
+			const revision = this.revision(remote);
+			if (entry.revision !== revision || entry.remoteMtime !== remote.modifiedTime)
+				this.stateManager.set(path, { ...entry, revision, remoteMtime: remote.modifiedTime });
+			return;
+		}
 		const local = await this.readStableLocalFile(path, stat, remote.sha256Checksum);
 		if (local) await this.reconcileFile(path, remote, stat, local);
 	}

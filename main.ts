@@ -1,6 +1,6 @@
 import { App, Plugin, PluginSettingTab, Setting, Notice, addIcon, WorkspaceLeaf, TAbstractFile, TFile, Modal, Platform } from 'obsidian';
 import { StateManager, ROOT } from './sync/state';
-import { GoogleDriveClient, DriveFile, GoogleDriveApiError, isSessionExpiredError } from './sync/gdrive';
+import { GoogleDriveClient, DriveFile, GoogleDriveApiError, isSessionExpiredError, type HistoryReadOptions } from './sync/gdrive';
 import { SyncEngine, SyncMode, SyncStoppedError } from './sync/engine';
 import type { HistorySnapshot } from './sync/engine';
 import type { DriveRevision } from './sync/gdrive';
@@ -806,11 +806,37 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		const engine = this.syncEngine;
 		const folder = this.settings.folderId, root = this.settings.vaultRootId, account = this.settings.userEmail;
 		const check = () => {
-			if (this.disposed || this.syncEngine !== engine || this.settings.folderId !== folder ||
+			if (this.disposed || this.privacyBusy || this.settings.conversionPending || this.syncEngine !== engine || this.settings.folderId !== folder ||
 				this.settings.vaultRootId !== root || this.settings.userEmail !== account || !this.settings.accessToken) {
 				throw new Error('The connected vault changed. Close history and reopen it.');
 			}
 		};
+		// A Drive vault may now be readable even though older revisions remain
+		// encrypted. Resolve a historical key without changing the cloud mode
+		// or attaching that key to the active plaintext sync client.
+		let historicalKey: VaultCipher | undefined;
+		const resolveHistoryCipher = async (snapshot: HistorySnapshot) => {
+			check();
+			const liveRoot = await engine.client.getRawFile(snapshot.rootId);
+			check();
+			if (liveRoot.trashed || liveRoot.id !== this.stateManager.get(ROOT)?.driveId || liveRoot.properties?.tetherSync !== '2')
+				throw new Error('Drive vault changed. Refresh history and try again.');
+			const config = retainedEncryptionConfig(liveRoot);
+			if (!config) throw new Error('The original encryption key is unavailable for this historical version.');
+			if (historicalKey && sameEncryption(config, historicalKey.config)) return historicalKey;
+			historicalKey = undefined;
+			try { historicalKey = await restoreDeviceKey(folder, config); } catch {}
+			if (!historicalKey) {
+				historicalKey = await VaultCipher.unlock(config, await requestVaultPassphrase(this.app, false, 'history'));
+				check();
+				await this.rememberTrustedDevice(historicalKey);
+			}
+			check();
+			return historicalKey;
+		};
+		const historyOptions = (snapshot: HistorySnapshot, onProtection?: HistoryReadOptions['onProtection']): HistoryReadOptions => ({
+			resolveCipher: () => resolveHistoryCipher(snapshot), onProtection
+		});
 		new VersionHistoryModal(this.app, path, {
 			snapshot: async () => { check(); return engine.historySnapshot(path); },
 			page: async (snapshot, token) => { check(); return engine.historyPage(snapshot, token); },
@@ -821,12 +847,12 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 				this.settings.historyManualPreview = !enabled;
 				try { await this.saveData(this.settings); } catch (error) { this.settings.historyManualPreview = previous; throw error; }
 			},
-			open: async (snapshot, revision, keep) => { check(); return engine.openHistoryVersion(snapshot, revision, keep); },
-			restore: async (snapshot, revision, asCopy) => { check(); return this.applyHistoryVersion(snapshot, revision, asCopy, check); }
+			open: async (snapshot, revision, keep, onProtection) => { check(); return engine.openHistoryVersion(snapshot, revision, keep, historyOptions(snapshot, onProtection)); },
+			restore: async (snapshot, revision, asCopy) => { check(); return this.applyHistoryVersion(snapshot, revision, asCopy, check, historyOptions(snapshot)); }
 		}, this.settings.historyManualPreview !== true).open();
 	}
 
-	private async applyHistoryVersion(snapshot: HistorySnapshot, revision: DriveRevision, asCopy: boolean, check: () => void) {
+	private async applyHistoryVersion(snapshot: HistorySnapshot, revision: DriveRevision, asCopy: boolean, check: () => void, history: HistoryReadOptions) {
 		while (this.activeSync) await this.activeSync;
 		check();
 		let restored: string | undefined, failure: unknown;
@@ -834,7 +860,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			revealStatus: false, showStartNotice: false,
 			prepare: async () => {
 				check();
-				try { restored = await this.syncEngine.restoreHistoryVersion(snapshot, revision, asCopy); }
+				try { restored = await this.syncEngine.restoreHistoryVersion(snapshot, revision, asCopy, history); }
 				catch (error) { failure = error; throw error; }
 			}
 		});
