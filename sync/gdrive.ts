@@ -897,7 +897,7 @@ export class GoogleDriveClient {
 
 
 	/** Convert an existing Drive blob without allocating an entire large file. */
-	async convertFileContents(file: DriveFile, cipher: VaultCipher, encrypt: boolean, check: () => void, checkMarker: () => Promise<void>): Promise<DriveFile> {
+	async convertFileContents(file: DriveFile, cipher: VaultCipher, encrypt: boolean, check: () => void, checkMarker: () => Promise<void>, onProgress?: UploadProgressCallback): Promise<DriveFile> {
 		const property = file.properties?.[ENCRYPTED_HEADER_PROPERTY];
 		if (Boolean(property) === encrypt) throw new Error('File already uses the requested encryption mode.');
 		const header = property ? await cipher.readHeader(file.id, property) : undefined;
@@ -964,7 +964,7 @@ export class GoogleDriveClient {
 		});
 		const url = this.validSessionUrl(init.headers.location || init.headers.Location);
 		if (size === 0) { await assertHead(); await checkMarker(); }
-		const uploaded = await this.uploadResumableContent(url, payload, mimeType);
+		const uploaded = await this.uploadResumableContent(url, payload, mimeType, onProgress);
 		const expectedWireHash = sealed ? sealed.wireChecksum() : checksum;
 		if (uploaded.id !== file.id || !uploaded.headRevisionId || uploaded.sha256Checksum?.toLowerCase() !== expectedWireHash ||
 			Number(uploaded.size) !== this.getContentLength(payload) ||

@@ -5,8 +5,10 @@ import { SyncStatusView, ConflictView, statusBarLabel } from '../ui/sync-view';
 import { changedSections, proposedMerge, reviewMerge } from '../ui/conflict-view';
 import { ConflictFileView, openConflictFile, VIEW_TYPE_CONFLICT_FILE } from '../ui/conflict-file-view';
 import { TFile } from 'obsidian';
+import TetherPlugin from '../main';
 import { FolderSuggestModal } from '../ui/folder-modal';
 import { renderVaultSettings } from '../ui/vault-settings';
+import { renderConversionProgress } from '../ui/conversion-progress';
 import { VersionHistoryModal, historyDiff } from '../ui/history-modal';
 import { addPassphraseVisibility } from '../ui/encryption-modal';
 
@@ -631,7 +633,7 @@ test('password visibility toggles both creation fields and never changes their v
  assert.equal(passphrase.type,'password');
 });
 test('conversion progress is visible and disables normal sync', async () => {
- const plugin = { privacyBusy: true, privacyProgress:'2 of 4 files converted', settings:{folderId:'parent',accessToken:'fake',folderName:'Vault',syncInterval:1,conversionPending:true},stateManager:{pending:new Map(),get:()=>({remoteName:'Vault'})},syncEngine:{stats:{...stats,status:'Encrypting Drive vault'}} };
+ const plugin = { privacyBusy: true, privacyDirection:'encrypt', privacyConversion:{phase:'convert',done:2,total:4,workers:3,active:[]}, settings:{folderId:'parent',accessToken:'fake',folderName:'Vault',syncInterval:1,conversionPending:true},stateManager:{pending:new Map(),get:()=>({remoteName:'Vault'})},syncEngine:{stats:{...stats,status:'Encrypting Drive vault'}} };
  const ui = new SyncStatusView({} as any); const main = view(ui,plugin); await ui.onOpen();
  assert.match(main.allText,/Encrypting Drive vault/);
  assert.match(main.allText,/2 of 4 files converted/);
@@ -699,4 +701,62 @@ test('history asks once before automatic retention and opens subsequent revision
  history.onClose();
  assert.equal((history as any).preview,undefined);
  assert.equal((history as any).currentText,undefined);
+});
+
+test('conversion progress shows completed files and all active transfers with percentages', () => {
+	const panel = new ElementStub();
+	renderConversionProgress(panel as any, { phase:'convert', done:25, total:100, workers:3, active:[
+		{id:'a',name:'A.md',transferred:50,total:100}, {id:'b',name:'B.bin',transferred:10,total:100}, {id:'c',name:'C.pdf'}
+	]});
+	assert.match(panel.allText, /25 of 100 files converted/);
+	assert.match(panel.allText, /25%/);
+	assert.match(panel.allText, /3 files converting/);
+	assert.match(panel.allText, /A.md 50%/);
+	assert.match(panel.allText, /B.bin 10%/);
+	assert.match(panel.allText, /C.pdf Preparing/);
+	assert.equal(panel.walk().filter(el=>el.tag==='progress').length,4);
+	renderConversionProgress(panel as any,{phase:'verify',done:100,total:100,workers:3,active:[]});
+	assert.match(panel.allText,/Verifying Drive files/);
+	assert.doesNotMatch(panel.allText,/A.md/);
+});
+
+test('checking Drive encryption visibly reports the returned mode or error and waits for current sync', async () => {
+	let active = true, adopted = false, updates: string[] = [];
+	const root = {id:'root-id',name:'Test',mimeType:'application/vnd.google-apps.folder',modifiedTime:'2026-01-01',properties:{tetherSync:'2'}};
+	const plugin:any = {
+		privacyBusy:false, privacyChecking:false, disposed:false,
+		stateManager:{get:()=>({driveId:'root-id'})},
+		activeSync:Promise.resolve().then(()=>{active=false;plugin.activeSync=undefined;}),
+		clearAutomaticSyncTimers(){}, refreshStatusViews(){updates.push(plugin.privacyStatus);}, wakeSync(){},
+		ensureValidSession:async()=>true, client:{getRawFile:async()=>{assert.equal(active,false);return root;}},
+		adoptPrivacyMode:async()=>{adopted=true;}
+	};
+	await (TetherPlugin.prototype as any).checkDriveEncryption.call(plugin);
+	assert.ok(adopted);
+	assert.match(updates[0], /Checking Google Drive/);
+	assert.match(plugin.privacyStatus,/Drive reports readable mode/);
+	assert.equal(plugin.privacyChecking,false);
+	plugin.client.getRawFile=async()=>{throw Error('Network unavailable');};
+	await assert.rejects((TetherPlugin.prototype as any).checkDriveEncryption.call(plugin),/Network unavailable/);
+	assert.match(plugin.privacyStatus,/Could not check Drive/);
+	assert.equal(plugin.privacyBusy,false);
+});
+
+test('automatic resume never initiates an unmarked or different Drive conversion', async () => {
+	const config = {salt:'a'.repeat(32),verifier:'b'.repeat(64)};
+	let adopted = 0, remembered = 0;
+	const root:any = {id:'root-id',name:'Test',mimeType:'application/vnd.google-apps.folder',parents:['parent'],modifiedTime:'2026-01-01',properties:{tetherSync:'2'}};
+	const plugin:any = {
+		privacyBusy:false, disposed:false, settings:{folderId:'parent',accessToken:'fake',initialPullComplete:true,conversionPending:true,conversionAutoResume:true,
+			conversionResume:{rootId:root.id,direction:'encrypt',config}},
+		stateManager:{get:()=>({driveId:root.id})}, clearAutomaticSyncTimers(){}, refreshStatusViews(){}, wakeSync(){},
+		ensureValidSession:async()=>true, client:{getRawFile:async()=>root},
+		adoptPrivacyMode:async()=>{adopted++;}, rememberTrustedDevice:async()=>{remembered++;}
+	};
+	await (TetherPlugin.prototype as any).changeDriveEncryption.call(plugin,'encrypt',true);
+	root.properties={tetherSync:'4',tetherMigration:'decrypt',tetherSalt:config.salt,tetherVerify:config.verifier};
+	await (TetherPlugin.prototype as any).changeDriveEncryption.call(plugin,'encrypt',true);
+	assert.equal(adopted,2);
+	assert.equal(remembered,0);
+	assert.equal(plugin.privacyBusy,false);
 });

@@ -5,6 +5,11 @@ export const CONVERSION_PROTOCOL = '4';
 const FOLDER = 'application/vnd.google-apps.folder';
 export type ConversionDirection = 'encrypt' | 'decrypt';
 export type ConversionPlan = { direction: ConversionDirection; config: EncryptionConfig };
+export type ConversionProgress = {
+	phase: 'inventory' | 'convert' | 'verify';
+	done: number; total: number; workers: number;
+	active: { id: string; name: string; transferred?: number; total?: number }[];
+};
 
 export function conversionPlan(root: DriveFile): ConversionPlan | undefined {
 	if (root.properties?.tetherSync !== CONVERSION_PROTOCOL) return;
@@ -51,7 +56,8 @@ async function inventory(client: GoogleDriveClient, rootId: string, check: () =>
  * work that already committed. Never delete revisions or local vault files.
  */
 export async function convertDriveVault(client: GoogleDriveClient, rootId: string, direction: ConversionDirection, cipher: VaultCipher,
-	progress: (done: number, total: number, file?: string) => void, check: () => void = () => {}) {
+	progress: (done: number, total: number, file: string | undefined, state: ConversionProgress) => void,
+	check: () => void = () => {}, workerLimit: () => number = () => 1) {
 	const encrypted = direction === 'encrypt';
 	const before = await client.getRawFile(rootId);
 	if (before.trashed || before.mimeType !== FOLDER) throw new Error('The linked Drive vault is unavailable.');
@@ -63,7 +69,8 @@ export async function convertDriveVault(client: GoogleDriveClient, rootId: strin
 		const existingConfig = retainedEncryptionConfig(before);
 		if (existingConfig && !sameEncryption(existingConfig, cipher.config)) throw new Error('Use the existing vault encryption password.');
 	}
-	progress(0, 0);
+	const limit = () => Math.max(1, Math.min(3, Math.floor(workerLimit()) || 1));
+	progress(0, 0, undefined, { phase: 'inventory', done: 0, total: 0, workers: limit(), active: [] });
 	const initial = await inventory(client, rootId, check);
 	// Preflight every file before marking the vault, including authenticated
 	// header/length checks on already encrypted data.
@@ -89,20 +96,55 @@ export async function convertDriveVault(client: GoogleDriveClient, rootId: strin
 		if (live.trashed || !plan || plan.direction !== direction || !sameEncryption(plan.config, cipher.config)) throw new Error('Drive conversion marker changed. Stop and check other devices.');
 	};
 	await checkMarker();
-	let done = 0;
+	// A committed conversion is its own durable checkpoint. Authenticating the
+	// headers during preflight means already-converted files need no re-upload.
+	// Never reuse a partially uploaded encrypted revision (nonce safety).
 	const expectedHeads = new Map<string, string>();
-	for (const listed of initial) {
-		check();
-		progress(done, initial.length, listed.name);
-		const current = await client.getRawFile(listed.id);
-		if (current.trashed || current.headRevisionId !== listed.headRevisionId || JSON.stringify(current.parents) !== JSON.stringify(listed.parents)) throw new Error('A Drive file changed while converting: ' + listed.name + '. Close other devices and resume.');
-		if (Boolean(current.properties?.[ENCRYPTED_HEADER_PROPERTY]) !== encrypted) {
-			const converted = await client.convertFileContents(current, cipher, encrypted, check, checkMarker);
-			expectedHeads.set(current.id, converted.headRevisionId!);
-		} else expectedHeads.set(current.id, current.headRevisionId!);
-		done++;
-		progress(done, initial.length);
-	}
+	const remaining = initial.filter(file => {
+		if (Boolean(file.properties?.[ENCRYPTED_HEADER_PROPERTY]) !== encrypted) return true;
+		expectedHeads.set(file.id, file.headRevisionId!);
+		return false;
+	});
+	let done = initial.length - remaining.length;
+	const active = new Map<string, ConversionProgress['active'][number]>();
+	const report = (file?: string) => progress(done, initial.length, file, {
+		phase: 'convert', done, total: initial.length, workers: limit(), active: [...active.values()].map(item => ({ ...item })),
+	});
+	report();
+	let next = 0;
+	let failure: { error: unknown } | undefined;
+	const worker = async (slot: number) => {
+		while (!failure && next < remaining.length && slot < limit()) {
+			const listed = remaining[next++];
+			try {
+				check();
+				const item = { id: listed.id, name: listed.name } as ConversionProgress['active'][number];
+				active.set(listed.id, item);
+				report(listed.name);
+				const current = await client.getRawFile(listed.id);
+				if (current.trashed || current.headRevisionId !== listed.headRevisionId || JSON.stringify(current.parents) !== JSON.stringify(listed.parents) ||
+					current.properties?.[ENCRYPTED_HEADER_PROPERTY] !== listed.properties?.[ENCRYPTED_HEADER_PROPERTY]) {
+					throw new Error('A Drive file changed while converting: ' + listed.name + '. Close other devices and resume.');
+				}
+				const converted = await client.convertFileContents(current, cipher, encrypted, check, checkMarker, (transferred, total) => {
+					item.transferred = transferred; item.total = total;
+					report();
+				});
+				expectedHeads.set(current.id, converted.headRevisionId!);
+				done++;
+			} catch (error) { failure ??= { error }; }
+			finally {
+				active.delete(listed.id);
+				try { report(); } catch (error) { failure ??= { error }; }
+			}
+		}
+	};
+	// Do not publish the root or release the sync gate while another worker
+	// might still be writing. Stop assigning work on error; drain active jobs.
+	await Promise.all(Array.from({ length: Math.min(limit(), remaining.length) }, (_, slot) => worker(slot)));
+	if (failure) throw failure.error;
+	if (done !== initial.length) throw new Error('Conversion paused. Resume to finish the remaining files.');
+	progress(done, initial.length, undefined, { phase: 'verify', done, total: initial.length, workers: limit(), active: [] });
 	// A newly created or moved item is a reason to stop with the migration
 	// marker intact, never to publish a mixed-mode vault.
 	const verified = await inventory(client, rootId, check);

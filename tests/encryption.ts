@@ -357,3 +357,55 @@ test('a trusted device restores a verified non-extractable key without the passw
 	const stranger = await VaultCipher.create('different password for this test');
 	await assert.rejects(VaultCipher.fromDeviceKey(cipher.config, stranger.deviceKey()), /does not match/);
 });
+
+test('parallel conversion drains started workers on error and resumes only unconverted files', async t => {
+	const cipher = await VaultCipher.create(passphrase), storage = new Transport();
+	const local = await disposableVault(storage.client(), 'parent');
+	t.after(() => local.cleanup());
+	const engine = await local.restart(); engine.createNewVault = true;
+	for (let i = 0; i < 7; i++) await local.adapter.write('Note-' + i + '.md', 'note ' + i);
+	await engine.sync();
+	const root = engine.stateManager.get(ROOT)!.driveId;
+	const ids = [...storage.files.keys()].sort();
+	const client = storage.client();
+	const original = client.convertFileContents.bind(client);
+	let active = 0, peak = 0, starts = 0;
+	client.convertFileContents = async (...args: Parameters<typeof original>) => {
+		const n = starts++;
+		active++; peak = Math.max(peak, active);
+		try {
+			await new Promise(resolve => setTimeout(resolve, 10));
+			if (n === 1) throw new Error('test interrupted worker');
+			return await original(...args);
+		} finally { active--; }
+	};
+	await assert.rejects(convertDriveVault(client, root, 'encrypt', cipher, () => {}, () => {}, () => 3), /interrupted worker/);
+	assert.equal(peak, 3);
+	assert.equal(active, 0, 'all started jobs must drain before returning');
+	assert.equal(storage.files.get(root)?.properties?.tetherSync, CONVERSION_PROTOCOL);
+	const finished = new Set([...storage.files.values()].filter(f => !!f.properties?.[ENCRYPTED_HEADER_PROPERTY]).map(f => f.id));
+	assert.ok(finished.size > 0 && finished.size < 7);
+	const revisions = new Map([...finished].map(id => [id, storage.revisions.get(id)!.length]));
+	const retry = storage.client(), run = retry.convertFileContents.bind(retry);
+	const retried: string[] = [];
+	retry.convertFileContents = async (...args: Parameters<typeof run>) => { retried.push(args[0].id); return run(...args); };
+	let firstDone: number | undefined, progressSeen = false;
+	await convertDriveVault(retry, root, 'encrypt', cipher, (_done, _total, _file, p) => {
+		if (p.phase === 'convert') firstDone ??= p.done;
+		if (p.active.some(a => (a.transferred ?? 0) > 0)) progressSeen = true;
+	}, () => {}, () => 2);
+	assert.equal(firstDone, finished.size, 'progress starts at the durable completed count');
+	assert.ok(progressSeen);
+	assert.equal(retried.length, 7 - finished.size);
+	assert.ok(retried.every(id => !finished.has(id)));
+	for (const [id, count] of revisions) assert.equal(storage.revisions.get(id)!.length, count, 'already converted revisions must not be uploaded again');
+	assert.equal(storage.files.get(root)?.properties?.tetherSync, '3');
+	assert.deepEqual([...storage.files.keys()].sort(), ids);
+	for (let i = 0; i < 7; i++) {
+		const id = engine.stateManager.get('Note-' + i + '.md')!.driveId;
+		assert.deepEqual(await cipher.open(id, storage.contents.get(id)!), bytes('note ' + i));
+	}
+	await convertDriveVault(storage.client(), root, 'decrypt', cipher, () => {}, () => {}, () => 3);
+	assert.equal(storage.files.get(root)?.properties?.tetherSync, '2');
+	for (let i = 0; i < 7; i++) assert.deepEqual(storage.contents.get(engine.stateManager.get('Note-' + i + '.md')!.driveId), bytes('note ' + i));
+});

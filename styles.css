@@ -360,7 +360,25 @@
 /* Keep settings headings and cards on a consistent vertical rhythm. */
 .gdrive-setup-step + .gdrive-setup-step { margin-top: 20px; }
 .gdrive-setup-step > h3 { margin: 0 0 10px; padding: 0; text-align: start; }
-.gdrive-setup-step > .tether-vault-note { margin: 9px 0 0; }
+.gdrive-setup-step > .tether-vault-note { margin: 10px 0 16px; line-height: 1.45; }
+/* Separate privacy from vault selection; keep conversion controls stable. */
+.tether-privacy-settings { margin-top: 16px; min-width: 0; }
+.tether-privacy-settings > h3 { margin: 0 0 10px; padding: 0; font-size: var(--font-ui-medium); }
+.tether-privacy-settings .setting-item { gap: 12px; margin-bottom: 8px; }
+.tether-privacy-settings .setting-item-info { min-width: 0; overflow-wrap: anywhere; }
+.tether-privacy-settings .setting-item-control { flex-shrink: 0; }
+.tether-conversion-panel { padding: 12px 16px; margin: 0 0 12px; background: var(--background-secondary); border-radius: 10px; }
+.tether-convert-summary { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: var(--font-ui-small); }
+.tether-convert-summary > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+.tether-convert-summary > :last-child { flex-shrink: 0; font-variant-numeric: tabular-nums; }
+.tether-conversion-panel .tether-progress { display: block; margin: 8px 0 0; }
+.tether-convert-count { margin: 12px 0 6px; }
+.tether-convert-file + .tether-convert-file { margin-top: 12px; }
+.tether-convert-file .tether-progress { height: 5px; margin-top: 4px; }
+@media (max-width: 640px) {
+	.tether-privacy-settings .setting-item { flex-wrap: wrap; }
+	.tether-privacy-settings .setting-item-control { max-width: 100%; }
+}
 
 .tether-active-files-header { display:flex; align-items:baseline; justify-content:space-between; gap:8px; margin:0 0 8px; }
 .tether-worker-reason { margin:0 0 8px; font-size:11px; }

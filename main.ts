@@ -11,8 +11,9 @@ import { SetupGuideModal } from './ui/setup-guide';
 import { VaultCipher, encryptionConfig, ENCRYPTED_PROTOCOL, sameEncryption, type EncryptionConfig } from './sync/encryption';
 import { requestVaultPassphrase } from './ui/encryption-modal';
 import { rememberDeviceKey, restoreDeviceKey, forgetDeviceKey } from './sync/device-key';
-import { conversionPlan, convertDriveVault, retainedEncryptionConfig, type ConversionDirection } from './sync/conversion';
+import { conversionPlan, convertDriveVault, retainedEncryptionConfig, type ConversionDirection, type ConversionProgress } from './sync/conversion';
 import { renderVaultSettings } from './ui/vault-settings';
+import { renderConversionProgress } from './ui/conversion-progress';
 import { OAuthManager, OAuthTokenResponse } from './auth/oauth';
 import { checkLoginTokens, importCredentials, parseLoginResponse, validateCredentials } from './auth/setup';
 import { SyncStatusView, ConflictView, VIEW_TYPE_SYNC_STATUS, VIEW_TYPE_CONFLICTS } from './ui/sync-view';
@@ -20,7 +21,7 @@ import type { Review, ReviewChoice } from './ui/conflict-view';
 import { ConflictFileView, VIEW_TYPE_CONFLICT_FILE } from './ui/conflict-file-view';
 import { HandwritingLayoutSupport } from './sync/handwriting-layout';
 
-import { cloudCheckDelay, LOCAL_CHANGE_DEBOUNCE_MS, DEFAULT_CLOUD_CHECK_MINUTES, POLL_POLICY_VERSION, ACTIVE_WINDOW_MS } from './sync/scheduling';
+import { fileWorkerPolicy, cloudCheckDelay, LOCAL_CHANGE_DEBOUNCE_MS, DEFAULT_CLOUD_CHECK_MINUTES, POLL_POLICY_VERSION, ACTIVE_WINDOW_MS } from './sync/scheduling';
 
 type RunOptions = { silent?: boolean; revealStatus?: boolean; showStartNotice?: boolean; selectedVault?: DriveFile; prepare?: () => Promise<void> };
 
@@ -45,6 +46,8 @@ interface GoogleDriveSyncSettings {
 	vaultMode: 'legacy' | 'new' | 'existing';
 	encryption?: EncryptionConfig;
 	conversionPending?: boolean;
+	conversionAutoResume?: boolean;
+	conversionResume?: { rootId: string; direction: ConversionDirection; config: EncryptionConfig };
 	historyAutoKeep?: boolean;
 	syncInterval: number;
 	pollPolicyVersion: number;
@@ -96,7 +99,12 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 	private settingTab?: GoogleDriveSyncSettingTab;
 	private vaultCipher?: VaultCipher;
 	privacyBusy = false;
+	privacyChecking = false;
 	privacyProgress = '';
+	privacyConversion?: ConversionProgress;
+	privacyDirection?: ConversionDirection;
+	privacyStatus = '';
+	privacyPauseRequested = false;
 	private loginBusy = false;
 	private folderIdReservations = new Map<string, Promise<string>>();
 
@@ -142,7 +150,13 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			this.clearBackgroundSyncInterval();
 			this.syncEngine?.updateStatus('Offline', undefined, true);
 		});
-		this.registerDomEvent(window, 'online', () => this.wakeSync());
+		this.registerDomEvent(window, 'online', () => {
+			if (this.settings.conversionPending && this.settings.conversionAutoResume && !this.privacyBusy && !this.disposed) {
+				void this.changeDriveEncryption(this.settings.encryption ? 'decrypt' : 'encrypt', true).catch(error => {
+					new Notice('Drive conversion paused: ' + (error instanceof Error ? error.message : String(error)));
+				});
+			} else this.wakeSync();
+		});
 		const activity = () => {
 			const wasIdle = Date.now() - this.lastActivityAt > ACTIVE_WINDOW_MS;
 			this.lastActivityAt = Date.now();
@@ -216,7 +230,15 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			await this.finalizeLogin(response);
 		});
 
-		if (shouldScheduleStartupPull) {
+		if (this.settings.conversionPending && this.settings.conversionAutoResume && this.settings.accessToken) {
+			// Only a previously confirmed conversion on this device is resumed.
+			this.registerInterval(window.setTimeout(() => {
+				if (!this.disposed && !this.privacyBusy && this.settings.conversionPending && this.settings.conversionAutoResume)
+					void this.changeDriveEncryption(this.settings.encryption ? 'decrypt' : 'encrypt', true).catch(error => {
+						new Notice('Drive conversion paused: ' + (error instanceof Error ? error.message : String(error)));
+					});
+			}, STARTUP_PULL_DELAY_MS));
+		} else if (shouldScheduleStartupPull) {
 			this.scheduleStartupPullSync();
 		} else {
 			this.scheduleBackgroundSync();
@@ -362,6 +384,12 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			throw new Error('Incompatible Drive vault encryption mode.');
 		}
 		this.settings.conversionPending = !!pending;
+		this.privacyDirection = pending?.direction;
+		const resume = this.settings.conversionResume;
+		if (!pending || !resume || resume.rootId !== root.id || resume.direction !== pending.direction || !sameEncryption(resume.config, pending.config)) {
+			this.settings.conversionAutoResume = false;
+			this.settings.conversionResume = undefined;
+		}
 		if (!pending) {
 			this.settings.encryption = config;
 			this.vaultCipher = config && sameEncryption(config, cipher?.config) ? cipher
@@ -385,31 +413,55 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 	}
 
 	async checkDriveEncryption() {
-		if (this.privacyBusy || this.activeSync || this.isSyncing) throw new Error('Wait for the current operation to finish.');
+		if (this.privacyBusy) throw new Error('Wait for the current encryption operation to finish.');
 		const rootId = this.stateManager.get(ROOT)?.driveId;
 		this.privacyBusy = true;
+		this.privacyChecking = true;
+		this.privacyStatus = 'Checking Google Drive…';
 		this.clearAutomaticSyncTimers();
+		this.refreshStatusViews();
 		try {
-			if (!rootId || !await this.ensureValidSession(true)) throw new Error('Connect to your Drive vault first.');
+			while (this.activeSync) await this.activeSync;
+			if (this.disposed || !rootId || !await this.ensureValidSession(true)) throw new Error('Connect to your Drive vault first.');
 			const root = await this.client.getRawFile(rootId);
 			if (root.trashed || root.mimeType !== 'application/vnd.google-apps.folder' || rootId !== this.stateManager.get(ROOT)?.driveId) throw new Error('Drive vault is unavailable.');
 			await this.adoptPrivacyMode(root);
+			const pending = conversionPlan(root);
+			this.privacyStatus = pending ? 'Verified: conversion is unfinished in Drive.' : root.properties?.tetherSync === ENCRYPTED_PROTOCOL
+				? 'Drive reports encrypted mode.' : 'Drive reports readable mode.';
+			new Notice(this.privacyStatus);
+		} catch (error) {
+			this.privacyStatus = 'Could not check Drive. ' + (error instanceof Error ? error.message : String(error));
+			throw error;
 		} finally {
+			this.privacyChecking = false;
 			this.privacyBusy = false;
 			this.refreshStatusViews();
 			this.wakeSync();
 		}
 	}
 
-	async changeDriveEncryption(direction: ConversionDirection) {
+	async pauseDriveConversion() {
+		if (!this.privacyBusy || this.privacyChecking || !this.privacyConversion) return;
+		this.privacyPauseRequested = true;
+		this.settings.conversionAutoResume = false;
+		this.refreshStatusViews();
+		try { await this.saveData(this.settings); }
+		catch { new Notice('Could not save the pause yet. Leave Obsidian open until conversion stops.'); }
+	}
+
+	async changeDriveEncryption(direction: ConversionDirection, automatic = false) {
 		if (this.privacyBusy) throw new Error('Drive conversion is already running.');
 		const entry = this.stateManager.get(ROOT), rootId = entry?.driveId;
 		if (!rootId || entry?.pendingCreate || !this.settings.initialPullComplete) throw new Error('Finish connecting and syncing your vault first.');
 		this.privacyBusy = true;
+		this.privacyPauseRequested = false;
+		this.privacyDirection = direction;
+		this.privacyStatus = '';
 		this.clearAutomaticSyncTimers();
 		this.refreshStatusViews();
 		const check = () => {
-			if (this.disposed || this.stateManager.get(ROOT)?.driveId !== rootId || !this.settings.accessToken) throw new Error('Conversion paused. Reopen the same vault and resume.');
+			if (this.privacyPauseRequested || this.disposed || this.stateManager.get(ROOT)?.driveId !== rootId || !this.settings.accessToken) throw new Error('Conversion paused. Resume to finish the remaining files.');
 		};
 		let marked = false;
 		try {
@@ -420,17 +472,27 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			if (root.trashed || root.mimeType !== 'application/vnd.google-apps.folder' || !root.parents?.includes(this.settings.folderId === 'root' ? (await this.client.getRawFile('root')).id : this.settings.folderId)) throw new Error('The linked Drive folder changed.');
 			const pending = conversionPlan(root);
 			marked = !!pending;
+			if (automatic) {
+				const resume = this.settings.conversionResume;
+				if (!pending || !resume || resume.rootId !== rootId || resume.direction !== pending.direction || !sameEncryption(resume.config, pending.config)) {
+					// A completed, not-yet-started or different operation must never be started automatically.
+					await this.adoptPrivacyMode(root);
+					if (pending) new Notice('Drive conversion changed. Review it in Tether settings and choose Resume.');
+					return;
+				}
+			}
 			if (!pending && root.properties?.tetherSync !== (direction === 'encrypt' ? '2' : ENCRYPTED_PROTOCOL)) {
 				await this.adoptPrivacyMode(root);
 				new Notice('Drive encryption mode changed on another device. Review the updated settings.');
 				return;
 			}
 			const actual = pending?.direction ?? direction;
+			this.privacyDirection = actual;
 			if (!pending && (this.stateManager.pending.size || this.syncEngine.stats.conflicts.length || this.syncEngine.stats.failed)) throw new Error('Sync all pending changes and resolve conflicts before converting.');
 			const explanation = actual === 'encrypt'
 				? 'Lock will encrypt every current file in this Drive vault. Earlier unencrypted Drive versions and backups are NOT encrypted. Your local notes stay readable.'
 				: 'Unlock will decrypt every current file in this Drive vault and upload readable copies to Google. Google will be able to read them, even if you lock again later.';
-			const confirmed = await new Promise<boolean>(resolve => {
+			const confirmed = automatic || await new Promise<boolean>(resolve => {
 				const modal = new Modal(this.app);
 				modal.contentEl.createEl('h3', { text: pending ? 'Resume Drive conversion' : actual === 'encrypt' ? 'Lock Drive vault' : 'Unlock Drive vault' });
 				modal.contentEl.createEl('p', { text: explanation });
@@ -443,35 +505,69 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			});
 			if (!confirmed) return;
 			const config = pending?.config ?? retainedEncryptionConfig(root);
-			const passphrase = await requestVaultPassphrase(this.app, !config, actual);
-			const cipher = config ? await VaultCipher.unlock(config, passphrase) : await VaultCipher.create(passphrase);
+			let cipher: VaultCipher | undefined;
+			if (pending && config) {
+				if (sameEncryption(config, this.vaultCipher?.config)) cipher = this.vaultCipher;
+				else try { cipher = await restoreDeviceKey(this.settings.folderId, config); } catch {}
+			}
+			if (!cipher) {
+				if (automatic) {
+					this.settings.conversionAutoResume = false;
+					await this.saveData(this.settings);
+					new Notice('Resume conversion in Tether settings and enter the original password.');
+					return;
+				}
+				const passphrase = await requestVaultPassphrase(this.app, !config, actual);
+				cipher = config ? await VaultCipher.unlock(config, passphrase) : await VaultCipher.create(passphrase);
+			}
+			check();
+			await this.rememberTrustedDevice(cipher);
 			check();
 			// Persist a local pause before modifying Drive. The remote marker is
 			// authoritative when the app is reopened or the request times out.
 			this.settings.conversionPending = true;
+			this.settings.conversionAutoResume = true;
+			this.settings.conversionResume = { rootId, direction: actual, config: cipher.config };
 			await this.saveData(this.settings);
 			marked = true;
-			const result = await convertDriveVault(this.client, rootId, actual, cipher, (done, total, file) => {
-				this.privacyProgress = total ? `${done} of ${total} files converted${file ? ' · ' + file : ''}` : 'Checking Drive files…';
+			let lastRender = 0;
+			const workers = () => fileWorkerPolicy(Platform.isMobileApp,
+				(navigator as Navigator & { connection?: { saveData?: boolean } }).connection, this.client.recentRateLimit).limit;
+			const result = await convertDriveVault(this.client, rootId, actual, cipher, (done, total, file, progress) => {
+				this.privacyConversion = progress;
+				this.privacyProgress = progress.phase === 'inventory' ? 'Checking Drive files…'
+					: progress.phase === 'verify' ? 'Verifying converted files…' : `${done} of ${total} files converted`;
+				if (Date.now() - lastRender < 250 && done !== total) return;
+				lastRender = Date.now();
 				this.syncEngine.updateStatus(actual === 'encrypt' ? 'Encrypting Drive vault' : 'Decrypting Drive vault',
-					{ processed: done, totalFiles: total, detail: this.privacyProgress, currentFile: file || '' }, true);
+					{ processed: done, totalFiles: total, detail: this.privacyProgress, currentFile: file || '', workerLimit: progress.workers,
+						activeFiles: progress.active.map(item => ({ path: item.name, transfer: item.total === undefined ? undefined : {
+							direction: 'upload', path: item.name, transferred: item.transferred || 0, total: item.total } })) }, true);
 				this.refreshStatusViews();
-			}, check);
+			}, check, workers);
+
 			check();
 			await this.adoptPrivacyMode(result, actual === 'encrypt' ? cipher : undefined);
-			this.syncEngine.updateStatus('Idle', { currentFile: '', detail: '', processed: 0, totalFiles: 0, failed: 0, errors: [] }, true);
+			this.privacyStatus = actual === 'encrypt' ? 'Verified: current Drive files are encrypted.' : 'Verified: current Drive files are readable.';
+			this.syncEngine.updateStatus('Idle', { currentFile: '', detail: '', processed: 0, totalFiles: 0, activeFiles: [], failed: 0, errors: [] }, true);
 			marked = false;
 			new Notice(actual === 'encrypt' ? 'Drive vault locked. Current Drive files are encrypted.' : 'Drive vault unlocked. Current Drive files are readable in Google Drive.', 10000);
 		} catch (error) {
 			if (marked) {
 				this.settings.conversionPending = true;
+				const temporary = !navigator.onLine || error instanceof GoogleDriveApiError && (error.status === 429 || error.status >= 500)
+					|| error instanceof Error && error.name === 'RequestTimeoutError';
+				if (this.privacyPauseRequested || (!this.disposed && !temporary)) this.settings.conversionAutoResume = false;
 				await this.saveData(this.settings);
-				this.syncEngine?.updateStatus('Drive conversion paused', { detail: 'Resume conversion or check Drive encryption in settings.' }, true);
+				this.privacyStatus = this.privacyPauseRequested ? 'Paused. Completed files are saved in Drive.' : 'Conversion paused. Resume from the remaining files.';
+				this.syncEngine?.updateStatus('Drive conversion paused', { detail: 'Resume conversion or check Drive encryption in settings.', activeFiles: [], currentFile: '' }, true);
 			}
-			throw error;
+			if (!this.privacyPauseRequested) throw error;
 		} finally {
 			this.privacyBusy = false;
 			this.privacyProgress = '';
+			this.privacyConversion = undefined;
+			this.privacyPauseRequested = false;
 			this.refreshStatusViews();
 			this.wakeSync();
 		}
@@ -1074,6 +1170,7 @@ class GoogleDriveSyncSettingTab extends PluginSettingTab {
 	private editingCredentials = false;
 	private vaultSection?: HTMLElement;
 	private vaultSignature = '';
+	private conversionPanel?: HTMLElement;
 
 	constructor(app: App, plugin: GoogleDriveSyncPlugin) {
 		super(app, plugin);
@@ -1082,6 +1179,7 @@ class GoogleDriveSyncSettingTab extends PluginSettingTab {
 
 	hide(): void {
 		this.vaultSection = undefined;
+		this.conversionPanel = undefined;
 		this.vaultSignature = '';
 	}
 
@@ -1095,10 +1193,18 @@ class GoogleDriveSyncSettingTab extends PluginSettingTab {
 			: settings.vaultMode === 'new' ? this.app.vault.getName() : settings.folderName;
 		const state = { selected: !!settings.folderId, linked, name, syncing: this.plugin.isSyncing && (!linked || !settings.initialPullComplete),
 			failed: !this.plugin.isSyncing && this.plugin.syncEngine?.stats.status === 'Failed',
-			driveId: linked ? root?.driveId : undefined, encrypted: !!settings.encryption, locked: this.plugin.encryptionLocked(), converting: this.plugin.privacyBusy, conversionPending: !!settings.conversionPending, conversionProgress: this.plugin.privacyProgress };
+			driveId: linked ? root?.driveId : undefined, encrypted: !!settings.encryption, locked: this.plugin.encryptionLocked(),
+			converting: this.plugin.privacyBusy && !this.plugin.privacyChecking, checking: this.plugin.privacyChecking,
+			conversionPending: !!settings.conversionPending, pausing: this.plugin.privacyPauseRequested,
+			direction: this.plugin.privacyDirection, status: this.plugin.privacyStatus,
+			hasProgress: !!this.plugin.privacyConversion };
 		const signature = JSON.stringify(state);
-		if (signature === this.vaultSignature) return;
+		if (signature === this.vaultSignature) {
+			if (this.conversionPanel) renderConversionProgress(this.conversionPanel, this.plugin.privacyConversion, state.pausing);
+			return;
+		}
 		this.vaultSignature = signature;
+		this.conversionPanel = undefined;
 		const choose = async (mode: 'new' | 'existing', encrypted = false) => {
 			if (!(await this.plugin.ensureValidSession(true))) { this.display(); return; }
 			new FolderSuggestModal(this.app, this.plugin.client, async folder => {
@@ -1108,35 +1214,47 @@ class GoogleDriveSyncSettingTab extends PluginSettingTab {
 		};
 		renderVaultSettings(section, state, choose, id => window.open('https://drive.google.com/open?id=' + encodeURIComponent(id)));
 		if (state.linked) {
+			const privacy = section.createDiv({ cls: 'tether-privacy-settings' });
+			privacy.createEl('h3', { text: 'Drive encryption' });
+			const statusText = state.checking ? 'Checking Google Drive…'
+				: state.converting ? 'Converting' : state.conversionPending ? 'Conversion paused'
+				: state.encrypted ? 'Encrypted' : 'Readable (not encrypted by Tether)';
+			const row = new Setting(privacy).setName('Encryption status: ' + statusText)
+				.setDesc(state.status || (state.converting || state.conversionPending ? 'Normal sync is paused.' : state.encrypted ? 'The linked Drive vault uses encryption. Check Drive to refresh its status.' : 'Check Drive to refresh the current encryption mode.'));
+			if (!state.converting && !state.checking) row.addButton(button => button.setButtonText('Check Drive').onClick(async () => {
+				try { await this.plugin.checkDriveEncryption(); }
+				catch (error) { new Notice(error instanceof Error ? error.message : String(error)); }
+				this.refreshVaultSection();
+			}));
 			if (state.converting || state.conversionPending) {
-				const row = new Setting(section).setName(state.converting ? 'Converting Drive vault' : 'Drive conversion paused')
-					.setDesc(state.conversionProgress || 'Sync is paused until Drive conversion finishes.');
-				if (!state.converting) row.addButton(button => button.setButtonText('Resume conversion').onClick(async () => {
+				const title = state.converting ? (state.direction === 'decrypt' ? 'Decrypting Drive vault' : 'Encrypting Drive vault') : 'Drive conversion paused';
+				const conversion = new Setting(privacy).setName(title)
+					.setDesc(state.pausing ? 'Finishing active work safely.' : 'Normal sync waits until conversion is complete.');
+				if (state.converting && state.hasProgress && !state.pausing) conversion.addButton(button => button.setButtonText('Pause').onClick(() => this.plugin.pauseDriveConversion()));
+				if (!state.converting && !state.checking) conversion.addButton(button => button.setButtonText('Resume').onClick(async () => {
+					try { await this.plugin.changeDriveEncryption(state.direction || (state.encrypted ? 'decrypt' : 'encrypt')); }
+					catch (error) { new Notice(error instanceof Error ? error.message : String(error), 10000); }
+					this.display();
+				}));
+				if (state.converting && state.hasProgress) {
+					this.conversionPanel = privacy.createDiv({ cls: 'tether-conversion-panel' });
+					renderConversionProgress(this.conversionPanel, this.plugin.privacyConversion, state.pausing);
+				}
+			} else {
+				const mode = new Setting(privacy).setName(state.encrypted ? 'Drive vault locked' : 'Drive vault unlocked')
+					.setDesc(state.encrypted ? 'Current Drive files are encrypted. Unlocking rewrites them as readable files in Drive.' : 'Locking encrypts all current Drive file contents.');
+				if (!state.checking) mode.addButton(button => button.setButtonText(state.encrypted ? 'Unlock vault' : 'Lock vault').onClick(async () => {
 					try { await this.plugin.changeDriveEncryption(state.encrypted ? 'decrypt' : 'encrypt'); }
 					catch (error) { new Notice(error instanceof Error ? error.message : String(error), 10000); }
 					this.display();
 				}));
-			} else {
-				new Setting(section).setName(state.encrypted ? 'Drive vault locked' : 'Drive vault unlocked')
-					.setDesc(state.encrypted ? 'Current Drive files are encrypted. Unlocking rewrites them as readable files on Google Drive.' : 'Current files in Google Drive are readable. Locking encrypts all existing Drive file contents.')
-					.addButton(button => button.setButtonText(state.encrypted ? 'Unlock vault' : 'Lock vault').onClick(async () => {
-						try { await this.plugin.changeDriveEncryption(state.encrypted ? 'decrypt' : 'encrypt'); }
-						catch (error) { new Notice(error instanceof Error ? error.message : String(error), 10000); }
-						this.display();
-					}));
-				if (state.locked) new Setting(section).setName('Encrypted sync')
+				if (state.locked && !state.checking) new Setting(privacy).setName('Encrypted sync')
 					.setDesc('Enter the password once to connect this device. Drive remains encrypted and Tether remembers the device key.')
 					.addButton(button => button.setButtonText('Enter password').onClick(async () => {
 						try { await this.plugin.unlockVault(); this.display(); }
 						catch (error) { new Notice(error instanceof Error ? error.message : String(error)); }
 					}));
 			}
-			if (!state.converting) new Setting(section).setName('Encryption status')
-				.setDesc('Check the current state if encryption was changed on another device.')
-				.addButton(button => button.setButtonText('Check Drive').onClick(async () => {
-					try { await this.plugin.checkDriveEncryption(); this.display(); }
-					catch (error) { new Notice(error instanceof Error ? error.message : String(error)); }
-				}));
 		} else if (state.encrypted || state.locked) {
 			new Setting(section).setName('Encrypted sync needs password').setDesc('Enter the password to finish connecting your vault.').addButton(button => button.setButtonText('Enter password').onClick(async () => {
 				try { await this.plugin.unlockVault(); this.display(); } catch (error) { new Notice(error instanceof Error ? error.message : String(error)); }
@@ -1150,6 +1268,7 @@ class GoogleDriveSyncSettingTab extends PluginSettingTab {
 
 	display(): void {
 		this.vaultSection = undefined;
+		this.conversionPanel = undefined;
 		this.vaultSignature = '';
 		const {containerEl} = this;
 		containerEl.empty();
