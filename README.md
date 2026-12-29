@@ -16,9 +16,14 @@ Sync your notes, folders and attachments without an additional Tether subscripti
 
 </div>
 
-## Feature branch preview
+## What's new in Tether 2.1
 
-This branch adds [optional encrypted vaults](docs/encryption.md), [Drive-backed version history](docs/version-history.md) and easier Google sign-in. These are not in the published 2.0.5 release yet. Test in a disposable vault first; the published callback retains a manual URL fallback until the website is updated.
+- **Optional Drive encryption (beta).** Encrypt current file contents before uploading them to Drive, or lock an existing vault. Trusted devices remember their encryption key. [How it works and what it protects](docs/encryption.md).
+- **Version history.** Open earlier synced versions directly from a file's menu, compare changes, restore a note or save a separate copy. [History and Drive retention limits](docs/version-history.md).
+- **Simpler Google sign-in.** Import your OAuth credentials file, reuse credentials on another device, and return from the browser to Obsidian. Manual callback remains available.
+
+> [!IMPORTANT]
+> Back up your vault and update Tether on every connected device before enabling encryption. Local files, file names and previous readable Drive revisions are not encrypted. Encryption is optional and has not received an independent security audit.
 
 ## What Tether does
 

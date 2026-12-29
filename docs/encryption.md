@@ -1,14 +1,14 @@
-# Optional encrypted vaults (experimental branch)
+# Optional encrypted vaults (beta)
 
 Tether can encrypt file contents on your device before uploading them to Google Drive. The regular sync mode has not changed.
 
 ## Set up
 
-1. Back up your existing vault. Test this preview on a separate disposable vault and Google Drive folder first.
+1. Back up your existing vault. Try encryption with a separate disposable vault and Google Drive folder first.
 2. Under Tether → Your vault, choose **Start a new encrypted vault**. Select a parent folder that does not already contain a vault with this name.
 3. Enter a strong, unique passphrase twice. Store it safely in a password manager. It cannot be recovered by Tether or Google.
 4. On another device, install the compatible Tether build, create/open an empty local vault, sign in, choose **Use an existing vault**, select that exact Drive folder, and enter the same passphrase.
-5. After you connect a device with the correct passphrase, Tether remembers a non-extractable derived key in the app profile's IndexedDB (not in the vault, plugin settings, or Google Drive). Sync resumes without a password on normal restarts. Existing preview devices need to enter their password once in Tether settings to establish trust. If app data is cleared or the device cannot store the key, only cloud sync waits for the password; local notes remain usable. Anyone with access to this app profile may use its saved key, so secure your device. The passphrase itself is never saved.
+5. After you connect a device with the correct passphrase, Tether remembers a non-extractable derived key in the app profile's IndexedDB (not in the vault, plugin settings, or Google Drive). Sync resumes without a password on normal restarts. If a device has no saved key, enter the password once in Tether settings to establish trust. If app data is cleared or the device cannot store the key, only cloud sync waits for the password; local notes remain usable. Anyone with access to this app profile may use its saved key, so secure your device. The passphrase itself is never saved.
 
 ### Lock or unlock an existing vault
 
@@ -33,4 +33,4 @@ The codec uses bounded authenticated records and maps existing download ranges t
 
 Version history handles readable and encrypted revisions separately. The current head continues to follow the vault's encryption mode. Historical readable versions are identified as such; encrypted versions must authenticate with the original key before opening. Google Drive revision retention rules still apply.
 
-This is a feature-branch preview, not a published release. The automated tests use disposable vaults with simulated Drive requests; actual Android/iOS WebView and Google Drive integration, large transfers, and independent crypto review are required before broad release.
+Optional encryption is available in Tether 2.1 as a beta feature. Automated tests cover the encrypted format, conversion recovery, history and simulated Drive requests. The maintainer tested the desktop preview; independent cryptographic review and broader Android/iOS and large-transfer testing remain outstanding. Keep independent backups.

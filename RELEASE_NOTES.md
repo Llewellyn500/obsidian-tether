@@ -1,3 +1,23 @@
+## Tether 2.1 (2.1.0)
+
+### Optional Drive encryption (beta)
+- Encrypt current files before they are uploaded to Google Drive, or lock an existing linked vault. Unlocking rewrites current Drive files as readable copies.
+- Trusted devices remember the derived encryption key locally, so normal sync resumes without asking for the password on each startup. New devices require the vault password.
+- Conversion works on multiple files in parallel, with individual and overall progress. Pause or resume without re-uploading completed files; interrupted partial encrypted files restart with fresh revision keys.
+
+### Version history
+- Open earlier Drive versions from the file menu or command palette. Select a version to preview it automatically, toggle Show changes, copy its text, restore a Markdown note or save a separate copy.
+- Previews stay in memory, and both earlier readable and encrypted versions work across vault encryption changes.
+- Older versions must be retained in Drive before downloading. Retention is permanent, counts toward Drive storage and is limited to 200 kept revisions per file. Turn off automatic previews if preferred.
+
+### Simpler Google sign-in
+- Import your OAuth credentials JSON instead of copying credentials individually. Reuse your own credentials on other devices.
+- Return from the Google sign-in callback directly to Obsidian, with manual URL verification as a fallback.
+- Verify callback state and the linked Drive vault before completing authentication.
+
+### Before upgrading
+Back up your vault and update Tether on every connected device before enabling encryption. Existing unencrypted sync still works unchanged. Local files, file names and previously readable Drive revisions are not retroactively encrypted. This optional feature has not received an independent security audit. See the [encryption guide](https://github.com/Llewellyn500/obsidian-tether/blob/main/docs/encryption.md) and [history guide](https://github.com/Llewellyn500/obsidian-tether/blob/main/docs/version-history.md). Desktop preview and 146 automated tests passed; broader physical-device testing remains outstanding.
+
 ## Tether 2.0.5
 
 - Prevent a single changing file or stale file-size report from stopping an existing vault restore. Verified matching bytes are accepted; uncertain reads are deferred and retried without losing either copy.

@@ -39,6 +39,13 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Verify release version
+        run: |
+          node -e "const p=require('./package.json'), m=require('./manifest.json'), l=require('./package-lock.json'); if(process.env.RELEASE_TAG!==m.version||p.version!==m.version||l.version!==m.version||l.packages[''].version!==m.version) throw Error('Release tag or version metadata mismatch')"
+
+      - name: Test plugin
+        run: npm test
+
       - name: Build plugin
         run: npm run build
 

@@ -24,7 +24,7 @@
 
 	<main class="section">
 		<article class="policy">
-			<p class="eyebrow">Last updated: May 21, 2026</p>
+			<p class="eyebrow">Last updated: December 29, 2026</p>
 			<h1>Tether Privacy Policy</h1>
 			<p>Tether syncs your Obsidian vault with a Google Drive folder you choose.</p>
 
@@ -43,7 +43,8 @@
 			<h2>Storage</h2>
 			<p>Your Google credentials, sign-in tokens, email, settings and pending changes stay on your device. Tether keeps a local copy of the last synced Markdown text to compare edits. It adds sync and revision markers to files and folders in Drive.</p>
 
-			<p>When optional content encryption is enabled for a new vault, the passphrase is not sent to Google or saved in Tether's plugin data. File contents are encrypted on the device, with encrypted integrity information and non-secret format markers stored in Drive. Google can still see file and folder names, approximate sizes, account and timestamps. Local notes, caches and conflict copies remain readable on the device.</p>
+			<p>When optional content encryption is enabled, the passphrase is not sent to Google or saved in Tether's plugin data. Tether remembers a derived, non-extractable encryption key in the device's app profile to resume sync without requesting the passphrase again. Current file contents are encrypted on the device, with encrypted integrity information and non-secret format markers stored in Drive. Google can still see file and folder names, approximate sizes, account and timestamps. Local notes, caches and conflict copies remain readable on the device. Earlier readable Drive revisions and backups are not retroactively encrypted.</p>
+			<p>When you open an older version, Tether retains that revision permanently in Drive as required by the Drive API. These revisions count toward your storage. Previews stay in memory unless you save a copy or restore a version. Automatic previews can be turned off in history. Tether does not automatically delete retained Drive revisions.</p>
 
 			<h2>Sharing</h2>
 			<p>Tether does not sell Google user data. The plugin sends data to Google APIs only as needed to authenticate and sync with Google Drive. The current plugin code does not include advertising or third-party analytics.</p>
@@ -56,7 +57,7 @@
 			<p>Users can disconnect Tether by logging out in the plugin settings, revoking access from their Google Account permissions page, deleting local plugin data, or uninstalling the plugin from Obsidian.</p>
 
 			<h2>Security</h2>
-			<p>Tether relies on OAuth tokens stored locally by Obsidian plugin data. Users should protect their devices, vault folders, and cloud backups because anyone with access to those local files may be able to access plugin configuration data.</p>
+			<p>Tether relies on OAuth tokens stored locally by Obsidian plugin data. Protect your devices, vault folders, app profiles and cloud backups. Anyone with access to these may be able to access configuration, readable notes or the remembered encryption key. Clearing the app profile's local key storage removes that device's remembered key; accessing encrypted revisions then requires the original password.</p>
 
 			<h2>Contact</h2>
 			<p>For privacy questions or support, open an issue at <a href="https://github.com/Llewellyn500/obsidian-tether/issues">github.com/Llewellyn500/obsidian-tether/issues</a>.</p>
