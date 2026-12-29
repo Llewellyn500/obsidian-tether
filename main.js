@@ -6231,13 +6231,7 @@ var VersionHistoryModal = class extends import_obsidian9.Modal {
   copyText() {
     if (this.preview === void 0)
       return;
-    return this.task(async () => {
-      var _a;
-      if (!((_a = navigator.clipboard) == null ? void 0 : _a.writeText))
-        throw new Error("Clipboard access is unavailable. Select the text to copy it.");
-      await navigator.clipboard.writeText(this.preview);
-      this.success = "Copied text.";
-    });
+    showSelectableText(this.app, "Version text", "Copy the selected text using your normal copy action.", this.preview, 14);
   }
   button(parent, text, action, primary = false, disabled = false) {
     const button = parent.createEl("button", { text, cls: primary ? "mod-cta" : "" });
@@ -6615,14 +6609,7 @@ var SetupGuideModal = class extends import_obsidian11.Modal {
     });
     const redirect = createClient.createEl("code", { text: TETHER_REDIRECT_URI });
     redirect.setAttr("style", "display: block; margin: 8px 0; padding: 8px; overflow-wrap: anywhere; user-select: all;");
-    createClient.createEl("button", { text: "Copy redirect URI" }).onClickEvent(async () => {
-      try {
-        await navigator.clipboard.writeText(TETHER_REDIRECT_URI);
-        new import_obsidian11.Notice("Redirect URI copied.");
-      } catch (e) {
-        new import_obsidian11.Notice("Select and copy the redirect URI above.");
-      }
-    });
+    createClient.createEl("button", { text: "Copy redirect URI" }).onClickEvent(() => showSelectableText(this.app, "Redirect URI", "Copy the selected URI into Google Cloud.", TETHER_REDIRECT_URI, 2));
     steps.createEl("li", { text: "Create the client and select Download JSON before closing the dialog. Keep that file private." });
     const enable = steps.createEl("li");
     enable.createEl("a", { text: "Enable Google Drive API", href: DRIVE_API_SETUP_URL, cls: "external-link" });

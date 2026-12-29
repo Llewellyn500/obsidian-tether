@@ -79,7 +79,7 @@ This is an editor layout workaround, not a conversion of the ink. It leaves stro
 ### Disclosures
 
 - Plugin might make requests to 5 external domains: `accounts.google.com`, `oauth2.googleapis.com`, `llewellyn500.github.io`, `raw.githubusercontent.com`, and `www.googleapis.com`.
-- Login links, credentials and diagnostics use selectable text. The plugin writes a historical note to the clipboard only when you choose **Copy text**. The separate browser callback page copies its URL only when you choose **Copy URL**.
+- Login links, credentials, diagnostics, redirect URIs and historical notes use selectable text. Use your normal copy action; the plugin never accesses the system clipboard directly. The separate browser callback page copies its URL only when you choose **Copy URL**.
 - Base64 encoding is used for data representation, including encrypted file headers; encryption uses Web Crypto, not base64.
 - Vault read: reads individual vault files via the Obsidian API (`vault.read`, `vault.cachedRead`).
 - Vault write: creates or modifies vault files via the Obsidian API (`vault.modify`, `vault.create`, etc.).

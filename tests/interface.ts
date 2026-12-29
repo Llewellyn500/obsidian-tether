@@ -1,6 +1,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { SyncStatusView, ConflictView, statusBarLabel } from '../ui/sync-view';
 import { changedSections, proposedMerge, reviewMerge } from '../ui/conflict-view';
 import { ConflictFileView, openConflictFile, VIEW_TYPE_CONFLICT_FILE } from '../ui/conflict-file-view';
@@ -767,4 +768,17 @@ test('automatic resume never initiates an unmarked or different Drive conversion
 	assert.equal(adopted,2);
 	assert.equal(remembered,0);
 	assert.equal(plugin.privacyBusy,false);
+});
+
+
+test('review compatibility: historical text and setup URI use selectable text, and switch uses logical positioning', () => {
+ const history = readFileSync('ui/history-modal.ts', 'utf8');
+ const setup = readFileSync('ui/setup-guide.ts', 'utf8');
+ const css = readFileSync('styles.css', 'utf8');
+ for (const source of [history, setup]) {
+  assert.doesNotMatch(source, /navigator\.clipboard/);
+  assert.match(source, /showSelectableText\(this\.app/);
+ }
+ assert.doesNotMatch(css, /:dir\(/);
+ assert.match(css, /tether-history-toggle\.is-on \.tether-history-switch-track::before \{ inset-inline-start: 14px; \}/);
 });
