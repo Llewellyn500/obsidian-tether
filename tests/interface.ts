@@ -5,8 +5,12 @@ import { SyncStatusView, ConflictView, statusBarLabel } from '../ui/sync-view';
 import { changedSections, proposedMerge, reviewMerge } from '../ui/conflict-view';
 import { ConflictFileView, openConflictFile, VIEW_TYPE_CONFLICT_FILE } from '../ui/conflict-file-view';
 import { TFile } from 'obsidian';
+import TetherPlugin from '../main';
 import { FolderSuggestModal } from '../ui/folder-modal';
 import { renderVaultSettings } from '../ui/vault-settings';
+import { renderConversionProgress } from '../ui/conversion-progress';
+import { VersionHistoryModal, historyDiff } from '../ui/history-modal';
+import { addPassphraseVisibility } from '../ui/encryption-modal';
 
 class ElementStub {
  children: ElementStub[] = [];
@@ -18,6 +22,7 @@ class ElementStub {
  hidden = false;
  private listeners = new Map<string, () => void>();
  open = false;
+ focus() {}
  callback?: () => any;
  constructor(public tag = 'div', options: any = {}) { this.text = options.text || ''; this.cls = options.cls || ''; }
  createEl(tag: string, options: any = {}) { const el = new ElementStub(tag, options); this.children.push(el); return el; }
@@ -544,4 +549,222 @@ test('a blocked choice retains its conflict and a persistent retry instruction',
  ui.updateStats({status:'Syncing',conflicts:[],deferred:[]});
  assert.match(main.allText,/Close the original note tab/);
  assert.match(main.allText,/Note.md/);
+});
+
+
+test('history modal lists dates, respects manual preview mode, safely renders text and confirms restore separately', async () => {
+ const old = { id: 'old', modifiedTime: '2026-01-01', size: '40', md5Checksum: 'fake' };
+ const snapshot = { path: 'Note.md', rootId: 'vault', localHash: 'hash', file: { id: 'file', headRevisionId: 'current', size: '40', modifiedTime: '2026-01-02' } };
+ const requests: any[] = [];
+ const history = new VersionHistoryModal({} as any, 'Note.md', {
+  snapshot: async () => snapshot as any,
+  page: async () => ({ revisions: [old, { ...old, id: 'current', modifiedTime: '2026-01-02' }] }),
+  current: async () => new TextEncoder().encode('current text').buffer,
+  open: async (_, revision, keep) => { requests.push(['open', revision.id, keep]); return new TextEncoder().encode('<script>alert(1)</script> historical text').buffer; },
+  restore: async (_, revision, asCopy) => { requests.push(['restore', revision.id, asCopy]); return 'Note.md'; }
+ }, false);
+ const content = new ElementStub();
+ (history as any).contentEl = content;
+ const wait = () => new Promise(resolve => setTimeout(resolve, 0));
+ history.onOpen();
+ await wait();
+ const rows = content.walk().filter(el => el.cls.startsWith('tether-history-row'));
+ assert.equal(rows.length, 2);
+ assert.equal(rows[0].disabled, false);
+ assert.match(rows[0].allText, /Current version/);
+ assert.equal(content.walk().find(el => el.tag === 'pre')?.text, 'current text');
+ rows[1].fire('click');
+ assert.match(content.allText, /kept permanently/);
+ assert.deepEqual(requests, []);
+ content.button('Preview once').fire('click');
+ await wait();
+ assert.deepEqual(requests, [['open', 'old', true]]);
+ assert.equal(content.walk().find(el => el.tag === 'pre')?.text, '<script>alert(1)</script> historical text');
+ assert.equal(content.walk().filter(el => el.tag === 'script').length, 0);
+ assert.equal(content.walk().filter(el => el.cls.startsWith('tether-history-row')).length, 2);
+ const toggle = content.walk().find(el => el.cls === 'tether-history-toggle')!;
+ assert.equal(toggle.tag, 'button');
+ assert.equal(content.walk().some(el => el.tag === 'input'), false);
+ toggle.fire('click');
+ assert.ok(content.walk().some(el => el.cls === 'tether-history-toggle is-on'));
+ assert.doesNotMatch(content.allText, /Selected version compared with current Drive version/);
+ assert.match(content.allText, /\+1 added/);
+ assert.match(content.allText, /-1 removed/);
+ assert.match(content.allText, /- <script>alert\(1\)<\/script> historical text/);
+ assert.match(content.allText, /\+ current text/);
+ content.button('Restore').fire('click');
+ assert.match(content.allText, /current Drive revision will first be kept/);
+ assert.equal(requests.length, 1);
+ content.button('Restore version').fire('click');
+ await wait();
+ assert.deepEqual(requests, [['open', 'old', true], ['restore', 'old', false]]);
+ assert.match(content.allText, /Saved Note.md/);
+ history.onClose();
+});
+
+
+test('encrypted sync asks for a password without decrypting Drive', async () => {
+ let unlocks = 0;
+ const plugin = { settings: {folderId: 'parent', accessToken: 'fake', folderName: 'Vault', syncInterval: 1}, stateManager: {pending: new Map(), get: () => ({remoteName: 'Encrypted vault'})}, syncEngine: {stats: {...stats, status: 'Vault locked'}}, encryptionLocked: () => true, unlockVault: () => {unlocks++;} };
+ const ui = new SyncStatusView({} as any);
+ const main = view(ui, plugin);
+ await ui.onOpen();
+ assert.match(main.allText, /Encrypted sync needs password/);
+ assert.doesNotMatch(main.allText, /Auto sync on/);
+ await main.button('Enter password').callback!();
+ assert.equal(unlocks, 1);
+});
+
+test('password visibility toggles both creation fields and never changes their values', () => {
+ const parent = new ElementStub();
+ const passphrase = { type:'password', value:'test passphrase 123' };
+ const repeated = { ...passphrase };
+ const button = addPassphraseVisibility(parent as any, [passphrase, repeated] as any) as any as ElementStub;
+ assert.equal(button.text,'Show password');
+ button.fire('click');
+ assert.equal(button.text,'Hide password');
+ assert.equal(passphrase.type,'text');
+ assert.equal(repeated.type,'text');
+ button.fire('click');
+ assert.equal(button.text,'Show password');
+ assert.equal(passphrase.type,'password');
+ assert.equal(repeated.type,'password');
+ assert.equal(passphrase.value,'test passphrase 123');
+ assert.equal(repeated.value,passphrase.value);
+ const unlock = addPassphraseVisibility(new ElementStub() as any, [passphrase] as any) as any as ElementStub;
+ unlock.fire('click');
+ assert.equal(passphrase.type,'text');
+ unlock.fire('click');
+ assert.equal(passphrase.type,'password');
+});
+test('conversion progress is visible and disables normal sync', async () => {
+ const plugin = { privacyBusy: true, privacyDirection:'encrypt', privacyConversion:{phase:'convert',done:2,total:4,workers:3,active:[]}, settings:{folderId:'parent',accessToken:'fake',folderName:'Vault',syncInterval:1,conversionPending:true},stateManager:{pending:new Map(),get:()=>({remoteName:'Vault'})},syncEngine:{stats:{...stats,status:'Encrypting Drive vault'}} };
+ const ui = new SyncStatusView({} as any); const main = view(ui,plugin); await ui.onOpen();
+ assert.match(main.allText,/Encrypting Drive vault/);
+ assert.match(main.allText,/2 of 4 files converted/);
+ assert.equal(main.walk().find(el => el.tag === 'button' && el.cls.includes('tether-manual-sync'))?.disabled,true);
+ assert.doesNotMatch(main.allText,/Auto sync on/);
+});
+test('history diff keeps unchanged context, labels additions and removals, and bounds very large notes', () => {
+ assert.deepEqual(historyDiff('Title\nOld\nSame\nBefore','Title\nNew\nSame\nAfter'),[
+  {kind:'same',lines:['Title']},{kind:'removed',lines:['Old']},{kind:'added',lines:['New']},{kind:'same',lines:['Same']},
+  {kind:'removed',lines:['Before']},{kind:'added',lines:['After']}
+ ]);
+ assert.deepEqual(historyDiff('', 'new'),[{kind:'added',lines:['new']}]);
+ assert.deepEqual(historyDiff('old',''),[{kind:'removed',lines:['old']}]);
+ assert.equal(historyDiff('a'.repeat(200000),'b'),undefined);
+});
+test('history shows verified current head even when Drive lists only older versions and opens a kept version directly', async () => {
+ const old={id:'old',modifiedTime:'2026-01-01',size:'3',keepForever:true};
+ const current={id:'file',headRevisionId:'head',modifiedTime:'2026-01-02',size:'3'};
+ let opens=0;
+ const history=new VersionHistoryModal({} as any,'Note.md',{
+  snapshot:async()=>({path:'Note.md',rootId:'root',file:current} as any),
+  page:async()=>({revisions:[old]}),
+  current:async()=>new TextEncoder().encode('new').buffer,
+  open:async(_snapshot,revision,keep)=>{ assert.equal(revision.id,'old'); assert.equal(keep,false); opens++; return new TextEncoder().encode('old').buffer; },
+  restore:async()=>{throw new Error('unexpected restore');}
+ });
+ const content=new ElementStub(); (history as any).contentEl=content;
+ const wait=()=>new Promise(resolve=>setTimeout(resolve,0));
+ history.onOpen(); await wait();
+ assert.equal(content.walk().find(el=>el.tag==='pre')?.text,'new');
+ const rows=content.walk().filter(el=>el.cls.startsWith('tether-history-row'));
+ assert.equal(rows.length,2);
+ rows[1].fire('click'); await wait();
+ assert.equal(opens,1);
+ assert.equal(content.walk().find(el=>el.tag==='pre')?.text,'old');
+ assert.equal(content.walk().filter(el=>el.cls.startsWith('tether-history-row')).length,2);
+ history.onClose();
+});
+test('history opens older versions by selection automatically, without prompting, and lets users opt out', async () => {
+ const snapshot={path:'Note.md',rootId:'vault',file:{id:'file',headRevisionId:'head',size:'3',modifiedTime:'2026-01-03',properties:{tetherCrypt:'encrypted-header'}}};
+ const old=[{id:'a',modifiedTime:'2026-01-02',size:'3'},{id:'b',modifiedTime:'2026-01-01',size:'3'}];
+ const calls:any[]=[];
+ let saved=true;
+ const history=new VersionHistoryModal({} as any,'Note.md',{
+  snapshot:async()=>snapshot as any,
+  page:async()=>({revisions:old}),
+  current:async()=>new TextEncoder().encode('new').buffer,
+  setAutoKeep:async enabled=>{saved=enabled;calls.push(['consent',enabled]);},
+  open:async(_,version,keep,onProtection)=>{calls.push(['open',version.id,keep]);onProtection?.(version.id==='a'?'readable':'encrypted');return new TextEncoder().encode(version.id).buffer;},
+  restore:async()=>{throw new Error('unexpected restore');}
+ });
+ const content=new ElementStub(); (history as any).contentEl=content;
+ const wait=()=>new Promise(resolve=>setTimeout(resolve,0));
+ history.onOpen(); await wait();
+ assert.deepEqual(calls,[], 'listing history never pins versions');
+ let rows=content.walk().filter(el=>el.cls.startsWith('tether-history-row'));
+ rows[1].fire('click'); await wait();
+ assert.equal(saved,true); assert.deepEqual(calls,[['open','a',true]]);
+ assert.doesNotMatch(content.allText,/Open older versions automatically|Always open on selection/);
+ assert.match(content.allText,/permanently in Drive/);
+ assert.equal(content.walk().find(el=>el.tag==='pre')?.text,'a');
+ assert.match(content.allText,/Historical version stored without Tether encryption/);
+ rows=content.walk().filter(el=>el.cls.startsWith('tether-history-row')); rows[2].fire('click'); await wait();
+ assert.deepEqual(calls,[['open','a',true],['open','b',true]]);
+ assert.equal(content.walk().find(el=>el.tag==='pre')?.text,'b');
+ assert.doesNotMatch(content.allText,/authenticated on this device|Historical version stored without Tether encryption/);
+ content.button('Turn off auto previews').fire('click'); await wait(); assert.equal(saved,false);
+ history.onClose();
+ assert.equal((history as any).preview,undefined);
+ assert.equal((history as any).currentText,undefined);
+});
+
+test('conversion progress shows completed files and all active transfers with percentages', () => {
+	const panel = new ElementStub();
+	renderConversionProgress(panel as any, { phase:'convert', done:25, total:100, workers:3, active:[
+		{id:'a',name:'A.md',transferred:50,total:100}, {id:'b',name:'B.bin',transferred:10,total:100}, {id:'c',name:'C.pdf'}
+	]});
+	assert.match(panel.allText, /25 of 100 files converted/);
+	assert.match(panel.allText, /25%/);
+	assert.match(panel.allText, /3 files converting/);
+	assert.match(panel.allText, /A.md 50%/);
+	assert.match(panel.allText, /B.bin 10%/);
+	assert.match(panel.allText, /C.pdf Preparing/);
+	assert.equal(panel.walk().filter(el=>el.tag==='progress').length,4);
+	renderConversionProgress(panel as any,{phase:'verify',done:100,total:100,workers:3,active:[]});
+	assert.match(panel.allText,/Verifying Drive files/);
+	assert.doesNotMatch(panel.allText,/A.md/);
+});
+
+test('checking Drive encryption visibly reports the returned mode or error and waits for current sync', async () => {
+	let active = true, adopted = false, updates: string[] = [];
+	const root = {id:'root-id',name:'Test',mimeType:'application/vnd.google-apps.folder',modifiedTime:'2026-01-01',properties:{tetherSync:'2'}};
+	const plugin:any = {
+		privacyBusy:false, privacyChecking:false, disposed:false,
+		stateManager:{get:()=>({driveId:'root-id'})},
+		activeSync:Promise.resolve().then(()=>{active=false;plugin.activeSync=undefined;}),
+		clearAutomaticSyncTimers(){}, refreshStatusViews(){updates.push(plugin.privacyStatus);}, wakeSync(){},
+		ensureValidSession:async()=>true, client:{getRawFile:async()=>{assert.equal(active,false);return root;}},
+		adoptPrivacyMode:async()=>{adopted=true;}
+	};
+	await (TetherPlugin.prototype as any).checkDriveEncryption.call(plugin);
+	assert.ok(adopted);
+	assert.match(updates[0], /Checking Google Drive/);
+	assert.match(plugin.privacyStatus,/Drive reports readable mode/);
+	assert.equal(plugin.privacyChecking,false);
+	plugin.client.getRawFile=async()=>{throw Error('Network unavailable');};
+	await assert.rejects((TetherPlugin.prototype as any).checkDriveEncryption.call(plugin),/Network unavailable/);
+	assert.match(plugin.privacyStatus,/Could not check Drive/);
+	assert.equal(plugin.privacyBusy,false);
+});
+
+test('automatic resume never initiates an unmarked or different Drive conversion', async () => {
+	const config = {salt:'a'.repeat(32),verifier:'b'.repeat(64)};
+	let adopted = 0, remembered = 0;
+	const root:any = {id:'root-id',name:'Test',mimeType:'application/vnd.google-apps.folder',parents:['parent'],modifiedTime:'2026-01-01',properties:{tetherSync:'2'}};
+	const plugin:any = {
+		privacyBusy:false, disposed:false, settings:{folderId:'parent',accessToken:'fake',initialPullComplete:true,conversionPending:true,conversionAutoResume:true,
+			conversionResume:{rootId:root.id,direction:'encrypt',config}},
+		stateManager:{get:()=>({driveId:root.id})}, clearAutomaticSyncTimers(){}, refreshStatusViews(){}, wakeSync(){},
+		ensureValidSession:async()=>true, client:{getRawFile:async()=>root},
+		adoptPrivacyMode:async()=>{adopted++;}, rememberTrustedDevice:async()=>{remembered++;}
+	};
+	await (TetherPlugin.prototype as any).changeDriveEncryption.call(plugin,'encrypt',true);
+	root.properties={tetherSync:'4',tetherMigration:'decrypt',tetherSalt:config.salt,tetherVerify:config.verifier};
+	await (TetherPlugin.prototype as any).changeDriveEncryption.call(plugin,'encrypt',true);
+	assert.equal(adopted,2);
+	assert.equal(remembered,0);
+	assert.equal(plugin.privacyBusy,false);
 });

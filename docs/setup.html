@@ -39,15 +39,15 @@
 			<div class="grid">
 				<article class="card accent">
 					<h2>Create an OAuth client</h2>
-					<p>In your Personal mode project, create a Web application client and add the redirect URI above. Save the Client ID and Client Secret.</p>
+					<p>In your Personal mode project, create a Web application client and add the redirect URI above. Select Download JSON and keep the file private (or save the Client ID and Client Secret).</p>
 				</article>
 				<article class="card teal">
 					<h2>Enable the Drive API</h2>
-					<p>In the same project, open the Library under APIs &amp; Services. Find Google Drive API and select Enable.</p>
+					<p>In the same project, <a href="https://console.cloud.google.com/apis/library/drive.googleapis.com">open Google Drive API</a> and select Enable.</p>
 				</article>
 				<article class="card gold">
 					<h2>Connect Tether</h2>
-					<p>In Obsidian, paste your Client ID and Client Secret into Tether settings and select Continue. Select Open Login Page, sign in, and allow Drive access. Copy the full URL Google sends you back to. Paste it into Authorization URL, select Verify Login, then choose whether to create a new vault or connect an existing one.</p>
+					<p>In Tether settings, import the downloaded JSON (or enter the Client ID and Client Secret). Select Sign in with Google and grant Drive access. Select Open in Obsidian on the callback page. If that fails, copy its full URL and paste into Authorization URL, then select Verify Login. Choose a new or existing vault.</p>
 				</article>
 			</div>
 		</section>
@@ -62,6 +62,7 @@
 		<section class="section tight">
 			<div class="section-header">
 				<h2>First sync</h2>
+				<p>Reuse the same OAuth client on your other devices. Copy credentials from a configured device, transfer them privately, then use Paste credentials on the new device. Sign in separately; do not copy Google tokens or entire plugin settings.</p>
 				<p>On a new device, create an empty Obsidian vault, install Tether and choose your existing vault folder in Google Drive. Your local vault can have any name. Keep Obsidian open until Tether says <strong>Up to date</strong>.</p>
 				<p>Tether has no file size limit for mobile uploads. Some phones need enough free memory to read the whole file at once.</p>
 				<p>Already using Tether? Back up your vault and update every device. Run a manual sync to confirm the upgrade. Review any conflicts in the sidebar.</p>

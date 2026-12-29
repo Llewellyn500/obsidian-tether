@@ -4,6 +4,12 @@
 
 Detailed setup, sync behaviour, recovery, troubleshooting and privacy information.
 
+## Optional encryption and version history
+
+Tether 2.1 supports [encrypted Drive vaults](docs/encryption.md) and in-place Lock/Unlock conversion of current Drive files. Enter the encryption password when connecting a new device. Tether remembers a derived key in the device's app profile and resumes sync automatically on restart. If that key is unavailable, only cloud sync pauses, not local editing. Previous Drive revisions are not converted. The passphrase itself is never stored. File and folder names are not encrypted, and local files remain readable.
+
+Open a synced note or attachment's file menu or command palette and choose **Version history**. Select an earlier version to open it automatically (Drive permanently retains a version before it can be downloaded). Preview it in memory, then restore safely or save a separate copy. Read [version history details and retention limits](docs/version-history.md).
+
 ## How sync works
 
 On a fresh device, create an empty Obsidian vault and choose **Use an existing vault**. Select the Drive folder that holds your notes. Tether starts downloading notes as it finds them. The sidebar shows how many items it has found while it checks the remaining folders.
@@ -16,7 +22,7 @@ Independent files sync concurrently, with up to three workers on desktop and two
 
 On Android and iOS, keep Obsidian open until sync finishes. Tether has no file size limit for mobile uploads. It sends large files to Drive in chunks. Some phones need enough free memory to read or write the whole file at once. Device storage and Drive quotas still apply.
 
-If an upload stops, Tether resumes where Drive left off while the session is valid. Downloads resume when the saved bytes match the same Drive revision and the device can check them in chunks. Otherwise Tether restarts the download.
+For regular vaults, if an upload stops, Tether resumes where Drive left off while the session is valid. Encrypted vault uploads restart with a fresh revision key after an interruption. Downloads resume when the saved bytes match the same Drive revision and the device can check them in chunks. Otherwise Tether restarts the download.
 
 ### Upgrading an existing vault
 
@@ -57,7 +63,7 @@ This is an editor layout workaround, not a conversion of the ink. It leaves stro
 - Manifest setting: `isDesktopOnly: false`
 - Designed for desktop and mobile-compatible Obsidian environments.
 - Sync and auth network calls use Obsidian's `requestUrl` API and avoid Node/Electron-only APIs in the mobile path.
-- Sign-in opens Google in the system browser and redirects to Tether's GitHub Pages callback page. Copy the returned URL back into Obsidian to finish login.
+- Sign-in opens Google in the system browser and redirects to Tether's GitHub Pages callback page. Select Open in Obsidian on the callback page, or copy the full returned URL back into Obsidian to finish login if the browser cannot return to the correct vault.
 
 ## Privacy, security, and disclosures
 
@@ -73,8 +79,8 @@ This is an editor layout workaround, not a conversion of the ink. It leaves stro
 ### Disclosures
 
 - Plugin might make requests to 5 external domains: `accounts.google.com`, `oauth2.googleapis.com`, `llewellyn500.github.io`, `raw.githubusercontent.com`, and `www.googleapis.com`.
-- The plugin shows selectable text for login links, credentials and diagnostics. It does not read or write the clipboard. The separate browser callback page copies its URL when you choose **Copy URL**.
-- Found `atob()`/`btoa()` base64 calls (2 total), which may be used to obscure strings.
+- Login links, credentials and diagnostics use selectable text. The plugin writes a historical note to the clipboard only when you choose **Copy text**. The separate browser callback page copies its URL only when you choose **Copy URL**.
+- Base64 encoding is used for data representation, including encrypted file headers; encryption uses Web Crypto, not base64.
 - Vault read: reads individual vault files via the Obsidian API (`vault.read`, `vault.cachedRead`).
 - Vault write: creates or modifies vault files via the Obsidian API (`vault.modify`, `vault.create`, etc.).
 - Malware scan not available.
@@ -98,7 +104,7 @@ Use **Personal mode** when you sync with your own Google account. Only the accou
 https://llewellyn500.github.io/obsidian-tether/oauth/callback.html
 ```
 
-4. Create the client. Save the `Client ID` and `Client Secret` before closing the dialog.
+4. Create the client. Download its JSON file (or save the Client ID and Client Secret) before closing the dialog. Keep it private.
 
 ### 2. Enable the Google Drive API
 
@@ -107,9 +113,11 @@ https://llewellyn500.github.io/obsidian-tether/oauth/callback.html
 
 ### 3. Connect Tether
 
-1. In Obsidian, open Tether settings, paste your `Client ID` and `Client Secret`, and select `Continue`.
-2. Select `Open Login Page`, sign in with the Google account that created the Personal mode app, and grant the requested Drive permissions.
-3. Copy the full URL shown on Tether's callback page, paste it into `Authorization URL`, and select `Verify Login`.
+1. In Obsidian, open Tether settings and select Import JSON to read the OAuth credentials downloaded from Google Cloud. Alternatively enter the Client ID and Client Secret and select Continue.
+2. Select Sign in with Google, sign in with the account that created the Personal mode app, and grant Drive access.
+3. Select Open in Obsidian on the callback page. If the browser cannot return to the original vault, copy the full callback URL and paste it into Authorization URL in that vault, then select Verify Login. Complete the attempt within 20 minutes.
+
+For another device, copy credentials from a configured Tether settings page and transfer them privately; paste them via Paste credentials. Each device signs in independently. Do not share or copy the entire Tether plugin data file.
 
 ### 4. Choose a sync folder
 

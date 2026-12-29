@@ -2,7 +2,8 @@ import { App, Notice, Platform, TFile } from 'obsidian';
 import type { Stat } from 'obsidian';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
-import { GoogleDriveClient, DriveFile, GoogleDriveApiError, isSessionExpiredError } from './gdrive';
+import { GoogleDriveClient, DriveFile, DriveRevision, HISTORY_DOWNLOAD_LIMIT, GoogleDriveApiError, isSessionExpiredError, type HistoryReadOptions } from './gdrive';
+import { encryptionConfig, encryptionProperties, ENCRYPTED_PROTOCOL, sameEncryption, type EncryptionConfig } from './encryption';
 import { StateManager, Operation, ROOT, isHiddenSyncPath } from './state';
 import { localContent, digest, ChunkSource, openRangeSource, LocalFileChangedError } from './content';
 import { mergeMarkdown } from './merge';
@@ -73,6 +74,13 @@ interface SyncOptions {
 	localPaths?: ReadonlySet<string>;
 	scan?: boolean;
 }
+
+export type HistorySnapshot = {
+	path: string;
+	rootId: string;
+	file: DriveFile;
+	localHash?: string;
+};
 
 type LocalFile = { stat: Stat; checksum: string; content: ArrayBuffer | ChunkSource };
 const parentOf = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf('/')));
@@ -247,6 +255,186 @@ export class SyncEngine {
 		if (!entry?.preserved) return;
 		this.stateManager.set(path, { ...entry, preserved: undefined });
 		await this.stateManager.save();
+	}
+
+	// History exclusively uses IDs already linked to this vault. Revalidate
+	// every parent against Drive before listing, pinning or restoring.
+	private async historyFile(path: string): Promise<{ rootId: string; file: DriveFile }> {
+		if (!path || path.split('/').some(part => !part || part === '.' || part === '..' || /[\\:\x00-\x1f]/.test(part)) ||
+			this.isExcluded(path) || isHiddenSyncPath(path)) throw new Error('Version history is available for synced vault files.');
+		const state = this.stateManager;
+		const root = state.get(ROOT);
+		const entry = state.get(path);
+		if (!root?.driveId || root.pendingCreate || !entry?.driveId || entry.folder || entry.deletedAt || entry.pendingCreate ||
+			(this.selectedRootId && this.selectedRootId !== root.driveId) || state.paths.get(entry.driveId) !== path) {
+			throw new Error('Sync this file before opening its history.');
+		}
+		const client = this.client;
+		const folderId = this.folderId;
+		const parent = folderId === 'root' ? (await client.getFile('root')).id : folderId;
+		const liveRoot = await client.getFile(root.driveId);
+		if (this.encryption) {
+			if (!client.vaultCipher || !sameEncryption(this.encryption, client.vaultCipher.config) ||
+				!sameEncryption(this.encryption, encryptionConfig(liveRoot.properties))) throw new Error('Unlock the correct encrypted vault before opening history.');
+		} else if ((liveRoot.properties?.tetherSync && liveRoot.properties.tetherSync !== '2') || root.protocol === ENCRYPTED_PROTOCOL) {
+			throw new Error('Unlock the encrypted vault before opening history.');
+		}
+		if (liveRoot.trashed || liveRoot.mimeType !== GOOGLE_FOLDER_MIME_TYPE || !liveRoot.parents?.includes(parent)) {
+			throw new Error('The linked Drive vault moved. Check the connection, then sync.');
+		}
+		let parentId = root.driveId;
+		const parts = path.split('/');
+		let folderPath = '';
+		for (const part of parts.slice(0, -1)) {
+			folderPath = folderPath ? folderPath + '/' + part : part;
+			const item = state.get(folderPath);
+			if (!item?.folder || item.deletedAt || item.pendingCreate) throw new Error('The file moved. Sync before viewing history.');
+			const folder = await client.getFile(item.driveId);
+			if (folder.trashed || folder.mimeType !== GOOGLE_FOLDER_MIME_TYPE || folder.name !== part || !folder.parents?.includes(parentId)) {
+				throw new Error('The Drive folder moved. Sync before viewing history.');
+			}
+			parentId = folder.id;
+		}
+		const file = await client.getFile(entry.driveId);
+		if (file.trashed || !file.headRevisionId || file.mimeType.startsWith('application/vnd.google-apps.') ||
+			file.name !== nameOf(path) || !file.parents?.includes(parentId) ||
+			this.client !== client || this.folderId !== folderId || state.get(ROOT)?.driveId !== root.driveId ||
+			state.get(path)?.driveId !== entry.driveId) throw new Error('This file changed or moved. Sync before opening history.');
+		return { rootId: root.driveId, file };
+	}
+
+	private async historyLocalHash(path: string): Promise<string | undefined> {
+		const stat = await this.safeStat(path);
+		if (!stat || stat.type !== 'file' || stat.size > HISTORY_DOWNLOAD_LIMIT || !this.markdown(path)) return;
+		const bytes = await this.app.vault.adapter.readBinary(path);
+		if (bytes.byteLength !== stat.size || !this.sameLocalFile(stat, await this.safeStat(path))) return;
+		const hash = digest(bytes);
+		if (this.isOpenFilePath(path) && !this.canApplyOpenReview(path, hash)) return;
+		return hash;
+	}
+
+	async historySnapshot(path: string): Promise<HistorySnapshot> {
+		const identity = await this.historyFile(path);
+		const agreed = this.stateManager.get(path);
+		const clean = ![...this.stateManager.pending.keys()].some(key => key === path || path.startsWith(key + '/')) && !agreed?.upload && !agreed?.preserved?.length &&
+			!this.stats.conflicts.some(conflict => conflict.originalPath === path) &&
+			agreed?.etag && agreed.etag === identity.file.sha256Checksum && agreed.revision === identity.file.headRevisionId;
+		const localHash = clean ? await this.historyLocalHash(path) : undefined;
+		return { path, ...identity, localHash: localHash === agreed?.etag ? localHash : undefined };
+	}
+
+	private async verifyHistorySnapshot(snapshot: HistorySnapshot) {
+		const latest = await this.historyFile(snapshot.path);
+		if (latest.rootId !== snapshot.rootId || latest.file.id !== snapshot.file.id ||
+			latest.file.headRevisionId !== snapshot.file.headRevisionId || latest.file.sha256Checksum !== snapshot.file.sha256Checksum) {
+			throw new Error('A newer version is available. Refresh history before continuing.');
+		}
+		return latest.file;
+	}
+
+	async historyPage(snapshot: HistorySnapshot, pageToken?: string) {
+		await this.verifyHistorySnapshot(snapshot);
+		return this.client.listRevisionsPage(snapshot.file.id, pageToken);
+	}
+
+
+	// Current Drive head preview is read-only and never pins a revision.
+	async historyCurrent(snapshot: HistorySnapshot): Promise<ArrayBuffer> {
+		const file = await this.verifyHistorySnapshot(snapshot);
+		const size = file.size === undefined ? NaN : Number(file.size);
+		if (!Number.isSafeInteger(size) || size < 0 || size > HISTORY_DOWNLOAD_LIMIT || !file.sha256Checksum) {
+			throw new Error('The current Drive version is too large or cannot be verified for preview.');
+		}
+		const bytes = await this.client.downloadFile(file.id);
+		if (bytes.byteLength !== size || digest(bytes) !== file.sha256Checksum) throw new Error('The current Drive version failed integrity verification.');
+		await this.verifyHistorySnapshot(snapshot);
+		return bytes;
+	}
+
+	async openHistoryVersion(snapshot: HistorySnapshot, revision: DriveRevision, keep: boolean, history?: HistoryReadOptions): Promise<ArrayBuffer> {
+		await this.verifyHistorySnapshot(snapshot);
+		if (revision.id === snapshot.file.headRevisionId) throw new Error('This is the current version.');
+		const latest = await this.client.getRevision(snapshot.file.id, revision.id);
+		const size = latest.size === undefined ? NaN : Number(latest.size);
+		if (!Number.isSafeInteger(size) || size < 0 || size > HISTORY_DOWNLOAD_LIMIT || !latest.md5Checksum) {
+			throw new Error('This version cannot be safely opened on this device. Use Manage versions in Google Drive.');
+		}
+		if (!latest.keepForever) {
+			if (!keep) throw new Error('Choose Keep and preview to open this version.');
+			await this.client.pinRevision(snapshot.file.id, revision.id);
+		}
+		// Readable historic Markdown is legitimate after enabling encryption,
+		// but damaged binary data must never be treated as restorable text.
+		const bytes = await this.client.downloadRevision(snapshot.file.id, revision.id, history);
+		if (this.markdown(snapshot.path)) {
+			try { new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+			catch { throw new Error('This historical note is not valid UTF-8 text. Nothing was replaced.'); }
+		}
+		await this.verifyHistorySnapshot(snapshot);
+		return bytes;
+	}
+
+	// Called while the plugin holds its sync slot. Restoring an older revision
+	// is a local edit followed by ordinary reconciliation, never a blind PATCH
+	// of the Drive head. Simultaneous remote edits still use conflict handling.
+	async restoreHistoryVersion(snapshot: HistorySnapshot, revision: DriveRevision, asCopy: boolean, history?: HistoryReadOptions): Promise<string> {
+		if (this.running) throw new Error('Wait for sync to finish before restoring a version.');
+		const path = snapshot.path;
+		const bytes = await this.openHistoryVersion(snapshot, revision, false, history);
+		if (asCopy) {
+			// Attachments and notes can always be restored non-destructively.
+			// Use Obsidian's create API: it refuses to overwrite existing files.
+			const dot = path.lastIndexOf('.');
+			const stem = dot > path.lastIndexOf('/') + 1 ? path.slice(0, dot) : path;
+			const extension = dot > path.lastIndexOf('/') + 1 ? path.slice(dot) : '';
+			const stamp = new Date(revision.modifiedTime);
+			const label = Number.isFinite(stamp.getTime()) ? stamp.toISOString().slice(0, 10) : 'version';
+			for (let i = 1; i <= 100; i++) {
+				const copy = stem + ' (restored ' + label + (i === 1 ? '' : ' ' + i) + ')' + extension;
+				if (await this.app.vault.adapter.exists(copy)) continue;
+				await this.verifyHistorySnapshot(snapshot);
+				await this.app.vault.createBinary(copy, bytes);
+				await this.queueChange(copy, { kind: 'write' });
+				return copy;
+			}
+			throw new Error('Too many restored copies. Rename one and try again.');
+		}
+		if (!snapshot.localHash || !this.markdown(path) || typeof this.app.vault.process !== 'function') {
+			throw new Error('Sync the current note first, or restore a separate copy.');
+		}
+		const before = await this.historySnapshot(path);
+		if (before.localHash !== snapshot.localHash || before.rootId !== snapshot.rootId ||
+			before.file.id !== snapshot.file.id || before.file.headRevisionId !== snapshot.file.headRevisionId ||
+			before.file.sha256Checksum !== snapshot.file.sha256Checksum) {
+			throw new Error('The current note changed since you opened history. Sync and review again.');
+		}
+		const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+		if (digest(new TextEncoder().encode(text).buffer) !== digest(bytes)) throw new Error('This version cannot be safely restored as text. Save a copy instead.');
+		// The current data has been independently verified on both sides.
+		// Preserve the exact current Drive head so it remains recoverable.
+		await this.client.pinRevision(snapshot.file.id, snapshot.file.headRevisionId!);
+		const latest = await this.historySnapshot(path);
+		if (latest.localHash !== snapshot.localHash || latest.file.headRevisionId !== snapshot.file.headRevisionId ||
+			latest.rootId !== snapshot.rootId || latest.file.id !== snapshot.file.id) {
+			throw new Error('The current note changed while preserving it. Refresh history before restoring.');
+		}
+		const file = this.app.vault.getAbstractFileByPath(path);
+		if (!(file instanceof TFile)) throw new Error('The note was moved or deleted.');
+		// Persist the operation before writing. If the app closes midway,
+		// normal sync determines whether the change actually happened.
+		if (this.stateManager.pending.has(path)) throw new Error('A newer edit is queued. Sync and review again.');
+		await this.queueChange(path, { kind: 'write' });
+		await this.verifyHistorySnapshot(snapshot);
+		await this.app.vault.process(file, current => {
+			const pending = this.stateManager.pending.get(path);
+			if (file.path !== path || pending?.kind !== 'write' || pending.review ||
+				digest(new TextEncoder().encode(current).buffer) !== snapshot.localHash ||
+				(this.isOpenFilePath(path) && !this.canApplyOpenReview(path, snapshot.localHash!))) {
+				throw new Error('The note changed while restoring. Nothing was overwritten.');
+			}
+			return text;
+		});
+		return path;
 	}
 
 	private async reconcile(options: SyncOptions) {
@@ -530,7 +718,7 @@ export class SyncEngine {
 			seen.add(pageToken);
 			const page = await this.client.listChangesPage(pageToken);
 			for (const change of page.changes) {
-				const file = change.file;
+				let file = change.file;
 				const tracked = paths?.has(change.fileId);
 				if (change.fileId === root) {
 					if (!file || file.trashed || change.removed) throw new Error('The linked vault folder is unavailable.');
@@ -544,6 +732,7 @@ export class SyncEngine {
 				removed.delete(change.fileId);
 				const parent = file.parents?.[0];
 				if (!tracked && parent !== root && (!parent || !paths?.has(parent))) continue;
+				if (this.client.decodeVaultFile) file = await this.client.decodeVaultFile(file);
 				if (file.mimeType === GOOGLE_FOLDER_MIME_TYPE && !tracked && !file.trashed) {
 					const folder = this.remotePath(parent === root ? '' : paths.get(parent!)!, file.name);
 					if (this.isExcluded(folder)) continue;
@@ -1341,7 +1530,15 @@ export class SyncEngine {
 		}
 		if (stat.type !== 'file') throw new Error(`A local folder already exists at ${path}.`);
 		if (entry?.etag && !entry.upload && !entry.preserved && entry.etag === remote.sha256Checksum && entry.driveId === remote.id && !entry.deletedAt &&
-			!this.forceRead.has(path) && this.unchanged(entry, stat) && (!this.markdown(path) || entry.revision)) return;
+			!this.forceRead.has(path) && this.unchanged(entry, stat) && (!this.markdown(path) || entry.revision)) {
+			// Encryption conversions commit new Drive revisions with the same
+			// verified plaintext hash. Advance the agreed head without reading or
+			// uploading the unchanged local file, so history restore stays usable.
+			const revision = this.revision(remote);
+			if (entry.revision !== revision || entry.remoteMtime !== remote.modifiedTime)
+				this.stateManager.set(path, { ...entry, revision, remoteMtime: remote.modifiedTime });
+			return;
+		}
 		const local = await this.readStableLocalFile(path, stat, remote.sha256Checksum);
 		if (local) await this.reconcileFile(path, remote, stat, local);
 	}
@@ -1493,7 +1690,7 @@ export class SyncEngine {
 		const base = remote?.headRevisionId || '';
 		const key = { hash: local.checksum, base, size: local.stat.size, parent, name: nameOf(path) };
 		const saved = state.get(path)?.transfer;
-		const checkpoint = local.stat.size > 1024 * 1024 ? {
+		const checkpoint = !this.encryption && local.stat.size > 1024 * 1024 ? {
 			url: saved && Object.entries(key).every(([k, v]) => saved[k as keyof typeof key] === v) ? saved.url : undefined,
 			async save(url?: string) {
 				const entry = state.get(path);
@@ -1503,8 +1700,8 @@ export class SyncEngine {
 			}
 		} : undefined;
 		const result = remote
-			? await this.client.updateFile(id, local.content, mime, progress, remote.headRevisionId, checkpoint)
-			: await this.client.uploadFile(nameOf(path), parent, local.content, mime, progress, id, checkpoint);
+			? await this.client.updateFile(id, local.content, mime, progress, remote.headRevisionId, checkpoint, local.checksum)
+			: await this.client.uploadFile(nameOf(path), parent, local.content, mime, progress, id, checkpoint, local.checksum);
 		if (result.id !== id || result.sha256Checksum !== local.checksum) throw new Error('Drive did not confirm the uploaded checksum.');
 		if (remote && state.get(path)?.upload) await this.auditUpload(path, result);
 		const head = await this.client.getFile(id);
@@ -2061,9 +2258,13 @@ export class SyncEngine {
 		return parent ? `${parent}/${name}` : name;
 	}
 
+	encryption?: EncryptionConfig;
+
 	private async ensureVaultRoot(name: string, selectedVault?: DriveFile) {
 		const state = this.stateManager;
 		const entry = state.get(ROOT);
+		const encrypted = this.encryption;
+		if (encrypted && (!this.client.vaultCipher || !sameEncryption(encrypted, this.client.vaultCipher.config))) throw new Error('Unlock your encrypted vault in Tether settings.');
 		let root: DriveFile | undefined;
 		let created = false;
 		const parent = this.folderId === 'root' ? (this.actualDriveRoot ||= (await this.client.getFile('root')).id) : this.folderId;
@@ -2073,7 +2274,7 @@ export class SyncEngine {
 			}
 			root = await this.client.getFile(entry.driveId);
 		} else if (this.selectedRootId) {
-			root = selectedVault?.id === this.selectedRootId ? selectedVault : await this.client.getFile(this.selectedRootId);
+			root = !encrypted && selectedVault?.id === this.selectedRootId ? selectedVault : await this.client.getFile(this.selectedRootId);
 		} else {
 			const folders = await this.client.listFolders(parent);
 			const matches = folders.filter(folder => folder.name.toLowerCase() === name.toLowerCase());
@@ -2083,7 +2284,7 @@ export class SyncEngine {
 			}
 			root = entry?.pendingCreate ? matches.find(folder => folder.id === entry.driveId) : matches[0];
 			if (!root) {
-				root = await this.createFolder(ROOT, name, parent);
+				root = await this.createFolder(ROOT, name, parent, encrypted ? encryptionProperties(encrypted) : undefined);
 				created = true;
 			}
 		}
@@ -2093,7 +2294,10 @@ export class SyncEngine {
 			throw new Error('The linked vault folder changed. Check your Drive folder and account.');
 		}
 		const protocol = root.properties?.tetherSync;
-		if (protocol && protocol !== '2' || !protocol && entry?.protocol) {
+		if (encrypted && (protocol !== ENCRYPTED_PROTOCOL || !sameEncryption(encrypted, encryptionConfig(root.properties)))) {
+			throw new Error('This folder is not the expected encrypted vault. No sync changes were made.');
+		}
+		if (!encrypted && (protocol && protocol !== '2' || !protocol && entry?.protocol)) {
 			throw new Error('Incompatible Drive vault. Check the Tether version on all devices.');
 		}
 		if (!protocol) {
@@ -2103,7 +2307,7 @@ export class SyncEngine {
 			root = await this.client.patchFile(root.id, { properties: { tetherSync: '2' } });
 		}
 		if (!entry?.protocol || entry.pendingCreate) {
-			state.set(ROOT, { driveId: root.id, lastSyncedMtime: 0, remoteMtime: root.modifiedTime, etag: '', folder: true, protocol: '2', remoteName: root.name });
+			state.set(ROOT, { driveId: root.id, lastSyncedMtime: 0, remoteMtime: root.modifiedTime, etag: '', folder: true, protocol: encrypted ? ENCRYPTED_PROTOCOL : '2', remoteName: root.name });
 			await state.save();
 		} else if (entry.remoteName !== root.name) {
 			state.set(ROOT, { ...entry, remoteName: root.name });
@@ -2112,7 +2316,7 @@ export class SyncEngine {
 		return root.id;
 	}
 
-	private async createFolder(path: string, name: string, parent: string) {
+	private async createFolder(path: string, name: string, parent: string, properties?: Record<string, string>) {
 		const state = this.stateManager;
 		const previous = state.get(path);
 		if (previous && !previous.pendingCreate && !previous.deletedAt) throw new Error(`Missing Drive folder: ${path}. Check access before retrying.`);
@@ -2122,7 +2326,7 @@ export class SyncEngine {
 			state.set(path, { driveId: reserved, folder: true, etag: '', lastSyncedMtime: 0, remoteMtime: '', pendingCreate: true });
 			await state.save();
 		}
-		return this.client.createFolder(name, parent, reserved);
+		return this.client.createFolder(name, parent, reserved, properties);
 	}
 
 	private async download(path: string, remoteFile: DriveFile, expectedLocal: Stat | null = null) {

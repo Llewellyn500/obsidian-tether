@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import './reconciliation';
+import './encryption';
 import './interface';
+import './history';
+import './authentication';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';

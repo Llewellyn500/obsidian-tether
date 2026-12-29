@@ -2,6 +2,7 @@ import { ItemView, Notice, WorkspaceLeaf, normalizePath } from 'obsidian';
 import { syncDiagnostics } from '../sync/diagnostics';
 import { isHiddenSyncPath } from '../sync/state';
 import { showSelectableText } from './selectable-text';
+import { renderConversionProgress } from './conversion-progress';
 
 export const VIEW_TYPE_SYNC_STATUS = 'gdrive-sync-status-view';
 export { ConflictView, VIEW_TYPE_CONFLICTS } from './conflict-view';
@@ -86,7 +87,9 @@ export class SyncStatusView extends ItemView {
   const settings = plugin?.settings;
   const busy = !!plugin?.isSyncing && !['Synced','Failed','Conflict','Pending','Offline','Session expired','Stopped','Auto sync stopped'].includes(this.stats.status);
   const linked = !!settings?.folderId && !!settings?.accessToken;
-  const auto = linked && !settings?.syncPaused && settings?.syncInterval > 0;
+  const locked = !!plugin?.encryptionLocked?.();
+  const converting = !!plugin?.privacyBusy, conversionPending = !!settings?.conversionPending;
+  const auto = linked && !converting && !conversionPending && !locked && !settings?.syncPaused && settings?.syncInterval > 0;
   const pending = new Set<string>([...(plugin?.stateManager?.pending.keys() ?? [])].filter(path => !isHiddenSyncPath(path)));
   const deferred = visibleDeferred(this.stats).filter(item => !isHiddenSyncPath(item.path));
   const waiting = deferred.filter(isWaitingForClose);
@@ -100,11 +103,14 @@ export class SyncStatusView extends ItemView {
   const hasTransfer = !!this.stats.transfer || !!this.stats.activeFiles?.some(file=>!!file.transfer);
   const waitingPaths = new Set(waiting.map(item=>item.path));
   const pendingNotWaiting = [...pending].filter(path=>!waitingPaths.has(path)).length;
-  const detailedProgress = syncing && showSyncProgress(this.stats, pendingNotWaiting) &&
+  const detailedProgress = !converting && syncing && showSyncProgress(this.stats, pendingNotWaiting) &&
    (!waiting.length || !this.stats.automatic || this.stats.discovery || hasTransfer || pendingNotWaiting > 0);
   const routinePending = auto && pending.size > 0 && !deferred.length && !this.stats.failed && !conflicts && this.stats.status === 'Pending';
   let title = 'Ready to sync', description = 'Changes made here and in Drive stay in sync.';
   if (!linked) { title = 'Connect Google Drive'; description = 'Finish setup in Tether settings to begin.'; }
+  else if (converting) { title = plugin.privacyChecking ? 'Checking Drive encryption' : plugin.privacyDirection === 'decrypt' ? 'Decrypting Drive vault' : 'Encrypting Drive vault'; description = 'Normal sync is paused while this operation runs.'; }
+  else if (conversionPending) { title = 'Drive conversion paused'; description = 'Resume conversion in Tether settings. Normal sync is paused.'; }
+  else if (locked) { title = 'Encrypted sync needs password'; description = 'Enter your password once to connect this device. You can keep editing while sync waits.'; }
   else if (waiting.length && !['Offline','Failed','Session expired'].includes(this.stats.status)) {
    title = waiting.length === 1 ? 'Close a note to finish syncing' : `Close ${waiting.length} notes to finish syncing`;
    description = waiting.length === 1 ? `Close ${fileName(waiting[0].path)}'s tab, not Obsidian. ` : 'Close the note tabs listed below, not Obsidian. ';
@@ -120,10 +126,10 @@ export class SyncStatusView extends ItemView {
   else if (pending.size) { title = 'Changes pending'; description = 'Some files are waiting to sync. See details below.'; }
   else if (this.stats.status === 'Synced' || quietCheck) { title = 'Up to date'; description = 'No known changes are waiting to sync.'; }
   else if (!auto) { title = 'Automatic sync is off'; description = 'Turn it on in settings, or sync manually.'; }
-  const statusClass = waiting.length ? 'is-attention' : syncing || routinePending ? 'is-syncing' : this.stats.failed ? 'is-error' : conflicts || pending.size ? 'is-attention' : (this.stats.status === 'Synced' || quietCheck) && linked ? 'is-synced' : 'is-idle';
+  const statusClass = converting ? 'is-syncing' : conversionPending || locked || waiting.length ? 'is-attention' : syncing || routinePending ? 'is-syncing' : this.stats.failed ? 'is-error' : conflicts || pending.size ? 'is-attention' : (this.stats.status === 'Synced' || quietCheck) && linked ? 'is-synced' : 'is-idle';
   // Preserve the compact layout, focus, scroll position and button identity
   // through both idle polls and single-note live edits. Only the text changes.
-  const idleSignature = !detailedProgress ? JSON.stringify([linked, auto, settings?.folderName,
+  const idleSignature = !detailedProgress && !converting ? JSON.stringify([linked, auto, locked, converting, conversionPending, settings?.folderName,
    plugin?.stateManager?.get('__VAULT_ROOT__')?.remoteName, this.stats.failed,
    conflicts, [...choices], deferred.slice(0,20), this.stats.errors.slice(-10)]) : '';
   if (idleSignature && idleSignature === this.idleSignature) {
@@ -146,7 +152,7 @@ export class SyncStatusView extends ItemView {
   container.addClass('gdrive-sync-view');
   const header = container.createDiv({ cls: 'tether-dashboard-heading' });
   header.createEl('h3', { text: 'Tether' });
-  if (linked) header.createEl('span', { text: auto ? 'Auto sync on' : 'Auto sync off', cls: 'tether-auto-pill' + (!auto ? ' is-paused' : '') });
+  if (linked) header.createEl('span', { text: converting || conversionPending ? 'Conversion' : locked ? 'Password needed' : auto ? 'Auto sync on' : 'Auto sync off', cls: 'tether-auto-pill' + (!auto ? ' is-paused' : '') });
   const status = container.createDiv({ cls: 'tether-status-overview ' + statusClass });
   const titleRow = status.createDiv({ cls: 'tether-status-heading' });
   titleRow.createEl('h4', { text: title, cls: 'tether-status-title' });
@@ -158,6 +164,10 @@ export class SyncStatusView extends ItemView {
     row.createEl('span', { text: label, cls: 'tether-info-label' });
     row.createEl('strong', { text: value, cls: label === 'Last synced' ? 'tether-last-sync' : '' });
    }
+  }
+  if (converting && plugin?.privacyConversion) {
+   const card = container.createDiv({ cls: 'tether-dashboard-card tether-conversion-panel' });
+   renderConversionProgress(card, plugin.privacyConversion, plugin.privacyPauseRequested);
   }
   if (detailedProgress) {
    const discovery = this.stats.discovery;
@@ -213,9 +223,13 @@ export class SyncStatusView extends ItemView {
    }
   }
   const actions = container.createDiv({ cls: 'sync-action-row' });
-  const manual = actions.createEl('button', { text: 'Sync now', cls: 'mod-cta tether-manual-sync' });
-  manual.disabled = !linked;
-  manual.onClickEvent(() => plugin?.manualSync());
+  const manual = actions.createEl('button', { text: converting ? 'Converting…' : conversionPending ? 'Resume in settings' : locked ? 'Enter password' : 'Sync now', cls: 'mod-cta tether-manual-sync' });
+  manual.disabled = !linked || converting || conversionPending;
+  manual.onClickEvent(async () => {
+   if (converting || conversionPending) return;
+   if (!locked) return plugin?.manualSync();
+   try { await plugin?.unlockVault(); } catch (error) { new Notice(error instanceof Error ? error.message : String(error)); }
+  });
   const review = actions.createEl('button', { text: conflicts ? `Review conflicts (${conflicts})` : 'Conflicts' });
   review.onClickEvent(() => plugin?.activateConflictView());
   const details = container.createEl('details', { cls: 'tether-details' });

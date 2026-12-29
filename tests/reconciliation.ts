@@ -1566,3 +1566,35 @@ test('an edit during first restore preserves the local edit and continues with t
  assert.equal(engine.stats.conflicts.length,1);
  assert.equal(await vault.adapter.read(engine.stats.conflicts[0].path),'Drive text');
 });
+
+
+test('restoring an older version creates a normal new Drive revision and converges across both devices', async t => {
+ const {drive, a, b, left, right, id} = await pair(t, 'original');
+ const oldId = (await drive.getFile(id)).headRevisionId!;
+ await a.adapter.write('Note.md', 'latest');
+ await left.queueChange('Note.md', {kind: 'write'});
+ await left.sync();
+ await right.sync();
+ const headId = (await drive.getFile(id)).headRevisionId!;
+ assert.notEqual(oldId, headId);
+ const old = {id: oldId, modifiedTime: '2026-01-01', size: '8', md5Checksum:'mock'};
+ const pinned = new Set<string>();
+ Object.assign(drive, {
+  getRevision: async (_id: string, revision: string) => ({...old, id: revision, keepForever: pinned.has(revision)}),
+  pinRevision: async (_id: string, revision: string) => { pinned.add(revision); },
+  downloadRevision: async (_id: string, revision: string) => { assert.ok(pinned.has(revision)); assert.equal(revision, oldId); return encode('original'); }
+ });
+ const file = Object.assign(new TFile(), {path:'Note.md'});
+ Object.assign(left.app.vault, {getAbstractFileByPath: () => file, process: async (_file: any, fn: (text:string)=>string) => a.adapter.write('Note.md', fn(await a.adapter.read('Note.md')))});
+ const snapshot = await left.historySnapshot('Note.md');
+ await left.openHistoryVersion(snapshot, old, true);
+ await left.restoreHistoryVersion(snapshot, old, false);
+ assert.ok(pinned.has(headId), 'Latest revision retained');
+ assert.equal((await drive.getFile(id)).headRevisionId, headId, 'Restore is a local edit until sync');
+ await left.sync();
+ await right.sync();
+ assert.notEqual((await drive.getFile(id)).headRevisionId, headId);
+ assert.equal(await a.adapter.read('Note.md'), 'original');
+ assert.equal(await b.adapter.read('Note.md'), 'original');
+ assert.equal(left.stateManager.pending.size, 0);
+});

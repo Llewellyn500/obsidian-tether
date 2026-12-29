@@ -16,6 +16,15 @@ Sync your notes, folders and attachments without an additional Tether subscripti
 
 </div>
 
+## What's new in Tether 2.1
+
+- **Optional Drive encryption (beta).** Encrypt current file contents before uploading them to Drive, or lock an existing vault. Trusted devices remember their encryption key. [How it works and what it protects](docs/encryption.md).
+- **Version history.** Open earlier synced versions directly from a file's menu, compare changes, restore a note or save a separate copy. [History and Drive retention limits](docs/version-history.md).
+- **Simpler Google sign-in.** Import your OAuth credentials file, reuse credentials on another device, and return from the browser to Obsidian. Manual callback remains available.
+
+> [!IMPORTANT]
+> Back up your vault and update Tether on every connected device before enabling encryption. Local files, file names and previous readable Drive revisions are not encrypted. Encryption is optional and has not received an independent security audit.
+
 ## What Tether does
 
 - **Automatic two-way sync.** Edit your notes as usual. Tether checks changes and syncs in the background while Obsidian is open.
@@ -44,7 +53,7 @@ Sync your notes, folders and attachments without an additional Tether subscripti
 
 ### 1. Install Tether
 
-**Community plugins:** once Tether is available in the directory, open Obsidian's **Settings > Community plugins > Browse**, search for Tether, then install and enable it.
+**Community plugins:** open Obsidian's **Settings > Community plugins > Browse**, search for Tether, then install and enable it.
 
 **Manual installation:**
 
@@ -58,9 +67,11 @@ You'll need a Google account and your own Google Cloud OAuth client. Setting thi
 
 1. Open **Tether** in Obsidian settings.
 2. Select **Open Guide** and follow the Google Cloud Personal mode instructions.
-3. Enter your **Client ID** and **Client Secret**, then select **Continue**.
-4. Select **Open Login Page**, sign in to Google and grant Drive access.
-5. Copy the full callback URL, paste it into **Authorization URL**, and select **Verify Login**.
+3. Select **Import JSON** with the downloaded Google OAuth credentials file, or enter your Client ID and Client Secret.
+4. Select **Sign in with Google** and grant Drive access.
+5. Select **Open in Obsidian** on the callback page. If the browser cannot return to Obsidian, copy the callback URL, paste it into **Authorization URL**, and select **Verify Login**.
+
+On your other devices, use **Copy credentials** and **Paste credentials** to reuse your private OAuth client without creating a new project. Each device signs in independently.
 
 [Follow the step-by-step Google Cloud setup](https://llewellyn500.github.io/obsidian-tether/setup.html) if you're doing this for the first time. The [detailed user guide](USER_GUIDE.md#full-google-cloud-setup) also explains older External projects and permission errors.
 
@@ -103,7 +114,7 @@ If you see a conflict, open **Conflicts** in the sidebar. Compare the changed li
 
 ## Privacy and permissions
 
-Your notes are not sent to a Tether server. Tether uses Google OAuth and Drive APIs directly, with your own Google Cloud credentials. Google stores the files you sync; Tether does not add end-to-end encryption.
+Your notes are not sent to a Tether server. Tether uses Google OAuth and Drive APIs directly, with your own Google Cloud credentials. In regular mode Google stores readable file contents. In the optional encrypted vault mode, Tether encrypts file contents before uploading them; Google can still see names, folders, approximate sizes and times. Local files remain readable. [Encryption and migration details](docs/encryption.md).
 
 Tether requests Drive access to manage the selected vault and uses your local Obsidian settings to store credentials and sync state. It filters Drive changes to your linked vault, skips its own configuration and other excluded files, and does not include ads or analytics in the plugin. Protect your devices and keep independent backups.
 
