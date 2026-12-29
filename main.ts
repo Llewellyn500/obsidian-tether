@@ -9,7 +9,8 @@ import { showSelectableText } from './ui/selectable-text';
 import { FolderSuggestModal } from './ui/folder-modal';
 import { SetupGuideModal } from './ui/setup-guide';
 import { VaultCipher, encryptionConfig, ENCRYPTED_PROTOCOL, sameEncryption, type EncryptionConfig } from './sync/encryption';
-import { requestVaultPassphrase, StartupVaultGate } from './ui/encryption-modal';
+import { requestVaultPassphrase } from './ui/encryption-modal';
+import { rememberDeviceKey, restoreDeviceKey, forgetDeviceKey } from './sync/device-key';
 import { conversionPlan, convertDriveVault, retainedEncryptionConfig, type ConversionDirection } from './sync/conversion';
 import { renderVaultSettings } from './ui/vault-settings';
 import { OAuthManager, OAuthTokenResponse } from './auth/oauth';
@@ -94,7 +95,6 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 	private disposed = false;
 	private settingTab?: GoogleDriveSyncSettingTab;
 	private vaultCipher?: VaultCipher;
-	private startupGate?: StartupVaultGate;
 	privacyBusy = false;
 	privacyProgress = '';
 	private loginBusy = false;
@@ -116,6 +116,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 
 		this.stateManager = new StateManager(this);
 		await this.stateManager.load();
+		await this.restoreTrustedDevice();
 
 		const enqueue = (path: string, kind: 'write' | 'move' | 'delete', folder: boolean, from?: string) => {
 			if (!this.settings.folderId || !this.syncEngine?.shouldScheduleLocalChange(path)) return;
@@ -215,7 +216,6 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			await this.finalizeLogin(response);
 		});
 
-		this.openStartupGate();
 		if (shouldScheduleStartupPull) {
 			this.scheduleStartupPullSync();
 		} else {
@@ -256,8 +256,6 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 
 	async onunload() {
 		this.disposed = true;
-		this.startupGate?.release();
-		this.startupGate = undefined;
 		this.clearAutomaticSyncTimers();
 		if (this.isSyncing) this.syncEngine?.requestStop();
 		await this.stateManager.save();
@@ -318,43 +316,37 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		this.syncEngine.createNewVault = this.settings.vaultMode === 'new';
 		this.syncEngine.encryption = this.settings.encryption;
 		if (this.settings.conversionPending) this.syncEngine.updateStatus('Drive conversion paused', { detail: 'Resume conversion in Tether settings.' }, true);
-		else if (this.encryptionLocked()) this.syncEngine.updateStatus('Vault locked', undefined, true);
+		else if (this.encryptionLocked()) this.syncEngine.updateStatus('Encrypted sync needs password', undefined, true);
 	}
 
 	encryptionLocked() {
 		return (!!this.settings.encryption || this.stateManager?.get(ROOT)?.protocol === ENCRYPTED_PROTOCOL) && !this.vaultCipher;
 	}
 
-	private openStartupGate() {
-		const config = this.settings.encryption;
-		if (!this.settings.folderId || !config || this.vaultCipher || this.startupGate || this.disposed) return;
-		const gate = new StartupVaultGate(this.app, async password => {
-			const key = await VaultCipher.unlock(config, password);
-			if (this.disposed || this.settings.encryption !== config || this.startupGate !== gate) throw new Error('Vault settings changed. Reopen the vault.');
-			this.vaultCipher = key;
-			this.initializeClient();
-			this.setupSyncEngine();
-			if (!this.settings.conversionPending) this.syncEngine?.updateStatus('Idle', undefined, true);
-			this.refreshStatusViews();
-			this.startupGate = undefined;
-			this.wakeSync();
-		});
-		this.startupGate = gate;
-		try { gate.open(); } catch (error) {
-			gate.release();
-			this.startupGate = undefined;
-			new Notice('Startup password prompt could not open. Enter the vault password in Tether settings before syncing.');
+	private async restoreTrustedDevice() {
+		const config = this.settings.encryption, folder = this.settings.folderId;
+		if (!config || !folder || this.vaultCipher || this.disposed) return;
+		try {
+			const cipher = await restoreDeviceKey(folder, config);
+			if (cipher && !this.disposed && this.settings.folderId === folder && sameEncryption(config, this.settings.encryption)) this.vaultCipher = cipher;
+		} catch {
+			// Missing or invalid key only pauses cloud sync; local notes are usable.
 		}
 	}
 
+	private async rememberTrustedDevice(cipher: VaultCipher) {
+		try { await rememberDeviceKey(this.settings.folderId, cipher); }
+		catch { new Notice('This device could not remember the encryption key. Sync works now, but you may need to enter the password again after reopening.', 10000); }
+	}
+
 	async unlockVault() {
-		if (this.startupGate) return;
 		if (this.privacyBusy || this.settings.conversionPending || this.isSyncing || this.activeSync) throw new Error('Wait for the current sync or conversion to finish.');
 		const config = this.settings.encryption;
 		if (!config) throw new Error('Encryption settings are missing. Reconnect this encrypted vault on a fresh local vault.');
 		const key = await VaultCipher.unlock(config, await requestVaultPassphrase(this.app, false));
 		if (this.isSyncing || this.activeSync || this.settings.encryption !== config) throw new Error('Vault settings changed. Try again.');
 		this.vaultCipher = key;
+		await this.rememberTrustedDevice(key);
 		this.initializeClient(); this.setupSyncEngine();
 		this.syncEngine.updateStatus('Idle', undefined, true);
 		this.refreshStatusViews(); this.wakeSync();
@@ -364,7 +356,8 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 	// another device. Never reset the index: conversion keeps stable file IDs.
 	private async adoptPrivacyMode(root: DriveFile, cipher?: VaultCipher) {
 		const pending = conversionPlan(root);
-		const config = pending ? this.settings.encryption : encryptionConfig(root.properties);
+		const previousConfig = this.settings.encryption;
+		const config = pending ? previousConfig : encryptionConfig(root.properties);
 		if (!pending && root.properties?.tetherSync !== '2' && root.properties?.tetherSync !== ENCRYPTED_PROTOCOL) {
 			throw new Error('Incompatible Drive vault encryption mode.');
 		}
@@ -373,6 +366,11 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			this.settings.encryption = config;
 			this.vaultCipher = config && sameEncryption(config, cipher?.config) ? cipher
 				: config && sameEncryption(config, this.vaultCipher?.config) ? this.vaultCipher : undefined;
+			if (previousConfig && !sameEncryption(previousConfig, config)) {
+				try { await forgetDeviceKey(this.settings.folderId, previousConfig); } catch {}
+			}
+			if (config && !this.vaultCipher) await this.restoreTrustedDevice();
+			if (this.vaultCipher) await this.rememberTrustedDevice(this.vaultCipher);
 			const entry = this.stateManager.get(ROOT);
 			if (entry) {
 				this.stateManager.set(ROOT, { ...entry, protocol: root.properties!.tetherSync });
@@ -553,6 +551,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		this.settings.syncOnStartup = true;
 		if (this.settings.syncInterval <= 0) this.settings.syncInterval = DEFAULT_CLOUD_CHECK_MINUTES;
 		try { await this.saveSettings(); } catch (error) { this.settings = previousSettings; this.vaultCipher = previousCipher; this.initializeClient(); this.setupSyncEngine(); throw error; }
+		if (cipher) await this.rememberTrustedDevice(cipher);
 		void this.initialSync(mode === 'existing' ? selected : undefined);
 	}
 
@@ -795,7 +794,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 
 	private async runSyncPass(mode: SyncMode, options: RunOptions): Promise<boolean> {
 		if (this.encryptionLocked()) {
-			this.syncEngine?.updateStatus('Vault locked', undefined, true);
+			this.syncEngine?.updateStatus('Encrypted sync needs password', undefined, true);
 			if (!options.silent) new Notice('Enter your encrypted vault password in Tether settings.');
 			return false;
 		}
@@ -1126,7 +1125,7 @@ class GoogleDriveSyncSettingTab extends PluginSettingTab {
 						this.display();
 					}));
 				if (state.locked) new Setting(section).setName('Encrypted sync')
-					.setDesc('Enter your password to sync on this device without decrypting the Drive vault.')
+					.setDesc('Enter the password once to connect this device. Drive remains encrypted and Tether remembers the device key.')
 					.addButton(button => button.setButtonText('Enter password').onClick(async () => {
 						try { await this.plugin.unlockVault(); this.display(); }
 						catch (error) { new Notice(error instanceof Error ? error.message : String(error)); }

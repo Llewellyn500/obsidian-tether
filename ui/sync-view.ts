@@ -109,7 +109,7 @@ export class SyncStatusView extends ItemView {
   if (!linked) { title = 'Connect Google Drive'; description = 'Finish setup in Tether settings to begin.'; }
   else if (converting) { title = this.stats.status.includes('Drive vault') ? this.stats.status : 'Checking Drive encryption'; description = plugin.privacyProgress || 'Keep Obsidian open. Normal sync is paused.'; }
   else if (conversionPending) { title = 'Drive conversion paused'; description = 'Resume conversion in Tether settings. Normal sync is paused.'; }
-  else if (locked) { title = 'Encrypted sync needs password'; description = 'Enter your password to sync. Drive files stay encrypted.'; }
+  else if (locked) { title = 'Encrypted sync needs password'; description = 'Enter your password once to connect this device. You can keep editing while sync waits.'; }
   else if (waiting.length && !['Offline','Failed','Session expired'].includes(this.stats.status)) {
    title = waiting.length === 1 ? 'Close a note to finish syncing' : `Close ${waiting.length} notes to finish syncing`;
    description = waiting.length === 1 ? `Close ${fileName(waiting[0].path)}'s tab, not Obsidian. ` : 'Close the note tabs listed below, not Obsidian. ';

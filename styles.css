@@ -438,12 +438,3 @@
  .tether-history-panel { padding: 12px; }
  .tether-history-actions button { min-height: 34px; }
 }
-
-/* The startup gate obscures the workspace, without pretending to encrypt local files. */
-.tether-startup-gate-container { background: var(--background-primary); }
-.tether-startup-gate-container .modal-bg { opacity: 1; background: var(--background-primary); }
-.modal.tether-startup-gate { width: min(420px, 94vw); max-width: 94vw; }
-.tether-startup-gate .modal-close-button { display: none; }
-.tether-startup-gate .modal-content h2 { margin-top: 0; }
-.tether-startup-submit { display: block; width: 100%; min-height: 40px; }
-.tether-startup-message { min-height: 1.5em; color: var(--text-muted); }

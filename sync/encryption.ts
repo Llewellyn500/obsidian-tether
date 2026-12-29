@@ -54,6 +54,11 @@ function nonce(index: number) {
 
 function aad(fileId: string, index: number) { return utf8('Tether/file/v1/' + fileId + '/' + index); }
 
+async function verifyMaster(master: CryptoKey, salt: Uint8Array) {
+	const verificationKey = await crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: buffer(salt), info: buffer(utf8('Tether/vault-verify/v1')) }, master, { name: 'HMAC', hash: 'SHA-256', length: 256 }, false, ['sign']);
+	return bytesToHex(new Uint8Array(await crypto.subtle.sign('HMAC', verificationKey, buffer(utf8('Tether vault key')))));
+}
+
 async function derive(passphrase: string, salt: Uint8Array) {
 	if (!globalThis.crypto?.subtle) throw new Error('This device does not support the required Web Crypto API.');
 	const bytes = utf8(passphrase);
@@ -62,9 +67,7 @@ async function derive(passphrase: string, salt: Uint8Array) {
 		const derived = new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: buffer(salt), iterations: ITERATIONS }, raw, 256));
 		try {
 			const master = await crypto.subtle.importKey('raw', buffer(derived), 'HKDF', false, ['deriveKey']);
-			const verificationKey = await crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: buffer(salt), info: buffer(utf8('Tether/vault-verify/v1')) }, master, { name: 'HMAC', hash: 'SHA-256', length: 256 }, false, ['sign']);
-			const verifier = bytesToHex(new Uint8Array(await crypto.subtle.sign('HMAC', verificationKey, buffer(utf8('Tether vault key')))));
-			return { master, verifier };
+			return { master, verifier: await verifyMaster(master, salt) };
 		} finally { derived.fill(0); }
 	} finally { bytes.fill(0); }
 }
@@ -83,6 +86,18 @@ export class VaultCipher {
 		if (!/^[a-f0-9]{32}$/.test(config.salt) || !/^[a-f0-9]{64}$/.test(config.verifier)) throw new Error('Invalid encrypted vault configuration.');
 		const { master, verifier } = await derive(passphrase, hexToBytes(config.salt));
 		if (verifier !== config.verifier) throw new Error('That passphrase does not unlock this vault.');
+		return new VaultCipher(config, master);
+	}
+
+	// Persist only the non-extractable derived key, never the passphrase or raw key.
+	// The device store must live outside the synchronized vault.
+	deviceKey(): CryptoKey { return this.master; }
+
+	static async fromDeviceKey(config: EncryptionConfig, master: CryptoKey) {
+		if (!/^[a-f0-9]{32}$/.test(config.salt) || !/^[a-f0-9]{64}$/.test(config.verifier) ||
+			master?.type !== 'secret' || master.extractable || master.algorithm.name !== 'HKDF' ||
+			!master.usages.includes('deriveKey')) throw new Error('Invalid saved encryption key.');
+		if (await verifyMaster(master, hexToBytes(config.salt)) !== config.verifier) throw new Error('Saved encryption key does not match this vault.');
 		return new VaultCipher(config, master);
 	}
 

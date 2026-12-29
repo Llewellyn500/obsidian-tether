@@ -344,3 +344,16 @@ test('unsupported native Drive files stop conversion before changing the root pr
 	assert.equal(storage.files.get(root)?.properties?.tetherSync, '2');
 	assert.equal(await local.adapter.read('Note.md'), 'existing note');
 });
+
+test('a trusted device restores a verified non-extractable key without the password', async () => {
+	const cipher = await VaultCipher.create(passphrase);
+	const stored = structuredClone(cipher.deviceKey());
+	assert.equal(stored.extractable, false);
+	await assert.rejects(crypto.subtle.exportKey('raw', stored));
+	const restarted = await VaultCipher.fromDeviceKey(cipher.config, stored);
+	const plain = bytes('trusted device sync');
+	const sealed = await wire(cipher, 'trusted-file', plain);
+	assert.deepEqual(await restarted.open('trusted-file', sealed.result.buffer), plain);
+	const stranger = await VaultCipher.create('different password for this test');
+	await assert.rejects(VaultCipher.fromDeviceKey(cipher.config, stranger.deviceKey()), /does not match/);
+});

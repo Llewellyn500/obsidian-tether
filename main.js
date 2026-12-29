@@ -1031,6 +1031,10 @@ function nonce(index) {
 function aad(fileId, index) {
   return utf8("Tether/file/v1/" + fileId + "/" + index);
 }
+async function verifyMaster(master, salt) {
+  const verificationKey = await crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: buffer(salt), info: buffer(utf8("Tether/vault-verify/v1")) }, master, { name: "HMAC", hash: "SHA-256", length: 256 }, false, ["sign"]);
+  return bytesToHex(new Uint8Array(await crypto.subtle.sign("HMAC", verificationKey, buffer(utf8("Tether vault key")))));
+}
 async function derive(passphrase, salt) {
   var _a;
   if (!((_a = globalThis.crypto) == null ? void 0 : _a.subtle))
@@ -1041,9 +1045,7 @@ async function derive(passphrase, salt) {
     const derived = new Uint8Array(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: buffer(salt), iterations: ITERATIONS }, raw, 256));
     try {
       const master = await crypto.subtle.importKey("raw", buffer(derived), "HKDF", false, ["deriveKey"]);
-      const verificationKey = await crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: buffer(salt), info: buffer(utf8("Tether/vault-verify/v1")) }, master, { name: "HMAC", hash: "SHA-256", length: 256 }, false, ["sign"]);
-      const verifier = bytesToHex(new Uint8Array(await crypto.subtle.sign("HMAC", verificationKey, buffer(utf8("Tether vault key")))));
-      return { master, verifier };
+      return { master, verifier: await verifyMaster(master, salt) };
     } finally {
       derived.fill(0);
     }
@@ -1069,6 +1071,16 @@ var VaultCipher = class {
     const { master, verifier } = await derive(passphrase, hexToBytes(config.salt));
     if (verifier !== config.verifier)
       throw new Error("That passphrase does not unlock this vault.");
+    return new VaultCipher(config, master);
+  }
+  deviceKey() {
+    return this.master;
+  }
+  static async fromDeviceKey(config, master) {
+    if (!/^[a-f0-9]{32}$/.test(config.salt) || !/^[a-f0-9]{64}$/.test(config.verifier) || (master == null ? void 0 : master.type) !== "secret" || master.extractable || master.algorithm.name !== "HKDF" || !master.usages.includes("deriveKey"))
+      throw new Error("Invalid saved encryption key.");
+    if (await verifyMaster(master, hexToBytes(config.salt)) !== config.verifier)
+      throw new Error("Saved encryption key does not match this vault.");
     return new VaultCipher(config, master);
   }
   fileKey(salt) {
@@ -3091,7 +3103,7 @@ var SyncStatusView = class extends import_obsidian7.ItemView {
       description = "Resume conversion in Tether settings. Normal sync is paused.";
     } else if (locked) {
       title = "Encrypted sync needs password";
-      description = "Enter your password to sync. Drive files stay encrypted.";
+      description = "Enter your password once to connect this device. You can keep editing while sync waits.";
     } else if (waiting.length && !["Offline", "Failed", "Session expired"].includes(this.stats.status)) {
       title = waiting.length === 1 ? "Close a note to finish syncing" : `Close ${waiting.length} notes to finish syncing`;
       description = waiting.length === 1 ? `Close ${fileName(waiting[0].path)}'s tab, not Obsidian. ` : "Close the note tabs listed below, not Obsidian. ";
@@ -6588,7 +6600,7 @@ function requestVaultPassphrase(app, creating, conversion) {
     modal.contentEl.addClass("tether-encryption-modal");
     let finished = false;
     modal.contentEl.createEl("h3", { text: conversion === "encrypt" ? "Lock Drive vault" : conversion === "decrypt" ? "Unlock Drive vault" : creating ? "Create encrypted vault" : "Enter vault password" });
-    modal.contentEl.createEl("p", { text: creating ? "Your file contents will be encrypted before reaching Drive. File names, folder names and approximate sizes remain visible. Your local vault stays readable." : "Enter the passphrase used when this vault was created. The password is used on this device. Your local files remain readable." });
+    modal.contentEl.createEl("p", { text: creating ? "Your file contents will be encrypted before reaching Drive. File names, folder names and approximate sizes remain visible. Your local vault stays readable. Tether remembers the encryption key on this device." : conversion === "decrypt" ? "Enter the original passphrase to decrypt the current Drive files. Your local files stay readable." : "Enter the passphrase used when this vault was created. Tether remembers the encryption key on this device for automatic sync. Your local files stay readable." });
     if (creating)
       modal.contentEl.createEl("p", { text: "Save this passphrase somewhere safe. Tether cannot recover it, and losing it means losing access to the encrypted Drive copies." });
     const field = modal.contentEl.createEl("input", { attr: { type: "password", placeholder: "Passphrase", spellcheck: "false", autocapitalize: "none", autocorrect: "off", "aria-label": "Vault passphrase", autocomplete: creating ? "new-password" : "current-password" } });
@@ -6623,100 +6635,79 @@ function requestVaultPassphrase(app, creating, conversion) {
     field.focus();
   });
 }
-var StartupVaultGate = class extends import_obsidian12.Modal {
-  constructor(app, verify) {
-    super(app);
-    this.verify = verify;
-    this.released = false;
-    this.checking = false;
-    this.originalInert = false;
-  }
-  onOpen() {
-    var _a, _b, _c;
-    this.contentEl.empty();
-    (_a = this.containerEl) == null ? void 0 : _a.addClass("tether-startup-gate-container");
-    (_b = this.modalEl) == null ? void 0 : _b.addClass("tether-startup-gate");
-    this.contentEl.addClass("tether-encryption-modal");
-    const workspace = (_c = this.app.workspace) == null ? void 0 : _c.containerEl;
-    if (workspace && !workspace.contains(this.containerEl)) {
-      this.workspace = workspace;
-      this.originalInert = workspace.inert;
-      workspace.inert = true;
-    }
-    this.shouldRestoreSelection = false;
-    this.contentEl.createEl("h2", { text: "Unlock vault on this device" });
-    this.contentEl.createEl("p", { text: "Enter your vault password to continue using Obsidian. Your files in Drive will stay encrypted." });
-    const field = this.contentEl.createEl("input", { attr: { type: "password", placeholder: "Passphrase", "aria-label": "Vault passphrase", autocomplete: "current-password", spellcheck: "false", autocapitalize: "none", autocorrect: "off" } });
-    addPassphraseVisibility(this.contentEl, [field]);
-    const status = this.contentEl.createEl("p", { cls: "tether-startup-message", attr: { role: "status", "aria-live": "polite" } });
-    const button = this.contentEl.createEl("button", { cls: "mod-cta tether-startup-submit", text: "Unlock" });
-    this.contentEl.createEl("p", { cls: "tether-history-muted", text: "This prompt protects access within Obsidian. Local notes are still readable on disk. You can close Obsidian without unlocking." });
-    const submit = async () => {
-      if (this.released || this.checking)
+
+// sync/device-key.ts
+var DB_NAME = "tether-device-encryption";
+var STORE = "keys";
+var keyId = (folder, config) => JSON.stringify([folder, config.salt, config.verifier]);
+async function record(mode, operation) {
+  if (!globalThis.indexedDB)
+    throw new Error("Device key storage unavailable.");
+  return new Promise((resolve, reject) => {
+    let db;
+    let tx;
+    let settled = false;
+    const end = (result, error) => {
+      if (settled)
         return;
-      if (!field.value) {
-        status.setText("Enter your password.");
-        field.focus();
-        return;
-      }
-      this.checking = true;
-      button.disabled = true;
-      field.disabled = true;
-      status.setText("Checking password...");
-      const password = field.value;
-      field.value = "";
-      try {
-        await this.verify(password);
-        if (!this.released)
-          this.release();
-      } catch (error) {
-        if (this.released)
-          return;
-        status.setText(error instanceof Error ? error.message : "Unable to unlock vault.");
-        field.disabled = false;
-        button.disabled = false;
-        field.focus();
-      } finally {
-        this.checking = false;
-      }
+      settled = true;
+      clearTimeout(timer);
+      db == null ? void 0 : db.close();
+      if (error)
+        reject(error);
+      else
+        resolve(result);
     };
-    button.addEventListener("click", () => {
-      void submit();
-    });
-    field.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
-        event.preventDefault();
-        void submit();
+    const timer = setTimeout(() => {
+      try {
+        tx == null ? void 0 : tx.abort();
+      } catch (e) {
       }
-    });
-    field.focus();
-  }
-  close() {
-    if (this.released)
-      super.close();
-  }
-  release() {
-    if (this.released)
-      return;
-    this.released = true;
-    this.restoreWorkspace();
-    this.close();
-  }
-  restoreWorkspace() {
-    if (this.workspace)
-      this.workspace.inert = this.originalInert;
-    this.workspace = void 0;
-  }
-  onClose() {
-    this.restoreWorkspace();
-    this.contentEl.empty();
-    if (!this.released)
-      window.setTimeout(() => {
-        if (!this.released)
-          this.open();
-      }, 0);
-  }
-};
+      end(void 0, new Error("Device key storage timed out."));
+    }, 2500);
+    try {
+      const open = indexedDB.open(DB_NAME, 1);
+      open.onupgradeneeded = () => {
+        var _a;
+        if (settled) {
+          (_a = open.transaction) == null ? void 0 : _a.abort();
+          return;
+        }
+        if (!open.result.objectStoreNames.contains(STORE))
+          open.result.createObjectStore(STORE);
+      };
+      open.onerror = () => end(void 0, new Error("Device key storage unavailable."));
+      open.onblocked = () => end(void 0, new Error("Device key storage blocked."));
+      open.onsuccess = () => {
+        db = open.result;
+        if (settled) {
+          db.close();
+          return;
+        }
+        try {
+          tx = db.transaction(STORE, mode);
+          const req = operation(tx.objectStore(STORE));
+          tx.oncomplete = () => end(req.result);
+          tx.onabort = tx.onerror = () => end(void 0, new Error("Device key storage failed."));
+        } catch (e) {
+          end(void 0, new Error("Device key storage failed."));
+        }
+      };
+    } catch (e) {
+      end(void 0, new Error("Device key storage unavailable."));
+    }
+  });
+}
+async function rememberDeviceKey(folder, cipher) {
+  await record("readwrite", (store) => store.put(cipher.deviceKey(), keyId(folder, cipher.config)));
+}
+async function restoreDeviceKey(folder, config) {
+  const key = await record("readonly", (store) => store.get(keyId(folder, config)));
+  return key ? VaultCipher.fromDeviceKey(config, key) : void 0;
+}
+async function forgetDeviceKey(folder, config) {
+  await record("readwrite", (store) => store.delete(keyId(folder, config)));
+}
 
 // sync/conversion.ts
 var CONVERSION_PROTOCOL = "4";
@@ -7081,6 +7072,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     this.statusBarItem.onClickEvent(() => this.activateView());
     this.stateManager = new StateManager(this);
     await this.stateManager.load();
+    await this.restoreTrustedDevice();
     const enqueue = (path, kind, folder, from) => {
       var _a;
       if (!this.settings.folderId || !((_a = this.syncEngine) == null ? void 0 : _a.shouldScheduleLocalChange(path)))
@@ -7180,7 +7172,6 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
       }
       await this.finalizeLogin(response);
     });
-    this.openStartupGate();
     if (shouldScheduleStartupPull) {
       this.scheduleStartupPullSync();
     } else {
@@ -7216,13 +7207,11 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     (_c = (_b = leaf.view).updateStats) == null ? void 0 : _c.call(_b, ((_a = this.syncEngine) == null ? void 0 : _a.stats) || {});
   }
   async onunload() {
-    var _a, _b;
+    var _a;
     this.disposed = true;
-    (_a = this.startupGate) == null ? void 0 : _a.release();
-    this.startupGate = void 0;
     this.clearAutomaticSyncTimers();
     if (this.isSyncing)
-      (_b = this.syncEngine) == null ? void 0 : _b.requestStop();
+      (_a = this.syncEngine) == null ? void 0 : _a.requestStop();
     await this.stateManager.save();
     console.log("Google Drive Sync plugin unloaded");
   }
@@ -7272,42 +7261,31 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     if (this.settings.conversionPending)
       this.syncEngine.updateStatus("Drive conversion paused", { detail: "Resume conversion in Tether settings." }, true);
     else if (this.encryptionLocked())
-      this.syncEngine.updateStatus("Vault locked", void 0, true);
+      this.syncEngine.updateStatus("Encrypted sync needs password", void 0, true);
   }
   encryptionLocked() {
     var _a, _b;
     return (!!this.settings.encryption || ((_b = (_a = this.stateManager) == null ? void 0 : _a.get(ROOT)) == null ? void 0 : _b.protocol) === ENCRYPTED_PROTOCOL) && !this.vaultCipher;
   }
-  openStartupGate() {
-    const config = this.settings.encryption;
-    if (!this.settings.folderId || !config || this.vaultCipher || this.startupGate || this.disposed)
+  async restoreTrustedDevice() {
+    const config = this.settings.encryption, folder = this.settings.folderId;
+    if (!config || !folder || this.vaultCipher || this.disposed)
       return;
-    const gate = new StartupVaultGate(this.app, async (password) => {
-      var _a;
-      const key = await VaultCipher.unlock(config, password);
-      if (this.disposed || this.settings.encryption !== config || this.startupGate !== gate)
-        throw new Error("Vault settings changed. Reopen the vault.");
-      this.vaultCipher = key;
-      this.initializeClient();
-      this.setupSyncEngine();
-      if (!this.settings.conversionPending)
-        (_a = this.syncEngine) == null ? void 0 : _a.updateStatus("Idle", void 0, true);
-      this.refreshStatusViews();
-      this.startupGate = void 0;
-      this.wakeSync();
-    });
-    this.startupGate = gate;
     try {
-      gate.open();
-    } catch (error) {
-      gate.release();
-      this.startupGate = void 0;
-      new import_obsidian15.Notice("Startup password prompt could not open. Enter the vault password in Tether settings before syncing.");
+      const cipher = await restoreDeviceKey(folder, config);
+      if (cipher && !this.disposed && this.settings.folderId === folder && sameEncryption(config, this.settings.encryption))
+        this.vaultCipher = cipher;
+    } catch (e) {
+    }
+  }
+  async rememberTrustedDevice(cipher) {
+    try {
+      await rememberDeviceKey(this.settings.folderId, cipher);
+    } catch (e) {
+      new import_obsidian15.Notice("This device could not remember the encryption key. Sync works now, but you may need to enter the password again after reopening.", 1e4);
     }
   }
   async unlockVault() {
-    if (this.startupGate)
-      return;
     if (this.privacyBusy || this.settings.conversionPending || this.isSyncing || this.activeSync)
       throw new Error("Wait for the current sync or conversion to finish.");
     const config = this.settings.encryption;
@@ -7317,6 +7295,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     if (this.isSyncing || this.activeSync || this.settings.encryption !== config)
       throw new Error("Vault settings changed. Try again.");
     this.vaultCipher = key;
+    await this.rememberTrustedDevice(key);
     this.initializeClient();
     this.setupSyncEngine();
     this.syncEngine.updateStatus("Idle", void 0, true);
@@ -7326,7 +7305,8 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
   async adoptPrivacyMode(root, cipher) {
     var _a, _b, _c, _d;
     const pending = conversionPlan(root);
-    const config = pending ? this.settings.encryption : encryptionConfig(root.properties);
+    const previousConfig = this.settings.encryption;
+    const config = pending ? previousConfig : encryptionConfig(root.properties);
     if (!pending && ((_a = root.properties) == null ? void 0 : _a.tetherSync) !== "2" && ((_b = root.properties) == null ? void 0 : _b.tetherSync) !== ENCRYPTED_PROTOCOL) {
       throw new Error("Incompatible Drive vault encryption mode.");
     }
@@ -7334,6 +7314,16 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     if (!pending) {
       this.settings.encryption = config;
       this.vaultCipher = config && sameEncryption(config, cipher == null ? void 0 : cipher.config) ? cipher : config && sameEncryption(config, (_c = this.vaultCipher) == null ? void 0 : _c.config) ? this.vaultCipher : void 0;
+      if (previousConfig && !sameEncryption(previousConfig, config)) {
+        try {
+          await forgetDeviceKey(this.settings.folderId, previousConfig);
+        } catch (e) {
+        }
+      }
+      if (config && !this.vaultCipher)
+        await this.restoreTrustedDevice();
+      if (this.vaultCipher)
+        await this.rememberTrustedDevice(this.vaultCipher);
       const entry = this.stateManager.get(ROOT);
       if (entry) {
         this.stateManager.set(ROOT, { ...entry, protocol: root.properties.tetherSync });
@@ -7536,6 +7526,8 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
       this.setupSyncEngine();
       throw error;
     }
+    if (cipher)
+      await this.rememberTrustedDevice(cipher);
     void this.initialSync(mode === "existing" ? selected : void 0);
   }
   applyTokenResponse(tokens) {
@@ -7790,7 +7782,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
   async runSyncPass(mode, options) {
     var _a, _b, _c, _d, _e, _f;
     if (this.encryptionLocked()) {
-      (_a = this.syncEngine) == null ? void 0 : _a.updateStatus("Vault locked", void 0, true);
+      (_a = this.syncEngine) == null ? void 0 : _a.updateStatus("Encrypted sync needs password", void 0, true);
       if (!options.silent)
         new import_obsidian15.Notice("Enter your encrypted vault password in Tether settings.");
       return false;
@@ -8145,7 +8137,7 @@ var GoogleDriveSyncSettingTab = class extends import_obsidian15.PluginSettingTab
           this.display();
         }));
         if (state.locked)
-          new import_obsidian15.Setting(section).setName("Encrypted sync").setDesc("Enter your password to sync on this device without decrypting the Drive vault.").addButton((button) => button.setButtonText("Enter password").onClick(async () => {
+          new import_obsidian15.Setting(section).setName("Encrypted sync").setDesc("Enter the password once to connect this device. Drive remains encrypted and Tether remembers the device key.").addButton((button) => button.setButtonText("Enter password").onClick(async () => {
             try {
               await this.plugin.unlockVault();
               this.display();

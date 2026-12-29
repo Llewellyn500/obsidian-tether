@@ -8,7 +8,7 @@ import { TFile } from 'obsidian';
 import { FolderSuggestModal } from '../ui/folder-modal';
 import { renderVaultSettings } from '../ui/vault-settings';
 import { VersionHistoryModal, historyDiff } from '../ui/history-modal';
-import { addPassphraseVisibility, StartupVaultGate } from '../ui/encryption-modal';
+import { addPassphraseVisibility } from '../ui/encryption-modal';
 
 class ElementStub {
  children: ElementStub[] = [];
@@ -699,27 +699,4 @@ test('history asks once before automatic retention and opens subsequent revision
  history.onClose();
  assert.equal((history as any).preview,undefined);
  assert.equal((history as any).currentText,undefined);
-});
-
-test('startup gate cannot dismiss before correct password, retries mistakes, and restores workspace input', async () => {
- const workspace={inert:false,contains:()=>false};
- const attempts:string[]=[];
- const gate=new StartupVaultGate({workspace:{containerEl:workspace}} as any,async password=>{
-  attempts.push(password); if(password!=='correct') throw new Error('Incorrect password.');
- });
- const content=new ElementStub();
- Object.assign(gate,{contentEl:content,modalEl:new ElementStub(),containerEl:new ElementStub()});
- gate.onOpen();
- assert.equal(workspace.inert,true);
- gate.close();
- assert.equal(workspace.inert,true);
- const field=content.walk().find(el=>el.tag==='input')!;
- const wait=()=>new Promise(resolve=>setTimeout(resolve,0));
- field.value='wrong'; content.button('Unlock').fire('click'); await wait();
- assert.match(content.allText,/Incorrect password/);
- assert.equal(workspace.inert,true);
- assert.equal(field.value,'');
- field.value='correct'; content.button('Unlock').fire('click'); await wait();
- assert.deepEqual(attempts,['wrong','correct']);
- assert.equal(workspace.inert,false);
 });
