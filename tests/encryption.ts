@@ -6,6 +6,7 @@ import { VaultCipher, ENCRYPTED_CHUNK_BYTES, ENCRYPTED_HEADER_PROPERTY, encrypti
 import { GoogleDriveClient, GoogleDriveApiError, type DriveFile } from '../sync/gdrive';
 import { digest } from '../sync/content';
 import { ROOT } from '../sync/state';
+import { conversionPlan, convertDriveVault, CONVERSION_PROTOCOL, retainedEncryptionConfig } from '../sync/conversion';
 import { disposableVault } from './vault';
 
 const passphrase = 'example test passphrase only';
@@ -93,9 +94,9 @@ class Transport {
 			}
 			if (path.startsWith('/upload/') && method === 'PUT') {
 				const session = this.sessions.get(path.split('/').pop()!)!;
-				const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(headers['Content-Range'])!;
-				assert.equal(Number(range[1]), session.position);
-				session.data.set(new Uint8Array(body), session.position); session.position = Number(range[2]) + 1;
+				const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(headers['Content-Range']);
+				if (range) assert.equal(Number(range[1]), session.position);
+				session.data.set(new Uint8Array(body), session.position); session.position = range ? Number(range[2]) + 1 : session.data.length;
 				if (session.position < session.data.length) return { status: 308, headers: { range: 'bytes=0-' + (session.position - 1) } };
 				const revision = 'rev-' + this.events.length;
 				const result = this.set({ ...session.meta, modifiedTime: new Date(1_700_000_000_000 + this.events.length * 1000).toISOString(),
@@ -267,4 +268,79 @@ test('retry after legacy MIME rejection adopts the already committed encrypted f
 	assert.equal(storage.revisions.get(committed.id)?.length, 1);
 	assert.equal([...storage.files.values()].filter(f => f.name === 'Note.md').length, 1);
 	assert.equal(await a.adapter.read('Note.md'), 'uninterrupted local data');
+});
+
+test('lock and unlock convert existing Drive files in place, resume after interruption, and preserve local notes', async t => {
+	const cipher = await VaultCipher.create(passphrase), storage = new Transport();
+	const local = await disposableVault(storage.client(), 'parent');
+	const phone = await disposableVault(storage.client(), 'parent');
+	t.after(async () => { await local.cleanup(); await phone.cleanup(); });
+	const engine = await local.restart();
+	engine.createNewVault = true;
+	const large = new Uint8Array(1024 * 1024 + 13).map((_, i) => i % 251).buffer;
+	await local.adapter.write('Note.md', 'existing note');
+	await local.adapter.mkdir('Sub');
+	await local.adapter.writeBinary('Sub/Attachment.bin', large);
+	await local.adapter.write('Empty.md', '');
+	await engine.sync();
+	const root = engine.stateManager.get(ROOT)!.driveId;
+	const note = engine.stateManager.get('Note.md')!.driveId;
+	const attachment = engine.stateManager.get('Sub/Attachment.bin')!.driveId;
+	const empty = engine.stateManager.get('Empty.md')!.driveId;
+	const ids = [...storage.files.keys()].sort();
+	let calls = 0;
+	await assert.rejects(convertDriveVault(storage.client(), root, 'encrypt', cipher, (done, total, file) => {
+		if (file && calls++ === 1) throw new Error('interrupted');
+	}), /interrupted/);
+	assert.equal(storage.files.get(root)?.properties?.tetherSync, CONVERSION_PROTOCOL);
+	assert.equal(conversionPlan(storage.files.get(root)!)?.direction, 'encrypt');
+	const old = await phone.restart(); old.selectedRootId = root;
+	await assert.rejects(old.sync(), /Incompatible Drive vault/);
+	assert.equal(await phone.adapter.exists('Note.md'), false);
+	await assert.rejects(convertDriveVault(storage.client(), root, 'decrypt', cipher, () => {}), /Finish the current conversion/);
+	await convertDriveVault(storage.client(), root, 'encrypt', cipher, () => {});
+	assert.equal(storage.files.get(root)?.properties?.tetherSync, '3');
+	assert.deepEqual([...storage.files.keys()].sort(), ids);
+	for (const id of [note, attachment, empty]) assert.ok(storage.files.get(id)?.properties?.[ENCRYPTED_HEADER_PROPERTY]);
+	assert.deepEqual(await cipher.open(note, storage.contents.get(note)!), bytes('existing note'));
+	assert.deepEqual(await cipher.open(attachment, storage.contents.get(attachment)!), large);
+	assert.deepEqual(await cipher.open(empty, storage.contents.get(empty)!), new ArrayBuffer(0));
+	assert.equal(await local.adapter.read('Note.md'), 'existing note');
+	old.client = storage.client(cipher); old.encryption = cipher.config;
+	await old.sync();
+	assert.equal(await phone.adapter.read('Note.md'), 'existing note');
+	assert.equal(digest(await phone.adapter.readBinary('Sub/Attachment.bin')), digest(large));
+	// Restart the unlock direction too; no duplicate IDs or plaintext mixed
+	// into normal sync while that conversion is unfinished.
+	calls = 0;
+	await assert.rejects(convertDriveVault(storage.client(), root, 'decrypt', cipher, (_done, _total, file) => {
+		if (file && calls++ === 1) throw new Error('interrupted unlock');
+	}), /interrupted unlock/);
+	assert.equal(storage.files.get(root)?.properties?.tetherSync, CONVERSION_PROTOCOL);
+	await convertDriveVault(storage.client(), root, 'decrypt', cipher, () => {});
+	assert.equal(storage.files.get(root)?.properties?.tetherSync, '2');
+	assert.deepEqual([...storage.files.keys()].sort(), ids);
+	for (const id of [note, attachment, empty]) assert.ok(!storage.files.get(id)?.properties?.[ENCRYPTED_HEADER_PROPERTY]);
+	assert.deepEqual(storage.contents.get(note), bytes('existing note'));
+	assert.deepEqual(storage.contents.get(attachment), large);
+	assert.deepEqual(storage.contents.get(empty), new ArrayBuffer(0));
+	assert.deepEqual(retainedEncryptionConfig(storage.files.get(root)!), cipher.config);
+	// A new device can now connect without an encryption password.
+	const restored = await disposableVault(storage.client(), 'parent'); t.after(() => restored.cleanup());
+	const fresh = await restored.restart(); fresh.selectedRootId = root; await fresh.sync();
+	assert.equal(await restored.adapter.read('Note.md'), 'existing note');
+	assert.equal(digest(await restored.adapter.readBinary('Sub/Attachment.bin')), digest(large));
+	assert.ok(storage.rangeRequests > 0);
+});
+
+test('unsupported native Drive files stop conversion before changing the root protocol', async t => {
+	const cipher = await VaultCipher.create(passphrase), storage = new Transport(), local = await disposableVault(storage.client(),'parent');
+	t.after(() => local.cleanup());
+	const engine = await local.restart(); engine.createNewVault = true;
+	await local.adapter.write('Note.md', 'existing note'); await engine.sync();
+	const root = engine.stateManager.get(ROOT)!.driveId;
+	storage.set({ id:'native-doc', name:'Google doc', mimeType:'application/vnd.google-apps.document', parents:[root], modifiedTime:'2026-01-01' });
+	await assert.rejects(convertDriveVault(storage.client(), root, 'encrypt', cipher, () => {}), /Unsupported or unverifiable/);
+	assert.equal(storage.files.get(root)?.properties?.tetherSync, '2');
+	assert.equal(await local.adapter.read('Note.md'), 'existing note');
 });

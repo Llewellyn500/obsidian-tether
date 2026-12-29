@@ -6,7 +6,7 @@ Detailed setup, sync behaviour, recovery, troubleshooting and privacy informatio
 
 ## Optional encryption and version history
 
-This feature-branch preview supports [encrypted Drive vaults](docs/encryption.md) without converting existing folders in place. The passphrase stays on the device for the current session. File and folder names are not encrypted, and local files remain readable.
+This feature-branch preview supports [encrypted Drive vaults](docs/encryption.md) and in-place Lock/Unlock conversion of current Drive files. Enter the password separately to sync while the cloud remains encrypted. Previous Drive revisions are not converted. The passphrase stays on the device for the current session. File and folder names are not encrypted, and local files remain readable.
 
 Open a synced note or attachment's file menu or command palette and choose **Version history**. Review earlier versions retained by Drive, keep a selected version and preview it, then restore safely or save a separate copy. Read [version history details and retention limits](docs/version-history.md).
 

@@ -8,11 +8,17 @@ Tether can encrypt file contents on your device before uploading them to Google 
 2. Under Tether → Your vault, choose **Start a new encrypted vault**. Select a parent folder that does not already contain a vault with this name.
 3. Enter a strong, unique passphrase twice. Store it safely in a password manager. It cannot be recovered by Tether or Google.
 4. On another device, install the compatible Tether build, create/open an empty local vault, sign in, choose **Use an existing vault**, select that exact Drive folder, and enter the same passphrase.
-5. After restarting Obsidian, select **Unlock** in Tether settings. Sync resumes automatically. The passphrase is not stored in plugin settings or synced. **Lock sync** stops new encrypted sync passes, but does not lock your local files.
+5. After restarting Obsidian, select **Enter password** to resume encrypted sync without changing the encryption mode in Drive. The passphrase is not stored in plugin settings or synced.
 
-### Moving an existing vault
+### Lock or unlock an existing vault
 
-This preview deliberately does not encrypt an existing Drive vault in place. To move your notes, first make an independent backup, copy your notes and attachments into a fresh local vault (do not copy device-specific Tether settings or indexes), then create a new encrypted vault in a separate Drive folder. Verify restoration on a second device before deciding what to do with the old unencrypted copy. Old Drive revisions or other backups are not retroactively encrypted. Tether never deletes the old vault as part of this workflow.
+In Tether > Your vault, once the vault is connected and fully synced:
+
+- **Lock vault:** enter (or create) an encryption password to encrypt all current files in your linked Google Drive vault, including files that were already there.
+- **Unlock vault:** enter the original password and confirm that you want readable files in Google Drive again. Tether decrypts and rewrites all current files. This is different from entering your password to sync while Drive remains encrypted.
+- Drive keeps the same folder and file IDs. The contents are downloaded and uploaded in bounded chunks, and local notes remain readable. Large vaults require substantial time, upload bandwidth and download bandwidth.
+- Back up the vault and close Obsidian on every other linked device before starting. Do not edit that folder directly in Drive. Conversion blocks regular sync while in progress. If interrupted, reopen the same vault and select **Resume conversion** with the original password. If another device changed encryption mode, use **Check Drive** in the vault settings before syncing. Conversion requires supported, verifiable binary files; native Google Docs and shortcuts must be moved outside the vault.
+- Previous Drive revisions and independent backups are retained and are **not** retroactively encrypted or decrypted. In particular, plaintext versions previously uploaded to Google can remain readable. Locking the current vault is not a way to revoke prior access. Existing encrypted historical revisions may require relocking with the original password before preview. Do not treat this as full historical-data erasure.
 
 ## What encryption protects
 

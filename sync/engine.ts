@@ -276,7 +276,7 @@ export class SyncEngine {
 		if (this.encryption) {
 			if (!client.vaultCipher || !sameEncryption(this.encryption, client.vaultCipher.config) ||
 				!sameEncryption(this.encryption, encryptionConfig(liveRoot.properties))) throw new Error('Unlock the correct encrypted vault before opening history.');
-		} else if (liveRoot.properties?.tetherSync === ENCRYPTED_PROTOCOL || root.protocol === ENCRYPTED_PROTOCOL) {
+		} else if ((liveRoot.properties?.tetherSync && liveRoot.properties.tetherSync !== '2') || root.protocol === ENCRYPTED_PROTOCOL) {
 			throw new Error('Unlock the encrypted vault before opening history.');
 		}
 		if (liveRoot.trashed || liveRoot.mimeType !== GOOGLE_FOLDER_MIME_TYPE || !liveRoot.parents?.includes(parent)) {

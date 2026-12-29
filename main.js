@@ -1711,6 +1711,8 @@ var GoogleDriveClient = class {
     if (bytes.byteLength !== length || bytesToHex(md5(new Uint8Array(bytes))) !== revision.md5Checksum.toLowerCase()) {
       throw new Error("Downloaded version failed integrity verification.");
     }
+    if (!this.vaultCipher && new Uint8Array(bytes, 0, Math.min(4, bytes.byteLength)).join(",") === "84,69,84,49")
+      throw new Error("This older version is encrypted. Lock the Drive vault with its original password to open it.");
     return this.decodeRevisionContent(fileId, bytes);
   }
   async getFile(fileId) {
@@ -1786,6 +1788,9 @@ var GoogleDriveClient = class {
   }
   async listFoldersPage(parentId = "root", pageToken) {
     return this.listChildrenPage(parentId, true, pageToken);
+  }
+  async listRawFilesPage(folderId, pageToken) {
+    return this.listChildrenPage(folderId, false, pageToken);
   }
   async listChildrenPage(parentId, foldersOnly, pageToken) {
     const folderMimeType = "application/vnd.google-apps.folder";
@@ -1988,6 +1993,92 @@ var GoogleDriveClient = class {
     if (sealed && (((_a = result.properties) == null ? void 0 : _a[ENCRYPTED_HEADER_PROPERTY]) !== sealed.property || result.sha256Checksum !== sealed.wireChecksum()))
       throw new Error("Drive did not confirm the encrypted upload.");
     return this.decodeVaultFile(result);
+  }
+  async convertFileContents(file, cipher, encrypt, check, checkMarker) {
+    var _a, _b, _c, _d, _e, _f;
+    const property = (_a = file.properties) == null ? void 0 : _a[ENCRYPTED_HEADER_PROPERTY];
+    if (Boolean(property) === encrypt)
+      throw new Error("File already uses the requested encryption mode.");
+    const header = property ? await cipher.readHeader(file.id, property) : void 0;
+    const size = header ? header.size : Number(file.size);
+    const checksum = header ? header.checksum : (_b = file.sha256Checksum) == null ? void 0 : _b.toLowerCase();
+    if (!file.headRevisionId || !Number.isSafeInteger(size) || size < 0 || !checksum || !/^[0-9a-f]{64}$/.test(checksum) || header && header.wireSize !== Number(file.size))
+      throw new Error("Missing verified Drive file metadata: " + file.name);
+    const assertHead = async () => {
+      var _a2;
+      check();
+      const current = await this.getRawFile(file.id);
+      if (current.trashed || current.headRevisionId !== file.headRevisionId || JSON.stringify(current.parents) !== JSON.stringify(file.parents) || ((_a2 = current.properties) == null ? void 0 : _a2[ENCRYPTED_HEADER_PROPERTY]) !== property) {
+        throw new Error("Drive file changed during conversion: " + file.name);
+      }
+    };
+    await assertHead();
+    const rawRead = async (start, end) => {
+      check();
+      const reply = await this.downloadRawRange(file.id, start, end);
+      if (reply.status !== 206 || reply.content.byteLength !== end - start + 1)
+        throw new Error("Drive did not return the requested file range.");
+      return reply.content;
+    };
+    const hash = sha2562.create();
+    let position = 0;
+    const source = size === 0 ? new ArrayBuffer(0) : {
+      byteLength: size,
+      async read(start, end) {
+        if (start !== position)
+          throw new Error("Conversion upload position changed. Resume conversion.");
+        const chunk = header ? await cipher.openRange(file.id, header, start, end - 1, rawRead) : await rawRead(start, end - 1);
+        hash.update(new Uint8Array(chunk));
+        position = end;
+        if (end === size) {
+          if (bytesToHex(hash.digest()) !== checksum)
+            throw new Error("File bytes changed during conversion: " + file.name);
+          await assertHead();
+          await checkMarker();
+        }
+        return chunk;
+      }
+    };
+    if (size === 0) {
+      if (checksum !== bytesToHex(sha2562(new Uint8Array(0))))
+        throw new Error("Invalid empty file digest.");
+      if (header) {
+        const raw = await rawRead(0, header.wireSize - 1);
+        await cipher.open(file.id, raw);
+      }
+    }
+    const sealed = encrypt ? await cipher.seal(file.id, source, checksum) : void 0;
+    const payload = sealed ? sealed.source : source;
+    const mimeType = encrypt ? ENCRYPTED_MIME : ((_c = file.properties) == null ? void 0 : _c.tetherOriginalMime) || "application/octet-stream";
+    const metadata = {
+      mimeType,
+      properties: {
+        [ENCRYPTED_HEADER_PROPERTY]: sealed ? sealed.property : null,
+        tetherOriginalMime: encrypt ? file.mimeType.length < 95 ? file.mimeType : "application/octet-stream" : null,
+        tetherBaseRevision: file.headRevisionId
+      }
+    };
+    await checkMarker();
+    const init = await this.request({
+      method: "PATCH",
+      url: "https://www.googleapis.com/upload/drive/v3/files/" + encodeURIComponent(file.id) + "?uploadType=resumable&fields=" + encodeURIComponent(DRIVE_FILE_FIELDS),
+      headers: { "Content-Type": "application/json; charset=UTF-8", "X-Upload-Content-Type": mimeType, "X-Upload-Content-Length": String(this.getContentLength(payload)) },
+      body: JSON.stringify(metadata)
+    });
+    const url = this.validSessionUrl(init.headers.location || init.headers.Location);
+    if (size === 0) {
+      await assertHead();
+      await checkMarker();
+    }
+    const uploaded = await this.uploadResumableContent(url, payload, mimeType);
+    const expectedWireHash = sealed ? sealed.wireChecksum() : checksum;
+    if (uploaded.id !== file.id || !uploaded.headRevisionId || ((_d = uploaded.sha256Checksum) == null ? void 0 : _d.toLowerCase()) !== expectedWireHash || Number(uploaded.size) !== this.getContentLength(payload) || (sealed ? ((_e = uploaded.properties) == null ? void 0 : _e[ENCRYPTED_HEADER_PROPERTY]) !== sealed.property : !!((_f = uploaded.properties) == null ? void 0 : _f[ENCRYPTED_HEADER_PROPERTY]))) {
+      throw new Error("Drive did not verify converted contents: " + file.name);
+    }
+    const intervening = await this.preserveIntervening(file.id, file.headRevisionId, uploaded.headRevisionId);
+    if (intervening.length)
+      throw new Error("A concurrent Drive edit was preserved in version history. Review it before resuming conversion: " + file.name);
+    return uploaded;
   }
   async preserveIntervening(fileId, base, head) {
     if (base === head)
@@ -2965,7 +3056,8 @@ var SyncStatusView = class extends import_obsidian7.ItemView {
     const busy = !!(plugin == null ? void 0 : plugin.isSyncing) && !["Synced", "Failed", "Conflict", "Pending", "Offline", "Session expired", "Stopped", "Auto sync stopped"].includes(this.stats.status);
     const linked = !!(settings == null ? void 0 : settings.folderId) && !!(settings == null ? void 0 : settings.accessToken);
     const locked = !!((_b = plugin == null ? void 0 : plugin.encryptionLocked) == null ? void 0 : _b.call(plugin));
-    const auto = linked && !locked && !(settings == null ? void 0 : settings.syncPaused) && (settings == null ? void 0 : settings.syncInterval) > 0;
+    const converting = !!(plugin == null ? void 0 : plugin.privacyBusy), conversionPending = !!(settings == null ? void 0 : settings.conversionPending);
+    const auto = linked && !converting && !conversionPending && !locked && !(settings == null ? void 0 : settings.syncPaused) && (settings == null ? void 0 : settings.syncInterval) > 0;
     const pending = new Set([...(_d = (_c = plugin == null ? void 0 : plugin.stateManager) == null ? void 0 : _c.pending.keys()) != null ? _d : []].filter((path) => !isHiddenSyncPath(path)));
     const deferred = visibleDeferred(this.stats).filter((item) => !isHiddenSyncPath(item.path));
     const waiting = deferred.filter(isWaitingForClose);
@@ -2991,9 +3083,15 @@ var SyncStatusView = class extends import_obsidian7.ItemView {
     if (!linked) {
       title = "Connect Google Drive";
       description = "Finish setup in Tether settings to begin.";
+    } else if (converting) {
+      title = this.stats.status.includes("Drive vault") ? this.stats.status : "Checking Drive encryption";
+      description = plugin.privacyProgress || "Keep Obsidian open. Normal sync is paused.";
+    } else if (conversionPending) {
+      title = "Drive conversion paused";
+      description = "Resume conversion in Tether settings. Normal sync is paused.";
     } else if (locked) {
-      title = "Encrypted vault locked";
-      description = "Unlock to sync again. Your edits stay on this device.";
+      title = "Encrypted sync needs password";
+      description = "Enter your password to sync. Drive files stay encrypted.";
     } else if (waiting.length && !["Offline", "Failed", "Session expired"].includes(this.stats.status)) {
       title = waiting.length === 1 ? "Close a note to finish syncing" : `Close ${waiting.length} notes to finish syncing`;
       description = waiting.length === 1 ? `Close ${fileName(waiting[0].path)}'s tab, not Obsidian. ` : "Close the note tabs listed below, not Obsidian. ";
@@ -3020,11 +3118,14 @@ var SyncStatusView = class extends import_obsidian7.ItemView {
       title = "Automatic sync is off";
       description = "Turn it on in settings, or sync manually.";
     }
-    const statusClass = locked || waiting.length ? "is-attention" : syncing || routinePending ? "is-syncing" : this.stats.failed ? "is-error" : conflicts || pending.size ? "is-attention" : (this.stats.status === "Synced" || quietCheck) && linked ? "is-synced" : "is-idle";
+    const statusClass = converting ? "is-syncing" : conversionPending || locked || waiting.length ? "is-attention" : syncing || routinePending ? "is-syncing" : this.stats.failed ? "is-error" : conflicts || pending.size ? "is-attention" : (this.stats.status === "Synced" || quietCheck) && linked ? "is-synced" : "is-idle";
     const idleSignature = !detailedProgress ? JSON.stringify([
       linked,
       auto,
       locked,
+      converting,
+      conversionPending,
+      plugin == null ? void 0 : plugin.privacyProgress,
       settings == null ? void 0 : settings.folderName,
       (_j = (_i = plugin == null ? void 0 : plugin.stateManager) == null ? void 0 : _i.get("__VAULT_ROOT__")) == null ? void 0 : _j.remoteName,
       this.stats.failed,
@@ -3057,7 +3158,7 @@ var SyncStatusView = class extends import_obsidian7.ItemView {
     const header = container.createDiv({ cls: "tether-dashboard-heading" });
     header.createEl("h3", { text: "Tether" });
     if (linked)
-      header.createEl("span", { text: locked ? "Vault locked" : auto ? "Auto sync on" : "Auto sync off", cls: "tether-auto-pill" + (!auto ? " is-paused" : "") });
+      header.createEl("span", { text: converting || conversionPending ? "Conversion" : locked ? "Password needed" : auto ? "Auto sync on" : "Auto sync off", cls: "tether-auto-pill" + (!auto ? " is-paused" : "") });
     const status = container.createDiv({ cls: "tether-status-overview " + statusClass });
     const titleRow = status.createDiv({ cls: "tether-status-heading" });
     titleRow.createEl("h4", { text: title, cls: "tether-status-title" });
@@ -3128,9 +3229,11 @@ var SyncStatusView = class extends import_obsidian7.ItemView {
       }
     }
     const actions = container.createDiv({ cls: "sync-action-row" });
-    const manual = actions.createEl("button", { text: locked ? "Unlock vault" : "Sync now", cls: "mod-cta tether-manual-sync" });
-    manual.disabled = !linked;
+    const manual = actions.createEl("button", { text: converting ? "Converting\u2026" : conversionPending ? "Resume in settings" : locked ? "Enter password" : "Sync now", cls: "mod-cta tether-manual-sync" });
+    manual.disabled = !linked || converting || conversionPending;
     manual.onClickEvent(async () => {
+      if (converting || conversionPending)
+        return;
       if (!locked)
         return plugin == null ? void 0 : plugin.manualSync();
       try {
@@ -3436,7 +3539,7 @@ var SyncEngine = class {
     if (this.encryption) {
       if (!client.vaultCipher || !sameEncryption(this.encryption, client.vaultCipher.config) || !sameEncryption(this.encryption, encryptionConfig(liveRoot.properties)))
         throw new Error("Unlock the correct encrypted vault before opening history.");
-    } else if (((_a = liveRoot.properties) == null ? void 0 : _a.tetherSync) === ENCRYPTED_PROTOCOL || root.protocol === ENCRYPTED_PROTOCOL) {
+    } else if (((_a = liveRoot.properties) == null ? void 0 : _a.tetherSync) && liveRoot.properties.tetherSync !== "2" || root.protocol === ENCRYPTED_PROTOCOL) {
       throw new Error("Unlock the encrypted vault before opening history.");
     }
     if (liveRoot.trashed || liveRoot.mimeType !== GOOGLE_FOLDER_MIME_TYPE || !((_b = liveRoot.parents) == null ? void 0 : _b.includes(parent))) {
@@ -6270,17 +6373,30 @@ var SetupGuideModal = class extends import_obsidian11.Modal {
 
 // ui/encryption-modal.ts
 var import_obsidian12 = require("obsidian");
-function requestVaultPassphrase(app, creating) {
+function addPassphraseVisibility(parent, fields) {
+  let visible = false;
+  const button = parent.createEl("button", { cls: "tether-passphrase-visibility", text: "Show password", attr: { type: "button", "aria-pressed": "false" } });
+  button.addEventListener("click", () => {
+    visible = !visible;
+    for (const field of fields)
+      field.type = visible ? "text" : "password";
+    button.setText(visible ? "Hide password" : "Show password");
+    button.setAttribute("aria-pressed", String(visible));
+  });
+  return button;
+}
+function requestVaultPassphrase(app, creating, conversion) {
   return new Promise((resolve, reject) => {
     const modal = new import_obsidian12.Modal(app);
     modal.contentEl.addClass("tether-encryption-modal");
     let finished = false;
-    modal.contentEl.createEl("h3", { text: creating ? "Create encrypted vault" : "Unlock encrypted vault" });
-    modal.contentEl.createEl("p", { text: creating ? "Your file contents will be encrypted before reaching Drive. File names, folder names and approximate sizes remain visible. Your local vault stays readable." : "Enter the passphrase used when this vault was created. It unlocks sync for this Obsidian session, not the local files." });
+    modal.contentEl.createEl("h3", { text: conversion === "encrypt" ? "Lock Drive vault" : conversion === "decrypt" ? "Unlock Drive vault" : creating ? "Create encrypted vault" : "Enter vault password" });
+    modal.contentEl.createEl("p", { text: creating ? "Your file contents will be encrypted before reaching Drive. File names, folder names and approximate sizes remain visible. Your local vault stays readable." : "Enter the passphrase used when this vault was created. The password is used on this device. Your local files remain readable." });
     if (creating)
       modal.contentEl.createEl("p", { text: "Save this passphrase somewhere safe. Tether cannot recover it, and losing it means losing access to the encrypted Drive copies." });
-    const field = modal.contentEl.createEl("input", { attr: { type: "password", placeholder: "Passphrase", "aria-label": "Vault passphrase", autocomplete: creating ? "new-password" : "current-password" } });
-    const confirmation = creating ? modal.contentEl.createEl("input", { attr: { type: "password", placeholder: "Repeat passphrase", "aria-label": "Repeat vault passphrase", autocomplete: "new-password" } }) : void 0;
+    const field = modal.contentEl.createEl("input", { attr: { type: "password", placeholder: "Passphrase", spellcheck: "false", autocapitalize: "none", autocorrect: "off", "aria-label": "Vault passphrase", autocomplete: creating ? "new-password" : "current-password" } });
+    const confirmation = creating ? modal.contentEl.createEl("input", { attr: { type: "password", placeholder: "Repeat passphrase", spellcheck: "false", autocapitalize: "none", autocorrect: "off", "aria-label": "Repeat vault passphrase", autocomplete: "new-password" } }) : void 0;
+    addPassphraseVisibility(modal.contentEl, confirmation ? [field, confirmation] : [field]);
     function submit() {
       if (!field.value || creating && field.value.length < 12) {
         new import_obsidian12.Notice("Use a passphrase of at least 12 characters.");
@@ -6298,7 +6414,7 @@ function requestVaultPassphrase(app, creating) {
       modal.close();
       resolve(passphrase);
     }
-    new import_obsidian12.Setting(modal.contentEl).addButton((b) => b.setButtonText("Cancel").onClick(() => modal.close())).addButton((b) => b.setButtonText(creating ? "Create encrypted vault" : "Unlock").setCta().onClick(submit));
+    new import_obsidian12.Setting(modal.contentEl).addButton((b) => b.setButtonText("Cancel").onClick(() => modal.close())).addButton((b) => b.setButtonText(conversion === "encrypt" ? "Encrypt" : conversion === "decrypt" ? "Decrypt" : creating ? "Create encrypted vault" : "Continue").setCta().onClick(submit));
     modal.onClose = () => {
       field.value = "";
       if (confirmation)
@@ -6309,6 +6425,140 @@ function requestVaultPassphrase(app, creating) {
     modal.open();
     field.focus();
   });
+}
+
+// sync/conversion.ts
+var CONVERSION_PROTOCOL = "4";
+var FOLDER = "application/vnd.google-apps.folder";
+function conversionPlan(root) {
+  var _a;
+  if (((_a = root.properties) == null ? void 0 : _a.tetherSync) !== CONVERSION_PROTOCOL)
+    return;
+  const direction = root.properties.tetherMigration;
+  if (direction !== "encrypt" && direction !== "decrypt")
+    throw new Error("Invalid Drive conversion marker. No sync changes were made.");
+  const config = encryptionConfig({ ...root.properties, tetherSync: ENCRYPTED_PROTOCOL });
+  if (!config)
+    throw new Error("Invalid Drive conversion key.");
+  return { direction, config };
+}
+function retainedEncryptionConfig(root) {
+  var _a, _b;
+  if (!((_a = root.properties) == null ? void 0 : _a.tetherSalt) && !((_b = root.properties) == null ? void 0 : _b.tetherVerify))
+    return;
+  return encryptionConfig({ ...root.properties, tetherSync: ENCRYPTED_PROTOCOL });
+}
+async function inventory(client, rootId, check) {
+  var _a;
+  const folders = [rootId], visited = new Set(folders), files = [];
+  for (let i = 0; i < folders.length; i++) {
+    let token;
+    do {
+      check();
+      const page = await client.listRawFilesPage(folders[i], token);
+      for (const item of page.files) {
+        if (!item.id || item.trashed || !((_a = item.parents) == null ? void 0 : _a.includes(folders[i])))
+          throw new Error("Drive folder contents changed during conversion.");
+        if (visited.has(item.id))
+          throw new Error("Drive returned a duplicate item during conversion.");
+        visited.add(item.id);
+        if (item.mimeType === FOLDER)
+          folders.push(item.id);
+        else {
+          if (!item.mimeType || item.mimeType.startsWith("application/vnd.google-apps.") || !item.headRevisionId || !Number.isSafeInteger(Number(item.size)) || Number(item.size) < 0 || item.size === void 0 || !/^[0-9a-f]{64}$/i.test(item.sha256Checksum || "")) {
+            throw new Error("Unsupported or unverifiable Drive file: " + item.name + ". Move it outside the vault before converting.");
+          }
+          files.push(item);
+        }
+      }
+      token = page.nextPageToken;
+    } while (token);
+  }
+  return files;
+}
+async function convertDriveVault(client, rootId, direction, cipher, progress, check = () => {
+}) {
+  var _a, _b, _c, _d, _e, _f, _g;
+  const encrypted = direction === "encrypt";
+  const before = await client.getRawFile(rootId);
+  if (before.trashed || before.mimeType !== FOLDER)
+    throw new Error("The linked Drive vault is unavailable.");
+  const previous = conversionPlan(before);
+  if (previous && (previous.direction !== direction || !sameEncryption(previous.config, cipher.config)))
+    throw new Error("Finish the current conversion using its original password.");
+  if (!previous) {
+    const expected = encrypted ? "2" : ENCRYPTED_PROTOCOL;
+    if (((_a = before.properties) == null ? void 0 : _a.tetherSync) !== expected)
+      throw new Error("Drive encryption mode changed. Refresh the settings and try again.");
+    const existingConfig = retainedEncryptionConfig(before);
+    if (existingConfig && !sameEncryption(existingConfig, cipher.config))
+      throw new Error("Use the existing vault encryption password.");
+  }
+  progress(0, 0);
+  const initial = await inventory(client, rootId, check);
+  for (const file of initial) {
+    const property = (_b = file.properties) == null ? void 0 : _b[ENCRYPTED_HEADER_PROPERTY];
+    if (property) {
+      const header = await cipher.readHeader(file.id, property);
+      if (header.wireSize !== Number(file.size))
+        throw new Error("Encrypted file has invalid length: " + file.name);
+    }
+    if (!previous && Boolean(property) === encrypted)
+      throw new Error("Unexpected mixed encryption state: " + file.name);
+  }
+  check();
+  const markerProperties = { ...encryptionProperties(cipher.config), tetherSync: CONVERSION_PROTOCOL, tetherMigration: direction };
+  if (!previous) {
+    const latest = await client.getRawFile(rootId);
+    if (latest.version !== before.version || ((_c = latest.properties) == null ? void 0 : _c.tetherSync) !== ((_d = before.properties) == null ? void 0 : _d.tetherSync))
+      throw new Error("Drive encryption settings changed. Refresh and retry.");
+    await client.patchFile(rootId, { properties: markerProperties });
+  }
+  const checkMarker = async () => {
+    check();
+    const live = await client.getRawFile(rootId);
+    const plan = conversionPlan(live);
+    if (live.trashed || !plan || plan.direction !== direction || !sameEncryption(plan.config, cipher.config))
+      throw new Error("Drive conversion marker changed. Stop and check other devices.");
+  };
+  await checkMarker();
+  let done = 0;
+  const expectedHeads = /* @__PURE__ */ new Map();
+  for (const listed of initial) {
+    check();
+    progress(done, initial.length, listed.name);
+    const current = await client.getRawFile(listed.id);
+    if (current.trashed || current.headRevisionId !== listed.headRevisionId || JSON.stringify(current.parents) !== JSON.stringify(listed.parents))
+      throw new Error("A Drive file changed while converting: " + listed.name + ". Close other devices and resume.");
+    if (Boolean((_e = current.properties) == null ? void 0 : _e[ENCRYPTED_HEADER_PROPERTY]) !== encrypted) {
+      const converted = await client.convertFileContents(current, cipher, encrypted, check, checkMarker);
+      expectedHeads.set(current.id, converted.headRevisionId);
+    } else
+      expectedHeads.set(current.id, current.headRevisionId);
+    done++;
+    progress(done, initial.length);
+  }
+  const verified = await inventory(client, rootId, check);
+  const ids = new Set(initial.map((file) => file.id));
+  if (verified.length !== ids.size || verified.some((file) => !ids.has(file.id)))
+    throw new Error("Drive files changed during conversion. Resume to include the latest inventory.");
+  for (const file of verified) {
+    if (expectedHeads.get(file.id) !== file.headRevisionId)
+      throw new Error("Drive file changed after conversion: " + file.name);
+    const property = (_f = file.properties) == null ? void 0 : _f[ENCRYPTED_HEADER_PROPERTY];
+    if (Boolean(property) !== encrypted)
+      throw new Error("A Drive file still needs conversion: " + file.name);
+    if (property) {
+      const header = await cipher.readHeader(file.id, property);
+      if (Number(file.size) !== header.wireSize)
+        throw new Error("Invalid encrypted file length: " + file.name);
+    }
+  }
+  await checkMarker();
+  const final = await client.patchFile(rootId, { properties: { ...encryptionProperties(cipher.config), tetherSync: encrypted ? ENCRYPTED_PROTOCOL : "2", tetherMigration: null } });
+  if (((_g = final.properties) == null ? void 0 : _g.tetherSync) !== (encrypted ? ENCRYPTED_PROTOCOL : "2") || conversionPlan(final))
+    throw new Error("Drive did not confirm the new encryption mode.");
+  return final;
 }
 
 // ui/vault-settings.ts
@@ -6525,6 +6775,8 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     this.idlePolls = 0;
     this.lastActivityAt = Date.now();
     this.disposed = false;
+    this.privacyBusy = false;
+    this.privacyProgress = "";
     this.loginBusy = false;
     this.folderIdReservations = /* @__PURE__ */ new Map();
   }
@@ -6723,7 +6975,9 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     this.syncEngine.selectedRootId = this.settings.vaultRootId;
     this.syncEngine.createNewVault = this.settings.vaultMode === "new";
     this.syncEngine.encryption = this.settings.encryption;
-    if (this.encryptionLocked())
+    if (this.settings.conversionPending)
+      this.syncEngine.updateStatus("Drive conversion paused", { detail: "Resume conversion in Tether settings." }, true);
+    else if (this.encryptionLocked())
       this.syncEngine.updateStatus("Vault locked", void 0, true);
   }
   encryptionLocked() {
@@ -6731,8 +6985,8 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     return (!!this.settings.encryption || ((_b = (_a = this.stateManager) == null ? void 0 : _a.get(ROOT)) == null ? void 0 : _b.protocol) === ENCRYPTED_PROTOCOL) && !this.vaultCipher;
   }
   async unlockVault() {
-    if (this.isSyncing || this.activeSync)
-      throw new Error("Wait for the current sync to finish.");
+    if (this.privacyBusy || this.settings.conversionPending || this.isSyncing || this.activeSync)
+      throw new Error("Wait for the current sync or conversion to finish.");
     const config = this.settings.encryption;
     if (!config)
       throw new Error("Encryption settings are missing. Reconnect this encrypted vault on a fresh local vault.");
@@ -6746,16 +7000,130 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     this.refreshStatusViews();
     this.wakeSync();
   }
-  lockVault() {
-    if (this.isSyncing || this.activeSync)
-      throw new Error("Wait for the current sync to finish.");
-    this.clearAutomaticSyncTimers();
-    this.vaultCipher = void 0;
-    if (this.client)
-      this.client.vaultCipher = void 0;
+  async adoptPrivacyMode(root, cipher) {
+    var _a, _b, _c, _d;
+    const pending = conversionPlan(root);
+    const config = pending ? this.settings.encryption : encryptionConfig(root.properties);
+    if (!pending && ((_a = root.properties) == null ? void 0 : _a.tetherSync) !== "2" && ((_b = root.properties) == null ? void 0 : _b.tetherSync) !== ENCRYPTED_PROTOCOL) {
+      throw new Error("Incompatible Drive vault encryption mode.");
+    }
+    this.settings.conversionPending = !!pending;
+    if (!pending) {
+      this.settings.encryption = config;
+      this.vaultCipher = config && sameEncryption(config, cipher == null ? void 0 : cipher.config) ? cipher : config && sameEncryption(config, (_c = this.vaultCipher) == null ? void 0 : _c.config) ? this.vaultCipher : void 0;
+      const entry = this.stateManager.get(ROOT);
+      if (entry) {
+        this.stateManager.set(ROOT, { ...entry, protocol: root.properties.tetherSync });
+        await this.stateManager.save();
+      }
+    }
+    await this.saveData(this.settings);
     this.initializeClient();
     this.setupSyncEngine();
+    if (pending)
+      (_d = this.syncEngine) == null ? void 0 : _d.updateStatus("Drive conversion paused", { detail: "Resume conversion in Tether settings." }, true);
     this.refreshStatusViews();
+  }
+  async checkDriveEncryption() {
+    var _a, _b;
+    if (this.privacyBusy || this.activeSync || this.isSyncing)
+      throw new Error("Wait for the current operation to finish.");
+    const rootId = (_a = this.stateManager.get(ROOT)) == null ? void 0 : _a.driveId;
+    this.privacyBusy = true;
+    this.clearAutomaticSyncTimers();
+    try {
+      if (!rootId || !await this.ensureValidSession(true))
+        throw new Error("Connect to your Drive vault first.");
+      const root = await this.client.getRawFile(rootId);
+      if (root.trashed || root.mimeType !== "application/vnd.google-apps.folder" || rootId !== ((_b = this.stateManager.get(ROOT)) == null ? void 0 : _b.driveId))
+        throw new Error("Drive vault is unavailable.");
+      await this.adoptPrivacyMode(root);
+    } finally {
+      this.privacyBusy = false;
+      this.refreshStatusViews();
+      this.wakeSync();
+    }
+  }
+  async changeDriveEncryption(direction) {
+    var _a, _b, _c, _d, _e;
+    if (this.privacyBusy)
+      throw new Error("Drive conversion is already running.");
+    const entry = this.stateManager.get(ROOT), rootId = entry == null ? void 0 : entry.driveId;
+    if (!rootId || (entry == null ? void 0 : entry.pendingCreate) || !this.settings.initialPullComplete)
+      throw new Error("Finish connecting and syncing your vault first.");
+    this.privacyBusy = true;
+    this.clearAutomaticSyncTimers();
+    this.refreshStatusViews();
+    const check = () => {
+      var _a2;
+      if (this.disposed || ((_a2 = this.stateManager.get(ROOT)) == null ? void 0 : _a2.driveId) !== rootId || !this.settings.accessToken)
+        throw new Error("Conversion paused. Reopen the same vault and resume.");
+    };
+    let marked = false;
+    try {
+      while (this.activeSync)
+        await this.activeSync;
+      check();
+      if (!await this.ensureValidSession(true))
+        throw new Error("Sign in to Google Drive first.");
+      const root = await this.client.getRawFile(rootId);
+      if (root.trashed || root.mimeType !== "application/vnd.google-apps.folder" || !((_a = root.parents) == null ? void 0 : _a.includes(this.settings.folderId === "root" ? (await this.client.getRawFile("root")).id : this.settings.folderId)))
+        throw new Error("The linked Drive folder changed.");
+      const pending = conversionPlan(root);
+      marked = !!pending;
+      if (!pending && ((_b = root.properties) == null ? void 0 : _b.tetherSync) !== (direction === "encrypt" ? "2" : ENCRYPTED_PROTOCOL)) {
+        await this.adoptPrivacyMode(root);
+        new import_obsidian15.Notice("Drive encryption mode changed on another device. Review the updated settings.");
+        return;
+      }
+      const actual = (_c = pending == null ? void 0 : pending.direction) != null ? _c : direction;
+      if (!pending && (this.stateManager.pending.size || this.syncEngine.stats.conflicts.length || this.syncEngine.stats.failed))
+        throw new Error("Sync all pending changes and resolve conflicts before converting.");
+      const explanation = actual === "encrypt" ? "Lock will encrypt every current file in this Drive vault. Earlier unencrypted Drive versions and backups are NOT encrypted. Your local notes stay readable." : "Unlock will decrypt every current file in this Drive vault and upload readable copies to Google. Google will be able to read them, even if you lock again later.";
+      const confirmed = await new Promise((resolve) => {
+        const modal = new import_obsidian15.Modal(this.app);
+        modal.contentEl.createEl("h3", { text: pending ? "Resume Drive conversion" : actual === "encrypt" ? "Lock Drive vault" : "Unlock Drive vault" });
+        modal.contentEl.createEl("p", { text: explanation });
+        modal.contentEl.createEl("p", { text: "Back up your vault and close Obsidian on every other connected device before continuing. This can take a long time. Do not edit the Drive folder during conversion. Previous file versions are preserved." });
+        new import_obsidian15.Setting(modal.contentEl).addButton((b) => b.setButtonText("Cancel").onClick(() => modal.close())).addButton((b) => b.setButtonText(pending ? "Resume" : actual === "encrypt" ? "Encrypt Drive files" : "Decrypt Drive files").setWarning().onClick(() => {
+          resolve(true);
+          modal.close();
+        }));
+        modal.onClose = () => resolve(false);
+        modal.open();
+      });
+      if (!confirmed)
+        return;
+      const config = (_d = pending == null ? void 0 : pending.config) != null ? _d : retainedEncryptionConfig(root);
+      const passphrase = await requestVaultPassphrase(this.app, !config, actual);
+      const cipher = config ? await VaultCipher.unlock(config, passphrase) : await VaultCipher.create(passphrase);
+      check();
+      this.settings.conversionPending = true;
+      await this.saveData(this.settings);
+      marked = true;
+      const result = await convertDriveVault(this.client, rootId, actual, cipher, (done, total, file) => {
+        this.privacyProgress = total ? `${done} of ${total} files converted${file ? " \xB7 " + file : ""}` : "Checking Drive files\u2026";
+        this.syncEngine.updateStatus(actual === "encrypt" ? "Encrypting Drive vault" : "Decrypting Drive vault", { processed: done, totalFiles: total, detail: this.privacyProgress, currentFile: file || "" }, true);
+        this.refreshStatusViews();
+      }, check);
+      check();
+      await this.adoptPrivacyMode(result, actual === "encrypt" ? cipher : void 0);
+      this.syncEngine.updateStatus("Idle", { currentFile: "", detail: "", processed: 0, totalFiles: 0, failed: 0, errors: [] }, true);
+      marked = false;
+      new import_obsidian15.Notice(actual === "encrypt" ? "Drive vault locked. Current Drive files are encrypted." : "Drive vault unlocked. Current Drive files are readable in Google Drive.", 1e4);
+    } catch (error) {
+      if (marked) {
+        this.settings.conversionPending = true;
+        await this.saveData(this.settings);
+        (_e = this.syncEngine) == null ? void 0 : _e.updateStatus("Drive conversion paused", { detail: "Resume conversion or check Drive encryption in settings." }, true);
+      }
+      throw error;
+    } finally {
+      this.privacyBusy = false;
+      this.privacyProgress = "";
+      this.refreshStatusViews();
+      this.wakeSync();
+    }
   }
   async saveSettings() {
     var _a, _b, _c;
@@ -6788,8 +7156,8 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
   }
   async selectVault(folder, mode, encryptedNew = false) {
     var _a, _b, _c;
-    if (this.isSyncing)
-      throw new Error("Wait for the current sync to finish.");
+    if (this.privacyBusy || this.settings.conversionPending || this.isSyncing)
+      throw new Error("Wait for the current sync or conversion to finish.");
     if (this.settings.folderId && this.stateManager.pending.size)
       throw new Error("Resolve or sync all pending changes before changing vaults.");
     const selected = await this.client.getFile(folder.id);
@@ -6949,6 +7317,11 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     new import_obsidian15.Notice("Tether auto sync resumed.");
   }
   runSync(mode, options = {}) {
+    if (this.privacyBusy || this.settings.conversionPending) {
+      if (!options.silent)
+        new import_obsidian15.Notice("Resume Drive conversion or check encryption in Tether settings.");
+      return Promise.resolve(false);
+    }
     if (this.activeSync || this.isSyncing) {
       if (!options.silent)
         new import_obsidian15.Notice("Tether is already checking or syncing your changes.");
@@ -6962,8 +7335,12 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     return pass;
   }
   async openVersionHistory(path) {
+    if (this.privacyBusy || this.settings.conversionPending) {
+      new import_obsidian15.Notice("Finish Drive conversion before opening history.");
+      return;
+    }
     if (this.encryptionLocked()) {
-      new import_obsidian15.Notice("Unlock your encrypted vault in Tether settings first.");
+      new import_obsidian15.Notice("Enter your encrypted vault password in Tether settings first.");
       return;
     }
     if (this.disposed || !this.syncEngine || !await this.ensureValidSession(true)) {
@@ -7075,7 +7452,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     if (this.encryptionLocked()) {
       (_a = this.syncEngine) == null ? void 0 : _a.updateStatus("Vault locked", void 0, true);
       if (!options.silent)
-        new import_obsidian15.Notice("Unlock your encrypted vault in Tether settings.");
+        new import_obsidian15.Notice("Enter your encrypted vault password in Tether settings.");
       return false;
     }
     if (this.isSyncing) {
@@ -7170,7 +7547,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     void this.backgroundSync();
   }
   backgroundSyncEnabled() {
-    return !this.disposed && !this.encryptionLocked() && !this.settings.syncPaused && !!this.settings.accessToken && !!this.settings.folderId && this.settings.syncInterval > 0;
+    return !this.disposed && !this.privacyBusy && !this.settings.conversionPending && !this.encryptionLocked() && !this.settings.syncPaused && !!this.settings.accessToken && !!this.settings.folderId && this.settings.syncInterval > 0;
   }
   scheduleLocalSync() {
     if (this.localSyncTimeoutId !== null)
@@ -7186,7 +7563,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
   scheduleStartupPullSync() {
     this.clearStartupPullTimeout();
     this.clearBackgroundSyncInterval();
-    if (this.encryptionLocked() || this.settings.syncPaused || !this.settings.accessToken || !this.settings.folderId)
+    if (this.privacyBusy || this.settings.conversionPending || this.encryptionLocked() || this.settings.syncPaused || !this.settings.accessToken || !this.settings.folderId)
       return;
     this.startupPullTimeoutId = window.setTimeout(async () => {
       this.startupPullTimeoutId = null;
@@ -7386,7 +7763,10 @@ var GoogleDriveSyncSettingTab = class extends import_obsidian15.PluginSettingTab
       failed: !this.plugin.isSyncing && ((_a = this.plugin.syncEngine) == null ? void 0 : _a.stats.status) === "Failed",
       driveId: linked ? root == null ? void 0 : root.driveId : void 0,
       encrypted: !!settings.encryption,
-      locked: this.plugin.encryptionLocked()
+      locked: this.plugin.encryptionLocked(),
+      converting: this.plugin.privacyBusy,
+      conversionPending: !!settings.conversionPending,
+      conversionProgress: this.plugin.privacyProgress
     };
     const signature = JSON.stringify(state);
     if (signature === this.vaultSignature)
@@ -7403,20 +7783,57 @@ var GoogleDriveSyncSettingTab = class extends import_obsidian15.PluginSettingTab
       }, mode).open();
     };
     renderVaultSettings(section, state, choose, (id) => window.open("https://drive.google.com/open?id=" + encodeURIComponent(id)));
-    if (state.encrypted || state.locked) {
-      new import_obsidian15.Setting(section).setName(state.locked ? "Encrypted vault locked" : "Content encryption enabled").setDesc(state.locked ? "Unlock once per Obsidian session to sync. Local notes remain readable." : "Drive only receives encrypted contents. File and folder names remain visible.").addButton((button) => button.setButtonText(state.locked ? "Unlock" : "Lock sync").onClick(async () => {
+    if (state.linked) {
+      if (state.converting || state.conversionPending) {
+        const row = new import_obsidian15.Setting(section).setName(state.converting ? "Converting Drive vault" : "Drive conversion paused").setDesc(state.conversionProgress || "Sync is paused until Drive conversion finishes.");
+        if (!state.converting)
+          row.addButton((button) => button.setButtonText("Resume conversion").onClick(async () => {
+            try {
+              await this.plugin.changeDriveEncryption(state.encrypted ? "decrypt" : "encrypt");
+            } catch (error) {
+              new import_obsidian15.Notice(error instanceof Error ? error.message : String(error), 1e4);
+            }
+            this.display();
+          }));
+      } else {
+        new import_obsidian15.Setting(section).setName(state.encrypted ? "Drive vault locked" : "Drive vault unlocked").setDesc(state.encrypted ? "Current Drive files are encrypted. Unlocking rewrites them as readable files on Google Drive." : "Current files in Google Drive are readable. Locking encrypts all existing Drive file contents.").addButton((button) => button.setButtonText(state.encrypted ? "Unlock vault" : "Lock vault").onClick(async () => {
+          try {
+            await this.plugin.changeDriveEncryption(state.encrypted ? "decrypt" : "encrypt");
+          } catch (error) {
+            new import_obsidian15.Notice(error instanceof Error ? error.message : String(error), 1e4);
+          }
+          this.display();
+        }));
+        if (state.locked)
+          new import_obsidian15.Setting(section).setName("Encrypted sync").setDesc("Enter your password to sync on this device without decrypting the Drive vault.").addButton((button) => button.setButtonText("Enter password").onClick(async () => {
+            try {
+              await this.plugin.unlockVault();
+              this.display();
+            } catch (error) {
+              new import_obsidian15.Notice(error instanceof Error ? error.message : String(error));
+            }
+          }));
+      }
+      if (!state.converting)
+        new import_obsidian15.Setting(section).setName("Encryption status").setDesc("Check the current state if encryption was changed on another device.").addButton((button) => button.setButtonText("Check Drive").onClick(async () => {
+          try {
+            await this.plugin.checkDriveEncryption();
+            this.display();
+          } catch (error) {
+            new import_obsidian15.Notice(error instanceof Error ? error.message : String(error));
+          }
+        }));
+    } else if (state.encrypted || state.locked) {
+      new import_obsidian15.Setting(section).setName("Encrypted sync needs password").setDesc("Enter the password to finish connecting your vault.").addButton((button) => button.setButtonText("Enter password").onClick(async () => {
         try {
-          if (state.locked)
-            await this.plugin.unlockVault();
-          else
-            this.plugin.lockVault();
+          await this.plugin.unlockVault();
           this.display();
         } catch (error) {
           new import_obsidian15.Notice(error instanceof Error ? error.message : String(error));
         }
       }));
     } else if (!state.selected) {
-      new import_obsidian15.Setting(section).setName("Start a new encrypted vault").setDesc("Optional. Encrypt file contents before uploading to a separate new Drive folder. Existing vaults will not be converted in place.").addButton((button) => button.setButtonText("Create encrypted vault").onClick(() => {
+      new import_obsidian15.Setting(section).setName("Start a new encrypted vault").setDesc("Optional. Start with encryption enabled. To encrypt an existing linked vault, choose Lock vault.").addButton((button) => button.setButtonText("Create encrypted vault").onClick(() => {
         void choose("new", true);
       }));
     }

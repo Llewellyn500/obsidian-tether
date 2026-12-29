@@ -8,6 +8,7 @@ import { TFile } from 'obsidian';
 import { FolderSuggestModal } from '../ui/folder-modal';
 import { renderVaultSettings } from '../ui/vault-settings';
 import { VersionHistoryModal } from '../ui/history-modal';
+import { addPassphraseVisibility } from '../ui/encryption-modal';
 
 class ElementStub {
  children: ElementStub[] = [];
@@ -587,14 +588,45 @@ test('history modal lists dates, requests explicit keep before preview, safely r
 });
 
 
-test('locked encrypted vault shows an unlock action, not an automatic-sync promise', async () => {
+test('encrypted sync asks for a password without decrypting Drive', async () => {
  let unlocks = 0;
  const plugin = { settings: {folderId: 'parent', accessToken: 'fake', folderName: 'Vault', syncInterval: 1}, stateManager: {pending: new Map(), get: () => ({remoteName: 'Encrypted vault'})}, syncEngine: {stats: {...stats, status: 'Vault locked'}}, encryptionLocked: () => true, unlockVault: () => {unlocks++;} };
  const ui = new SyncStatusView({} as any);
  const main = view(ui, plugin);
  await ui.onOpen();
- assert.match(main.allText, /Encrypted vault locked/);
+ assert.match(main.allText, /Encrypted sync needs password/);
  assert.doesNotMatch(main.allText, /Auto sync on/);
- await main.button('Unlock vault').callback!();
+ await main.button('Enter password').callback!();
  assert.equal(unlocks, 1);
+});
+
+test('password visibility toggles both creation fields and never changes their values', () => {
+ const parent = new ElementStub();
+ const passphrase = { type:'password', value:'test passphrase 123' };
+ const repeated = { ...passphrase };
+ const button = addPassphraseVisibility(parent as any, [passphrase, repeated] as any) as any as ElementStub;
+ assert.equal(button.text,'Show password');
+ button.fire('click');
+ assert.equal(button.text,'Hide password');
+ assert.equal(passphrase.type,'text');
+ assert.equal(repeated.type,'text');
+ button.fire('click');
+ assert.equal(button.text,'Show password');
+ assert.equal(passphrase.type,'password');
+ assert.equal(repeated.type,'password');
+ assert.equal(passphrase.value,'test passphrase 123');
+ assert.equal(repeated.value,passphrase.value);
+ const unlock = addPassphraseVisibility(new ElementStub() as any, [passphrase] as any) as any as ElementStub;
+ unlock.fire('click');
+ assert.equal(passphrase.type,'text');
+ unlock.fire('click');
+ assert.equal(passphrase.type,'password');
+});
+test('conversion progress is visible and disables normal sync', async () => {
+ const plugin = { privacyBusy: true, privacyProgress:'2 of 4 files converted', settings:{folderId:'parent',accessToken:'fake',folderName:'Vault',syncInterval:1,conversionPending:true},stateManager:{pending:new Map(),get:()=>({remoteName:'Vault'})},syncEngine:{stats:{...stats,status:'Encrypting Drive vault'}} };
+ const ui = new SyncStatusView({} as any); const main = view(ui,plugin); await ui.onOpen();
+ assert.match(main.allText,/Encrypting Drive vault/);
+ assert.match(main.allText,/2 of 4 files converted/);
+ assert.equal(main.walk().find(el => el.tag === 'button' && el.cls.includes('tether-manual-sync'))?.disabled,true);
+ assert.doesNotMatch(main.allText,/Auto sync on/);
 });
