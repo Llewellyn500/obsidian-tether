@@ -177,7 +177,12 @@ export class GoogleDriveClient {
 			if (property) throw new Error('Encrypted Drive file. Unlock its Tether vault before syncing.');
 			return file;
 		}
-		if (!property || file.mimeType !== ENCRYPTED_MIME) throw new Error('Unexpected unencrypted file in an encrypted vault. Move it outside the vault before syncing.');
+		// Drive can infer a blob's MIME type from its filename (e.g. text/markdown)
+		// even when the resumable request explicitly uses application/octet-stream.
+		// The authenticated header and exact wire length, not a MIME label, define
+		// encrypted content. Never accept native Google Docs or Drive shortcuts.
+		if (!property) throw new Error(`Unexpected unencrypted file in an encrypted vault: ${file.name}. Move it outside the vault before syncing.`);
+		if (!file.mimeType || file.mimeType.startsWith('application/vnd.google-apps.')) throw new Error(`Unsupported Drive item in an encrypted vault: ${file.name}. Only encrypted binary files can sync.`);
 		const header = await this.vaultCipher.readHeader(file.id, property);
 		if (!file.size || Number(file.size) !== header.wireSize) throw new Error('Encrypted file metadata does not match its content length.');
 		// Never expose the plaintext digest to Google. The core compares only

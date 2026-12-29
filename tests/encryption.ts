@@ -99,7 +99,9 @@ class Transport {
 				if (session.position < session.data.length) return { status: 308, headers: { range: 'bytes=0-' + (session.position - 1) } };
 				const revision = 'rev-' + this.events.length;
 				const result = this.set({ ...session.meta, modifiedTime: new Date(1_700_000_000_000 + this.events.length * 1000).toISOString(),
-					headRevisionId: revision, size: String(session.data.length), sha256Checksum: digest(session.data.buffer) });
+					headRevisionId: revision, size: String(session.data.length), sha256Checksum: digest(session.data.buffer),
+					// Real Drive infers text/markdown from .md, despite the requested octet-stream.
+					mimeType: session.meta.name.endsWith('.md') ? 'text/markdown' : session.meta.mimeType });
 				this.contents.set(result.id, session.data.buffer);
 				this.revisionData.set(revision, session.data.buffer);
 				this.revisions.set(result.id, [...(this.revisions.get(result.id) || []), revision]);
@@ -157,6 +159,7 @@ test('new encrypted vault restores on another device, uses encrypted revisions a
 	assert.equal(left.stats.status, 'Synced');
 	const root = left.stateManager.get(ROOT)!.driveId;
 	assert.equal(storage.files.get(root)!.properties?.tetherSync, '3');
+	assert.equal(storage.files.get(left.stateManager.get('Note.md')!.driveId)!.mimeType, 'text/markdown');
 	const note = left.stateManager.get('Note.md')!.driveId;
 	const originalRevision = storage.files.get(note)!.headRevisionId!;
 	assert.notEqual(digest(storage.contents.get(note)!), digest(bytes('secret top\nsecret bottom\n')));
@@ -213,4 +216,55 @@ test('encrypted restore never overwrites a readable local file with unauthentica
 	await assert.rejects(right.sync(), /authentication/);
 	assert.equal(await b.adapter.read('Note.md'), 'initial data');
 	assert.equal(await b.adapter.exists('Note.md.tether-part'), false);
+});
+
+test('encrypted blob accepts Drive-inferred MIME but not foreign plaintext, native items, damaged headers or incorrect lengths', async () => {
+	const cipher = await VaultCipher.create(passphrase);
+	const plain = bytes('test private content');
+	const { result, property } = await wire(cipher, 'file-1', plain);
+	const api = new GoogleDriveClient('test-token'); api.vaultCipher = cipher;
+	const raw: DriveFile = { id: 'file-1', name: 'Private.md', modifiedTime: '2026-01-01', mimeType: 'text/markdown',
+		size: String(result.byteLength), properties: { [ENCRYPTED_HEADER_PROPERTY]: property } };
+	for (const mimeType of ['application/octet-stream', 'text/markdown', 'image/png', 'application/pdf']) {
+		const decoded = await api.decodeVaultFile({ ...raw, mimeType });
+		assert.equal(decoded.size, String(plain.byteLength));
+		assert.equal(decoded.sha256Checksum, digest(plain));
+	}
+	await assert.rejects(api.decodeVaultFile({ ...raw, properties: {} }), /Unexpected unencrypted file.*Private.md/);
+	await assert.rejects(api.decodeVaultFile({ ...raw, mimeType: 'application/vnd.google-apps.document' }), /Unsupported Drive item/);
+	await assert.rejects(api.decodeVaultFile({ ...raw, mimeType: 'application/vnd.google-apps.shortcut' }), /Unsupported Drive item/);
+	await assert.rejects(api.decodeVaultFile({ ...raw, id: 'other-id' }), /authentication/);
+	await assert.rejects(api.decodeVaultFile({ ...raw, size: String(result.byteLength + 1) }), /content length/);
+	await assert.rejects(api.decodeVaultFile({ ...raw, properties: { [ENCRYPTED_HEADER_PROPERTY]: 'not-a-header' } }), /authentication/);
+});
+
+test('retry after legacy MIME rejection adopts the already committed encrypted file without duplicate or overwrite', async t => {
+	const cipher = await VaultCipher.create(passphrase), storage = new Transport();
+	const client = storage.client(cipher);
+	const a = await disposableVault(client, 'parent');
+	t.after(a.cleanup);
+	const realDecode = client.decodeVaultFile.bind(client);
+	// Emulate the original preview's incorrect check as a server-side upload completes.
+	client.decodeVaultFile = async file => {
+		if (file.mimeType === 'text/markdown') throw new Error('Unexpected unencrypted file in an encrypted vault.');
+		return realDecode(file);
+	};
+	const first = await a.restart(); first.encryption = cipher.config; first.createNewVault = true;
+	await a.adapter.write('Note.md', 'uninterrupted local data');
+	await first.sync().catch(() => {});
+	assert.equal(first.stats.status, 'Failed');
+	const committed = [...storage.files.values()].find(f => f.name === 'Note.md')!;
+	assert.ok(committed?.properties?.[ENCRYPTED_HEADER_PROPERTY]);
+	assert.equal(storage.revisions.get(committed.id)?.length, 1);
+	assert.equal(first.stateManager.get('Note.md')?.pendingCreate, true);
+	client.decodeVaultFile = realDecode;
+	const retry = await a.restart(); retry.encryption = cipher.config; retry.createNewVault = true;
+	await retry.sync();
+	assert.equal(retry.stats.status, 'Synced');
+	assert.equal(retry.stats.failed, 0);
+	assert.equal(retry.stateManager.get('Note.md')?.driveId, committed.id);
+	assert.equal(retry.stateManager.get('Note.md')?.pendingCreate, undefined);
+	assert.equal(storage.revisions.get(committed.id)?.length, 1);
+	assert.equal([...storage.files.values()].filter(f => f.name === 'Note.md').length, 1);
+	assert.equal(await a.adapter.read('Note.md'), 'uninterrupted local data');
 });
