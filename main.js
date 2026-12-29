@@ -5966,10 +5966,11 @@ function historyDiff(previous, current) {
   return groups;
 }
 var VersionHistoryModal = class extends import_obsidian9.Modal {
-  constructor(app, path, actions) {
+  constructor(app, path, actions, autoKeep = false) {
     super(app);
     this.path = path;
     this.actions = actions;
+    this.autoKeep = autoKeep;
     this.revisions = [];
     this.currentError = "";
     this.loaded = false;
@@ -6031,7 +6032,7 @@ var VersionHistoryModal = class extends import_obsidian9.Modal {
   }
   refresh() {
     return this.task(async () => {
-      var _a, _b;
+      var _a;
       this.selected = void 0;
       this.clearPreview();
       this.currentText = void 0;
@@ -6049,8 +6050,8 @@ var VersionHistoryModal = class extends import_obsidian9.Modal {
       this.selected = (_a = this.revisions.find((r) => this.isCurrent(r))) != null ? _a : this.revisions[0];
       if (this.isCurrent(this.selected))
         await this.loadCurrent();
-      else if ((_b = this.selected) == null ? void 0 : _b.keepForever)
-        await this.loadOlder(false);
+      else if (this.selected && canDownload(this.selected) && (this.selected.keepForever || this.autoKeep))
+        await this.loadOlder(!this.selected.keepForever);
     });
   }
   async readPage(snapshot, token) {
@@ -6085,8 +6086,8 @@ var VersionHistoryModal = class extends import_obsidian9.Modal {
         return;
       }
       void this.task(() => this.loadCurrent());
-    } else if (revision.keepForever && canDownload(revision))
-      void this.task(() => this.loadOlder(false));
+    } else if ((revision.keepForever || this.autoKeep) && canDownload(revision))
+      void this.task(() => this.loadOlder(!revision.keepForever));
     else
       this.render();
   }
@@ -6131,6 +6132,16 @@ var VersionHistoryModal = class extends import_obsidian9.Modal {
   }
   openVersion(keep) {
     return this.task(() => this.loadOlder(keep));
+  }
+  changeAutoKeep(enabled, preview = false) {
+    return this.task(async () => {
+      if (!this.actions.setAutoKeep)
+        throw new Error("Automatic previews are unavailable.");
+      await this.actions.setAutoKeep(enabled);
+      this.autoKeep = enabled;
+      if (!this.closed && preview)
+        await this.loadOlder(true);
+    });
   }
   restore(asCopy) {
     return this.task(async () => {
@@ -6222,7 +6233,9 @@ var VersionHistoryModal = class extends import_obsidian9.Modal {
     list.scrollTop = previousScroll;
     if (this.nextToken && this.snapshot)
       this.button(sidebar, "Load more versions", () => this.task(() => this.readPage(this.snapshot, this.nextToken)));
-    sidebar.createEl("p", { cls: "tether-history-retention", text: "Unkept Drive versions may expire. Keeping older versions counts toward storage." });
+    if (this.autoKeep && this.actions.setAutoKeep)
+      this.button(sidebar, "Turn off auto previews", () => this.changeAutoKeep(false));
+    sidebar.createEl("p", { cls: "tether-history-retention", text: this.autoKeep ? "Viewed versions are kept in Drive. Preview contents stay in memory only." : "Unkept Drive versions may expire. Keeping older versions counts toward storage." });
     const main = layout.createDiv({ cls: "tether-history-main" });
     const toolbar = main.createDiv({ cls: "tether-history-toolbar" });
     const name = toolbar.createDiv({ cls: "tether-history-name" });
@@ -6260,15 +6273,15 @@ var VersionHistoryModal = class extends import_obsidian9.Modal {
     if (!this.snapshot || !revision)
       return;
     if (this.confirmation) {
-      const asCopy = this.confirmation === "copy", keep = this.confirmation === "keep";
+      const asCopy = this.confirmation === "copy";
       const box = panel.createDiv({ cls: "tether-history-confirm" });
-      box.createEl("p", { text: keep ? "Drive requires this revision to be kept permanently before it can be downloaded. It counts toward storage and cannot be unpinned; it can only be deleted manually." : asCopy ? "Create a separate file with the older content. The current file will not be replaced." : "Replace this note with the older content? The current Drive revision will first be kept permanently. If either copy changed during review, Tether will stop instead of overwriting it." });
+      box.createEl("p", { text: asCopy ? "Create a separate file with the older content. The current file will not be replaced." : "Replace this note with the older content? The current Drive revision will first be kept permanently. If either copy changed during review, Tether will stop instead of overwriting it." });
       const confirm = box.createDiv({ cls: "tether-history-actions" });
       this.button(confirm, "Cancel", () => {
         this.confirmation = void 0;
         this.render();
       });
-      this.button(confirm, keep ? "Keep and preview" : asCopy ? "Save copy" : "Restore version", () => keep ? this.openVersion(true) : this.restore(asCopy), true);
+      this.button(confirm, asCopy ? "Save copy" : "Restore version", () => this.restore(asCopy), true);
     }
     if (!canDownload(revision)) {
       panel.createEl("p", { text: "In-app version downloads are limited to 8 MiB to keep your device responsive. Use Manage versions in Google Drive to inspect retention." });
@@ -6281,8 +6294,18 @@ var VersionHistoryModal = class extends import_obsidian9.Modal {
         panel.createEl("p", { text: this.currentError || "Current version preview is unavailable." });
         this.button(panel, "Retry preview", () => this.task(() => this.loadCurrent()));
       } else {
-        panel.createEl("p", { text: revision.keepForever ? "Open the saved Drive version to view its content." : "To view this older version, first keep it in Drive. This only happens when you confirm." });
-        this.button(panel, revision.keepForever ? "Preview" : "Keep to preview", () => revision.keepForever ? this.openVersion(false) : (this.confirmation = "keep", this.render()), true);
+        if (revision.keepForever || this.autoKeep) {
+          panel.createEl("p", { text: "Open this Drive version to view its content." });
+          this.button(panel, "Retry preview", () => this.openVersion(!revision.keepForever), true);
+        } else {
+          const offer = panel.createDiv({ cls: "tether-history-confirm" });
+          offer.createEl("strong", { text: "Open older versions automatically?" });
+          offer.createEl("p", { text: "Drive requires an older version to be kept permanently before it can be opened. Kept versions use Drive storage, are limited to 200 per file and cannot be unpinned. Tether never creates a local preview file. Close or change the selected version to discard the preview." });
+          const choices = offer.createDiv({ cls: "tether-history-actions" });
+          if (this.actions.setAutoKeep)
+            this.button(choices, "Always open on selection", () => this.changeAutoKeep(true, true), true);
+          this.button(choices, "Preview once", () => this.openVersion(true));
+        }
       }
       return;
     }
@@ -6600,6 +6623,100 @@ function requestVaultPassphrase(app, creating, conversion) {
     field.focus();
   });
 }
+var StartupVaultGate = class extends import_obsidian12.Modal {
+  constructor(app, verify) {
+    super(app);
+    this.verify = verify;
+    this.released = false;
+    this.checking = false;
+    this.originalInert = false;
+  }
+  onOpen() {
+    var _a, _b, _c;
+    this.contentEl.empty();
+    (_a = this.containerEl) == null ? void 0 : _a.addClass("tether-startup-gate-container");
+    (_b = this.modalEl) == null ? void 0 : _b.addClass("tether-startup-gate");
+    this.contentEl.addClass("tether-encryption-modal");
+    const workspace = (_c = this.app.workspace) == null ? void 0 : _c.containerEl;
+    if (workspace && !workspace.contains(this.containerEl)) {
+      this.workspace = workspace;
+      this.originalInert = workspace.inert;
+      workspace.inert = true;
+    }
+    this.shouldRestoreSelection = false;
+    this.contentEl.createEl("h2", { text: "Unlock vault on this device" });
+    this.contentEl.createEl("p", { text: "Enter your vault password to continue using Obsidian. Your files in Drive will stay encrypted." });
+    const field = this.contentEl.createEl("input", { attr: { type: "password", placeholder: "Passphrase", "aria-label": "Vault passphrase", autocomplete: "current-password", spellcheck: "false", autocapitalize: "none", autocorrect: "off" } });
+    addPassphraseVisibility(this.contentEl, [field]);
+    const status = this.contentEl.createEl("p", { cls: "tether-startup-message", attr: { role: "status", "aria-live": "polite" } });
+    const button = this.contentEl.createEl("button", { cls: "mod-cta tether-startup-submit", text: "Unlock" });
+    this.contentEl.createEl("p", { cls: "tether-history-muted", text: "This prompt protects access within Obsidian. Local notes are still readable on disk. You can close Obsidian without unlocking." });
+    const submit = async () => {
+      if (this.released || this.checking)
+        return;
+      if (!field.value) {
+        status.setText("Enter your password.");
+        field.focus();
+        return;
+      }
+      this.checking = true;
+      button.disabled = true;
+      field.disabled = true;
+      status.setText("Checking password...");
+      const password = field.value;
+      field.value = "";
+      try {
+        await this.verify(password);
+        if (!this.released)
+          this.release();
+      } catch (error) {
+        if (this.released)
+          return;
+        status.setText(error instanceof Error ? error.message : "Unable to unlock vault.");
+        field.disabled = false;
+        button.disabled = false;
+        field.focus();
+      } finally {
+        this.checking = false;
+      }
+    };
+    button.addEventListener("click", () => {
+      void submit();
+    });
+    field.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        void submit();
+      }
+    });
+    field.focus();
+  }
+  close() {
+    if (this.released)
+      super.close();
+  }
+  release() {
+    if (this.released)
+      return;
+    this.released = true;
+    this.restoreWorkspace();
+    this.close();
+  }
+  restoreWorkspace() {
+    if (this.workspace)
+      this.workspace.inert = this.originalInert;
+    this.workspace = void 0;
+  }
+  onClose() {
+    this.restoreWorkspace();
+    this.contentEl.empty();
+    if (!this.released)
+      window.setTimeout(() => {
+        if (!this.released)
+          this.open();
+      }, 0);
+  }
+};
 
 // sync/conversion.ts
 var CONVERSION_PROTOCOL = "4";
@@ -7063,6 +7180,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
       }
       await this.finalizeLogin(response);
     });
+    this.openStartupGate();
     if (shouldScheduleStartupPull) {
       this.scheduleStartupPullSync();
     } else {
@@ -7098,11 +7216,13 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     (_c = (_b = leaf.view).updateStats) == null ? void 0 : _c.call(_b, ((_a = this.syncEngine) == null ? void 0 : _a.stats) || {});
   }
   async onunload() {
-    var _a;
+    var _a, _b;
     this.disposed = true;
+    (_a = this.startupGate) == null ? void 0 : _a.release();
+    this.startupGate = void 0;
     this.clearAutomaticSyncTimers();
     if (this.isSyncing)
-      (_a = this.syncEngine) == null ? void 0 : _a.requestStop();
+      (_b = this.syncEngine) == null ? void 0 : _b.requestStop();
     await this.stateManager.save();
     console.log("Google Drive Sync plugin unloaded");
   }
@@ -7158,7 +7278,36 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     var _a, _b;
     return (!!this.settings.encryption || ((_b = (_a = this.stateManager) == null ? void 0 : _a.get(ROOT)) == null ? void 0 : _b.protocol) === ENCRYPTED_PROTOCOL) && !this.vaultCipher;
   }
+  openStartupGate() {
+    const config = this.settings.encryption;
+    if (!this.settings.folderId || !config || this.vaultCipher || this.startupGate || this.disposed)
+      return;
+    const gate = new StartupVaultGate(this.app, async (password) => {
+      var _a;
+      const key = await VaultCipher.unlock(config, password);
+      if (this.disposed || this.settings.encryption !== config || this.startupGate !== gate)
+        throw new Error("Vault settings changed. Reopen the vault.");
+      this.vaultCipher = key;
+      this.initializeClient();
+      this.setupSyncEngine();
+      if (!this.settings.conversionPending)
+        (_a = this.syncEngine) == null ? void 0 : _a.updateStatus("Idle", void 0, true);
+      this.refreshStatusViews();
+      this.startupGate = void 0;
+      this.wakeSync();
+    });
+    this.startupGate = gate;
+    try {
+      gate.open();
+    } catch (error) {
+      gate.release();
+      this.startupGate = void 0;
+      new import_obsidian15.Notice("Startup password prompt could not open. Enter the vault password in Tether settings before syncing.");
+    }
+  }
   async unlockVault() {
+    if (this.startupGate)
+      return;
     if (this.privacyBusy || this.settings.conversionPending || this.isSyncing || this.activeSync)
       throw new Error("Wait for the current sync or conversion to finish.");
     const config = this.settings.encryption;
@@ -7305,6 +7454,8 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     const old = await this.loadData();
     const folderChanged = !!this.settings.folderId && (this.settings.folderId !== (old == null ? void 0 : old.folderId) || this.settings.vaultRootId !== ((old == null ? void 0 : old.vaultRootId) || "") || this.settings.vaultMode !== ((old == null ? void 0 : old.vaultMode) || "legacy") || JSON.stringify(this.settings.encryption) !== JSON.stringify(old == null ? void 0 : old.encryption));
     if (folderChanged) {
+      if (this.settings.folderId !== (old == null ? void 0 : old.folderId) || this.settings.vaultRootId !== ((old == null ? void 0 : old.vaultRootId) || ""))
+        this.settings.historyAutoKeep = false;
       this.settings.initialPullComplete = false;
     }
     if (folderChanged) {
@@ -7541,6 +7692,17 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
         check();
         return engine.historyCurrent(snapshot);
       },
+      setAutoKeep: async (enabled) => {
+        check();
+        const previous = this.settings.historyAutoKeep;
+        this.settings.historyAutoKeep = enabled;
+        try {
+          await this.saveData(this.settings);
+        } catch (error) {
+          this.settings.historyAutoKeep = previous;
+          throw error;
+        }
+      },
       open: async (snapshot, revision, keep) => {
         check();
         return engine.openHistoryVersion(snapshot, revision, keep);
@@ -7549,7 +7711,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
         check();
         return this.applyHistoryVersion(snapshot, revision, asCopy, check);
       }
-    }).open();
+    }, !!this.settings.historyAutoKeep).open();
   }
   async applyHistoryVersion(snapshot, revision, asCopy, check) {
     while (this.activeSync)

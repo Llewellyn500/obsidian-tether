@@ -43,3 +43,80 @@ export function requestVaultPassphrase(app: App, creating: boolean, conversion?:
 		field.focus();
 	});
 }
+
+/**
+ * A startup UI gate, not local disk encryption. Ordinary Obsidian input is
+ * blocked while this modal is open; the key is verified before it can close.
+ */
+export class StartupVaultGate extends Modal {
+	private released = false;
+	private checking = false;
+	private workspace?: HTMLElement;
+	private originalInert = false;
+
+	constructor(app: App, private verify: (password: string) => Promise<void>) { super(app); }
+
+	onOpen() {
+		this.contentEl.empty();
+		this.containerEl?.addClass('tether-startup-gate-container');
+		this.modalEl?.addClass('tether-startup-gate');
+		this.contentEl.addClass('tether-encryption-modal');
+		const workspace = this.app.workspace?.containerEl;
+		// The modal must remain interactive. Do not inert an ancestor of it.
+		if (workspace && !workspace.contains(this.containerEl)) {
+			this.workspace = workspace;
+			this.originalInert = workspace.inert;
+			workspace.inert = true;
+		}
+		this.shouldRestoreSelection = false;
+		this.contentEl.createEl('h2', { text: 'Unlock vault on this device' });
+		this.contentEl.createEl('p', { text: 'Enter your vault password to continue using Obsidian. Your files in Drive will stay encrypted.' });
+		const field = this.contentEl.createEl('input', { attr: { type: 'password', placeholder: 'Passphrase', 'aria-label': 'Vault passphrase', autocomplete: 'current-password', spellcheck: 'false', autocapitalize: 'none', autocorrect: 'off' } });
+		addPassphraseVisibility(this.contentEl, [field]);
+		const status = this.contentEl.createEl('p', { cls: 'tether-startup-message', attr: { role: 'status', 'aria-live': 'polite' } });
+		const button = this.contentEl.createEl('button', { cls: 'mod-cta tether-startup-submit', text: 'Unlock' });
+		this.contentEl.createEl('p', { cls: 'tether-history-muted', text: 'This prompt protects access within Obsidian. Local notes are still readable on disk. You can close Obsidian without unlocking.' });
+		const submit = async () => {
+			if (this.released || this.checking) return;
+			if (!field.value) { status.setText('Enter your password.'); field.focus(); return; }
+			this.checking = true; button.disabled = true; field.disabled = true;
+			status.setText('Checking password...');
+			const password = field.value;
+			field.value = '';
+			try {
+				await this.verify(password);
+				if (!this.released) this.release();
+			} catch (error) {
+				if (this.released) return;
+				status.setText(error instanceof Error ? error.message : 'Unable to unlock vault.');
+				field.disabled = false; button.disabled = false; field.focus();
+			} finally { this.checking = false; }
+		};
+		button.addEventListener('click', () => { void submit(); });
+		field.addEventListener('keydown', event => {
+			if (event.key === 'Enter') { event.preventDefault(); void submit(); }
+		});
+		field.focus();
+	}
+
+	// Covers the standard Escape, backdrop, close button and mobile dismissal.
+	// Plugin unload intentionally releases it; do not trap a closed vault.
+	close() { if (this.released) super.close(); }
+	release() {
+		if (this.released) return;
+		this.released = true;
+		this.restoreWorkspace();
+		this.close();
+	}
+	private restoreWorkspace() {
+		if (this.workspace) this.workspace.inert = this.originalInert;
+		this.workspace = undefined;
+	}
+	onClose() {
+		this.restoreWorkspace();
+		this.contentEl.empty();
+		// Some platform-specific dismissal paths may bypass close().
+		// Reopen unless the password was accepted or the plugin unloaded.
+		if (!this.released) window.setTimeout(() => { if (!this.released) this.open(); }, 0);
+	}
+}

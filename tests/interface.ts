@@ -8,7 +8,7 @@ import { TFile } from 'obsidian';
 import { FolderSuggestModal } from '../ui/folder-modal';
 import { renderVaultSettings } from '../ui/vault-settings';
 import { VersionHistoryModal, historyDiff } from '../ui/history-modal';
-import { addPassphraseVisibility } from '../ui/encryption-modal';
+import { addPassphraseVisibility, StartupVaultGate } from '../ui/encryption-modal';
 
 class ElementStub {
  children: ElementStub[] = [];
@@ -20,6 +20,7 @@ class ElementStub {
  hidden = false;
  private listeners = new Map<string, () => void>();
  open = false;
+ focus() {}
  callback?: () => any;
  constructor(public tag = 'div', options: any = {}) { this.text = options.text || ''; this.cls = options.cls || ''; }
  createEl(tag: string, options: any = {}) { const el = new ElementStub(tag, options); this.children.push(el); return el; }
@@ -571,10 +572,9 @@ test('history modal lists dates, requests explicit keep before preview, safely r
  assert.match(rows[0].allText, /Current version/);
  assert.equal(content.walk().find(el => el.tag === 'pre')?.text, 'current text');
  rows[1].fire('click');
- content.button('Keep to preview').fire('click');
  assert.match(content.allText, /kept permanently/);
  assert.deepEqual(requests, []);
- content.button('Keep and preview').fire('click');
+ content.button('Preview once').fire('click');
  await wait();
  assert.deepEqual(requests, [['open', 'old', true]]);
  assert.equal(content.walk().find(el => el.tag === 'pre')?.text, '<script>alert(1)</script> historical text');
@@ -669,4 +669,57 @@ test('history shows verified current head even when Drive lists only older versi
  assert.equal(content.walk().find(el=>el.tag==='pre')?.text,'old');
  assert.equal(content.walk().filter(el=>el.cls.startsWith('tether-history-row')).length,2);
  history.onClose();
+});
+test('history asks once before automatic retention and opens subsequent revisions by selection', async () => {
+ const snapshot={path:'Note.md',rootId:'vault',file:{id:'file',headRevisionId:'head',size:'3',modifiedTime:'2026-01-03'}};
+ const old=[{id:'a',modifiedTime:'2026-01-02',size:'3'},{id:'b',modifiedTime:'2026-01-01',size:'3'}];
+ const calls:any[]=[];
+ let saved=false;
+ const history=new VersionHistoryModal({} as any,'Note.md',{
+  snapshot:async()=>snapshot as any,
+  page:async()=>({revisions:old}),
+  current:async()=>new TextEncoder().encode('new').buffer,
+  setAutoKeep:async enabled=>{saved=enabled;calls.push(['consent',enabled]);},
+  open:async(_,version,keep)=>{calls.push(['open',version.id,keep]);return new TextEncoder().encode(version.id).buffer;},
+  restore:async()=>{throw new Error('unexpected restore');}
+ },false);
+ const content=new ElementStub(); (history as any).contentEl=content;
+ const wait=()=>new Promise(resolve=>setTimeout(resolve,0));
+ history.onOpen(); await wait();
+ let rows=content.walk().filter(el=>el.cls.startsWith('tether-history-row'));
+ rows[1].fire('click');
+ assert.deepEqual(calls,[]);
+ content.button('Always open on selection').fire('click'); await wait();
+ assert.equal(saved,true); assert.deepEqual(calls,[['consent',true],['open','a',true]]);
+ assert.equal(content.walk().find(el=>el.tag==='pre')?.text,'a');
+ rows=content.walk().filter(el=>el.cls.startsWith('tether-history-row')); rows[2].fire('click'); await wait();
+ assert.deepEqual(calls,[['consent',true],['open','a',true],['open','b',true]]);
+ assert.equal(content.walk().find(el=>el.tag==='pre')?.text,'b');
+ content.button('Turn off auto previews').fire('click'); await wait(); assert.equal(saved,false);
+ history.onClose();
+ assert.equal((history as any).preview,undefined);
+ assert.equal((history as any).currentText,undefined);
+});
+
+test('startup gate cannot dismiss before correct password, retries mistakes, and restores workspace input', async () => {
+ const workspace={inert:false,contains:()=>false};
+ const attempts:string[]=[];
+ const gate=new StartupVaultGate({workspace:{containerEl:workspace}} as any,async password=>{
+  attempts.push(password); if(password!=='correct') throw new Error('Incorrect password.');
+ });
+ const content=new ElementStub();
+ Object.assign(gate,{contentEl:content,modalEl:new ElementStub(),containerEl:new ElementStub()});
+ gate.onOpen();
+ assert.equal(workspace.inert,true);
+ gate.close();
+ assert.equal(workspace.inert,true);
+ const field=content.walk().find(el=>el.tag==='input')!;
+ const wait=()=>new Promise(resolve=>setTimeout(resolve,0));
+ field.value='wrong'; content.button('Unlock').fire('click'); await wait();
+ assert.match(content.allText,/Incorrect password/);
+ assert.equal(workspace.inert,true);
+ assert.equal(field.value,'');
+ field.value='correct'; content.button('Unlock').fire('click'); await wait();
+ assert.deepEqual(attempts,['wrong','correct']);
+ assert.equal(workspace.inert,false);
 });

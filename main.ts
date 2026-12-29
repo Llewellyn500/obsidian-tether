@@ -9,7 +9,7 @@ import { showSelectableText } from './ui/selectable-text';
 import { FolderSuggestModal } from './ui/folder-modal';
 import { SetupGuideModal } from './ui/setup-guide';
 import { VaultCipher, encryptionConfig, ENCRYPTED_PROTOCOL, sameEncryption, type EncryptionConfig } from './sync/encryption';
-import { requestVaultPassphrase } from './ui/encryption-modal';
+import { requestVaultPassphrase, StartupVaultGate } from './ui/encryption-modal';
 import { conversionPlan, convertDriveVault, retainedEncryptionConfig, type ConversionDirection } from './sync/conversion';
 import { renderVaultSettings } from './ui/vault-settings';
 import { OAuthManager, OAuthTokenResponse } from './auth/oauth';
@@ -44,6 +44,7 @@ interface GoogleDriveSyncSettings {
 	vaultMode: 'legacy' | 'new' | 'existing';
 	encryption?: EncryptionConfig;
 	conversionPending?: boolean;
+	historyAutoKeep?: boolean;
 	syncInterval: number;
 	pollPolicyVersion: number;
 	syncOnStartup: boolean;
@@ -93,6 +94,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 	private disposed = false;
 	private settingTab?: GoogleDriveSyncSettingTab;
 	private vaultCipher?: VaultCipher;
+	private startupGate?: StartupVaultGate;
 	privacyBusy = false;
 	privacyProgress = '';
 	private loginBusy = false;
@@ -213,6 +215,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			await this.finalizeLogin(response);
 		});
 
+		this.openStartupGate();
 		if (shouldScheduleStartupPull) {
 			this.scheduleStartupPullSync();
 		} else {
@@ -253,6 +256,8 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 
 	async onunload() {
 		this.disposed = true;
+		this.startupGate?.release();
+		this.startupGate = undefined;
 		this.clearAutomaticSyncTimers();
 		if (this.isSyncing) this.syncEngine?.requestStop();
 		await this.stateManager.save();
@@ -320,7 +325,30 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		return (!!this.settings.encryption || this.stateManager?.get(ROOT)?.protocol === ENCRYPTED_PROTOCOL) && !this.vaultCipher;
 	}
 
+	private openStartupGate() {
+		const config = this.settings.encryption;
+		if (!this.settings.folderId || !config || this.vaultCipher || this.startupGate || this.disposed) return;
+		const gate = new StartupVaultGate(this.app, async password => {
+			const key = await VaultCipher.unlock(config, password);
+			if (this.disposed || this.settings.encryption !== config || this.startupGate !== gate) throw new Error('Vault settings changed. Reopen the vault.');
+			this.vaultCipher = key;
+			this.initializeClient();
+			this.setupSyncEngine();
+			if (!this.settings.conversionPending) this.syncEngine?.updateStatus('Idle', undefined, true);
+			this.refreshStatusViews();
+			this.startupGate = undefined;
+			this.wakeSync();
+		});
+		this.startupGate = gate;
+		try { gate.open(); } catch (error) {
+			gate.release();
+			this.startupGate = undefined;
+			new Notice('Startup password prompt could not open. Enter the vault password in Tether settings before syncing.');
+		}
+	}
+
 	async unlockVault() {
+		if (this.startupGate) return;
 		if (this.privacyBusy || this.settings.conversionPending || this.isSyncing || this.activeSync) throw new Error('Wait for the current sync or conversion to finish.');
 		const config = this.settings.encryption;
 		if (!config) throw new Error('Encryption settings are missing. Reconnect this encrypted vault on a fresh local vault.');
@@ -458,6 +486,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			this.settings.vaultRootId !== (old?.vaultRootId || '') || this.settings.vaultMode !== (old?.vaultMode || 'legacy') ||
 			JSON.stringify(this.settings.encryption) !== JSON.stringify(old?.encryption));
 		if (folderChanged) {
+			if (this.settings.folderId !== old?.folderId || this.settings.vaultRootId !== (old?.vaultRootId || '')) this.settings.historyAutoKeep = false;
 			this.settings.initialPullComplete = false;
 		}
 		if (folderChanged) {
@@ -691,9 +720,15 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			snapshot: async () => { check(); return engine.historySnapshot(path); },
 			page: async (snapshot, token) => { check(); return engine.historyPage(snapshot, token); },
 			current: async snapshot => { check(); return engine.historyCurrent(snapshot); },
+			setAutoKeep: async enabled => {
+				check();
+				const previous = this.settings.historyAutoKeep;
+				this.settings.historyAutoKeep = enabled;
+				try { await this.saveData(this.settings); } catch (error) { this.settings.historyAutoKeep = previous; throw error; }
+			},
 			open: async (snapshot, revision, keep) => { check(); return engine.openHistoryVersion(snapshot, revision, keep); },
 			restore: async (snapshot, revision, asCopy) => { check(); return this.applyHistoryVersion(snapshot, revision, asCopy, check); }
-		}).open();
+		}, !!this.settings.historyAutoKeep).open();
 	}
 
 	private async applyHistoryVersion(snapshot: HistorySnapshot, revision: DriveRevision, asCopy: boolean, check: () => void) {

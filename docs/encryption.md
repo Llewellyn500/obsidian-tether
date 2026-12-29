@@ -8,7 +8,7 @@ Tether can encrypt file contents on your device before uploading them to Google 
 2. Under Tether → Your vault, choose **Start a new encrypted vault**. Select a parent folder that does not already contain a vault with this name.
 3. Enter a strong, unique passphrase twice. Store it safely in a password manager. It cannot be recovered by Tether or Google.
 4. On another device, install the compatible Tether build, create/open an empty local vault, sign in, choose **Use an existing vault**, select that exact Drive folder, and enter the same passphrase.
-5. After restarting Obsidian, select **Enter password** to resume encrypted sync without changing the encryption mode in Drive. The passphrase is not stored in plugin settings or synced.
+5. After restarting Obsidian with a connected encrypted vault, Tether prompts for the password before ordinary interaction with the vault. Incorrect passwords leave the prompt open. This verifies the key on-device and resumes encrypted sync, without changing the encryption mode in Drive. The passphrase is not stored in plugin settings or synced. This app-level prompt is not disk encryption; local files remain readable outside Obsidian, and disabling Tether can bypass the UI gate.
 
 ### Lock or unlock an existing vault
 
