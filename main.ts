@@ -690,6 +690,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		new VersionHistoryModal(this.app, path, {
 			snapshot: async () => { check(); return engine.historySnapshot(path); },
 			page: async (snapshot, token) => { check(); return engine.historyPage(snapshot, token); },
+			current: async snapshot => { check(); return engine.historyCurrent(snapshot); },
 			open: async (snapshot, revision, keep) => { check(); return engine.openHistoryVersion(snapshot, revision, keep); },
 			restore: async (snapshot, revision, asCopy) => { check(); return this.applyHistoryVersion(snapshot, revision, asCopy, check); }
 		}).open();

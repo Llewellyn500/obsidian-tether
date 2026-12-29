@@ -7,7 +7,7 @@ import { ConflictFileView, openConflictFile, VIEW_TYPE_CONFLICT_FILE } from '../
 import { TFile } from 'obsidian';
 import { FolderSuggestModal } from '../ui/folder-modal';
 import { renderVaultSettings } from '../ui/vault-settings';
-import { VersionHistoryModal } from '../ui/history-modal';
+import { VersionHistoryModal, historyDiff } from '../ui/history-modal';
 import { addPassphraseVisibility } from '../ui/encryption-modal';
 
 class ElementStub {
@@ -551,11 +551,12 @@ test('a blocked choice retains its conflict and a persistent retry instruction',
 
 test('history modal lists dates, requests explicit keep before preview, safely renders text and confirms restore separately', async () => {
  const old = { id: 'old', modifiedTime: '2026-01-01', size: '40', md5Checksum: 'fake' };
- const snapshot = { path: 'Note.md', rootId: 'vault', localHash: 'hash', file: { id: 'file', headRevisionId: 'current' } };
+ const snapshot = { path: 'Note.md', rootId: 'vault', localHash: 'hash', file: { id: 'file', headRevisionId: 'current', size: '40', modifiedTime: '2026-01-02' } };
  const requests: any[] = [];
  const history = new VersionHistoryModal({} as any, 'Note.md', {
   snapshot: async () => snapshot as any,
   page: async () => ({ revisions: [old, { ...old, id: 'current', modifiedTime: '2026-01-02' }] }),
+  current: async () => new TextEncoder().encode('current text').buffer,
   open: async (_, revision, keep) => { requests.push(['open', revision.id, keep]); return new TextEncoder().encode('<script>alert(1)</script> historical text').buffer; },
   restore: async (_, revision, asCopy) => { requests.push(['restore', revision.id, asCopy]); return 'Note.md'; }
  });
@@ -564,10 +565,11 @@ test('history modal lists dates, requests explicit keep before preview, safely r
  const wait = () => new Promise(resolve => setTimeout(resolve, 0));
  history.onOpen();
  await wait();
- const rows = content.walk().filter(el => el.cls === 'tether-history-row');
+ const rows = content.walk().filter(el => el.cls.startsWith('tether-history-row'));
  assert.equal(rows.length, 2);
- assert.equal(rows[0].disabled, true);
+ assert.equal(rows[0].disabled, false);
  assert.match(rows[0].allText, /Current version/);
+ assert.equal(content.walk().find(el => el.tag === 'pre')?.text, 'current text');
  rows[1].fire('click');
  content.button('Keep to preview').fire('click');
  assert.match(content.allText, /kept permanently/);
@@ -577,7 +579,13 @@ test('history modal lists dates, requests explicit keep before preview, safely r
  assert.deepEqual(requests, [['open', 'old', true]]);
  assert.equal(content.walk().find(el => el.tag === 'pre')?.text, '<script>alert(1)</script> historical text');
  assert.equal(content.walk().filter(el => el.tag === 'script').length, 0);
- content.button('Restore this version').fire('click');
+ assert.equal(content.walk().filter(el => el.cls.startsWith('tether-history-row')).length, 2);
+ const toggle = content.walk().find(el => el.tag === 'input')! as any;
+ toggle.checked = true; toggle.fire('change');
+ assert.match(content.allText, /Selected version compared with current Drive version/);
+ assert.match(content.allText, /- <script>alert\(1\)<\/script> historical text/);
+ assert.match(content.allText, /\+ current text/);
+ content.button('Restore').fire('click');
  assert.match(content.allText, /current Drive revision will first be kept/);
  assert.equal(requests.length, 1);
  content.button('Restore version').fire('click');
@@ -629,4 +637,36 @@ test('conversion progress is visible and disables normal sync', async () => {
  assert.match(main.allText,/2 of 4 files converted/);
  assert.equal(main.walk().find(el => el.tag === 'button' && el.cls.includes('tether-manual-sync'))?.disabled,true);
  assert.doesNotMatch(main.allText,/Auto sync on/);
+});
+test('history diff keeps unchanged context, labels additions and removals, and bounds very large notes', () => {
+ assert.deepEqual(historyDiff('Title\nOld\nSame\nBefore','Title\nNew\nSame\nAfter'),[
+  {kind:'same',lines:['Title']},{kind:'removed',lines:['Old']},{kind:'added',lines:['New']},{kind:'same',lines:['Same']},
+  {kind:'removed',lines:['Before']},{kind:'added',lines:['After']}
+ ]);
+ assert.deepEqual(historyDiff('', 'new'),[{kind:'added',lines:['new']}]);
+ assert.deepEqual(historyDiff('old',''),[{kind:'removed',lines:['old']}]);
+ assert.equal(historyDiff('a'.repeat(200000),'b'),undefined);
+});
+test('history shows verified current head even when Drive lists only older versions and opens a kept version directly', async () => {
+ const old={id:'old',modifiedTime:'2026-01-01',size:'3',keepForever:true};
+ const current={id:'file',headRevisionId:'head',modifiedTime:'2026-01-02',size:'3'};
+ let opens=0;
+ const history=new VersionHistoryModal({} as any,'Note.md',{
+  snapshot:async()=>({path:'Note.md',rootId:'root',file:current} as any),
+  page:async()=>({revisions:[old]}),
+  current:async()=>new TextEncoder().encode('new').buffer,
+  open:async(_snapshot,revision,keep)=>{ assert.equal(revision.id,'old'); assert.equal(keep,false); opens++; return new TextEncoder().encode('old').buffer; },
+  restore:async()=>{throw new Error('unexpected restore');}
+ });
+ const content=new ElementStub(); (history as any).contentEl=content;
+ const wait=()=>new Promise(resolve=>setTimeout(resolve,0));
+ history.onOpen(); await wait();
+ assert.equal(content.walk().find(el=>el.tag==='pre')?.text,'new');
+ const rows=content.walk().filter(el=>el.cls.startsWith('tether-history-row'));
+ assert.equal(rows.length,2);
+ rows[1].fire('click'); await wait();
+ assert.equal(opens,1);
+ assert.equal(content.walk().find(el=>el.tag==='pre')?.text,'old');
+ assert.equal(content.walk().filter(el=>el.cls.startsWith('tether-history-row')).length,2);
+ history.onClose();
 });

@@ -3595,6 +3595,18 @@ var SyncEngine = class {
     await this.verifyHistorySnapshot(snapshot);
     return this.client.listRevisionsPage(snapshot.file.id, pageToken);
   }
+  async historyCurrent(snapshot) {
+    const file = await this.verifyHistorySnapshot(snapshot);
+    const size = file.size === void 0 ? NaN : Number(file.size);
+    if (!Number.isSafeInteger(size) || size < 0 || size > HISTORY_DOWNLOAD_LIMIT || !file.sha256Checksum) {
+      throw new Error("The current Drive version is too large or cannot be verified for preview.");
+    }
+    const bytes = await this.client.downloadFile(file.id);
+    if (bytes.byteLength !== size || digest(bytes) !== file.sha256Checksum)
+      throw new Error("The current Drive version failed integrity verification.");
+    await this.verifyHistorySnapshot(snapshot);
+    return bytes;
+  }
   async openHistoryVersion(snapshot, revision, keep) {
     await this.verifyHistorySnapshot(snapshot);
     if (revision.id === snapshot.file.headRevisionId)
@@ -5903,6 +5915,10 @@ var SyncEngine = class {
 
 // ui/history-modal.ts
 var import_obsidian9 = require("obsidian");
+var TEXT_LIMIT = 128 * 1024;
+var MAX_DIFF_LINES = 4e3;
+var isText = (path) => /\.(md|txt|json|csv|css|xml|yaml|yml|canvas|base)$/i.test(path);
+var imageMime = (path) => ({ png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" })[path.split(".").pop().toLowerCase()];
 var formatDate = (value) => {
   const date = new Date(value);
   return Number.isFinite(date.getTime()) ? date.toLocaleString() : "Unknown date";
@@ -5913,26 +5929,74 @@ var formatSize = (value) => {
     return "Unknown size";
   return size < 1024 ? size + " B" : size < 1024 * 1024 ? (size / 1024).toFixed(1) + " KB" : (size / (1024 * 1024)).toFixed(1) + " MB";
 };
+var canDownload = (version) => {
+  const size = version.size === void 0 ? NaN : Number(version.size);
+  return Number.isSafeInteger(size) && size >= 0 && size <= HISTORY_DOWNLOAD_LIMIT;
+};
+var textOf = (bytes) => {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch (e) {
+    return void 0;
+  }
+};
+function historyDiff(previous, current) {
+  const a = previous ? previous.split(/\r?\n/) : [];
+  const b = current ? current.split(/\r?\n/) : [];
+  if (previous.length > TEXT_LIMIT || current.length > TEXT_LIMIT || a.length + b.length > MAX_DIFF_LINES)
+    return;
+  if (!a.length)
+    return b.length ? [{ kind: "added", lines: b }] : [];
+  if (!b.length)
+    return [{ kind: "removed", lines: a }];
+  const groups = [];
+  let cursor = 0;
+  const emit = (kind, lines2) => {
+    if (lines2.length)
+      groups.push({ kind, lines: lines2 });
+  };
+  for (const section of changedSections(previous, current, Infinity)) {
+    const index = section.from[0] - 1;
+    emit("same", a.slice(cursor, index));
+    emit("removed", section.lines[0]);
+    emit("added", section.lines[1]);
+    cursor = index + section.lines[0].length;
+  }
+  emit("same", a.slice(cursor));
+  return groups;
+}
 var VersionHistoryModal = class extends import_obsidian9.Modal {
   constructor(app, path, actions) {
     super(app);
     this.path = path;
     this.actions = actions;
     this.revisions = [];
+    this.currentError = "";
     this.loaded = false;
+    this.showChanges = false;
     this.busy = false;
     this.closed = false;
     this.message = "";
     this.success = "";
   }
   onOpen() {
+    var _a;
     this.closed = false;
+    (_a = this.modalEl) == null ? void 0 : _a.addClass("tether-history-dialog");
     this.contentEl.addClass("tether-history");
     void this.refresh();
   }
+  clearPreview() {
+    this.preview = void 0;
+    this.loaded = false;
+    if (this.picture)
+      URL.revokeObjectURL(this.picture);
+    this.picture = void 0;
+  }
   onClose() {
     this.closed = true;
-    this.preview = void 0;
+    this.clearPreview();
+    this.currentText = void 0;
     this.revisions = [];
     this.snapshot = void 0;
     this.selected = void 0;
@@ -5947,30 +6011,46 @@ var VersionHistoryModal = class extends import_obsidian9.Modal {
     try {
       await work();
     } catch (error) {
-      this.message = error instanceof Error ? error.message : String(error);
+      if (!this.closed)
+        this.message = error instanceof Error ? error.message : String(error);
     } finally {
       this.busy = false;
       if (!this.closed)
         this.render();
       else {
-        this.preview = void 0;
+        this.clearPreview();
+        this.currentText = void 0;
         this.snapshot = void 0;
         this.revisions = [];
       }
     }
   }
+  isCurrent(revision) {
+    var _a;
+    return !!revision && revision.id === ((_a = this.snapshot) == null ? void 0 : _a.file.headRevisionId);
+  }
   refresh() {
     return this.task(async () => {
+      var _a, _b;
       this.selected = void 0;
-      this.preview = void 0;
-      this.loaded = false;
+      this.clearPreview();
+      this.currentText = void 0;
+      this.currentError = "";
       this.confirmation = void 0;
       this.success = "";
       this.revisions = [];
       this.nextToken = void 0;
       this.snapshot = await this.actions.snapshot();
-      if (!this.closed)
-        await this.readPage(this.snapshot);
+      if (this.closed)
+        return;
+      await this.readPage(this.snapshot);
+      if (this.closed)
+        return;
+      this.selected = (_a = this.revisions.find((r) => this.isCurrent(r))) != null ? _a : this.revisions[0];
+      if (this.isCurrent(this.selected))
+        await this.loadCurrent();
+      else if ((_b = this.selected) == null ? void 0 : _b.keepForever)
+        await this.loadOlder(false);
     });
   }
   async readPage(snapshot, token) {
@@ -5980,40 +6060,77 @@ var VersionHistoryModal = class extends import_obsidian9.Modal {
     const revisions = new Map(this.revisions.map((item) => [item.id, item]));
     for (const item of page.revisions)
       revisions.set(item.id, item);
-    this.revisions = [...revisions.values()].sort((a, b) => Number(b.id === snapshot.file.headRevisionId) - Number(a.id === snapshot.file.headRevisionId) || (Date.parse(b.modifiedTime) || 0) - (Date.parse(a.modifiedTime) || 0));
+    const head = snapshot.file.headRevisionId;
+    if (head && !revisions.has(head))
+      revisions.set(head, { id: head, modifiedTime: snapshot.file.modifiedTime, size: snapshot.file.size });
+    this.revisions = [...revisions.values()].sort((a, b) => Number(b.id === head) - Number(a.id === head) || (Date.parse(b.modifiedTime) || 0) - (Date.parse(a.modifiedTime) || 0));
     if (token && page.nextPageToken === token)
       throw new Error("Drive returned an incomplete page. Refresh history.");
     this.nextToken = page.nextPageToken;
   }
   choose(revision) {
+    if (this.busy)
+      return;
     this.selected = revision;
-    this.preview = void 0;
-    this.loaded = false;
+    this.clearPreview();
     this.confirmation = void 0;
     this.message = "";
     this.success = "";
-    this.render();
+    if (this.isCurrent(revision)) {
+      this.showChanges = false;
+      if (this.currentText !== void 0) {
+        this.preview = this.currentText;
+        this.loaded = true;
+        this.render();
+        return;
+      }
+      void this.task(() => this.loadCurrent());
+    } else if (revision.keepForever && canDownload(revision))
+      void this.task(() => this.loadOlder(false));
+    else
+      this.render();
   }
-  openVersion(keep) {
-    return this.task(async () => {
-      const snapshot = this.snapshot, revision = this.selected;
-      const bytes = await this.actions.open(snapshot, revision, keep);
+  displayBytes(bytes) {
+    this.loaded = true;
+    if (isText(this.path))
+      this.preview = textOf(bytes);
+    else {
+      const mime = imageMime(this.path);
+      if (mime)
+        this.picture = URL.createObjectURL(new Blob([bytes], { type: mime }));
+    }
+  }
+  async loadCurrent() {
+    if (!this.snapshot || !canDownload(this.selected))
+      return;
+    if (!isText(this.path) && !imageMime(this.path)) {
+      this.loaded = true;
+      return;
+    }
+    try {
+      const bytes = await this.actions.current(this.snapshot);
       if (this.closed)
         return;
-      this.selected = { ...revision, keepForever: true };
-      this.revisions = this.revisions.map((item) => item.id === revision.id ? this.selected : item);
-      this.confirmation = void 0;
-      this.loaded = true;
-      if (/\.(md|txt|json|csv|css|xml|yaml|yml|canvas|base)$/i.test(this.path)) {
-        try {
-          const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-          const max = 128 * 1024;
-          this.preview = text.length > max ? text.slice(0, max) + "\n\n[Preview shortened. Save a copy to read the entire version.]" : text;
-        } catch (e) {
-          this.preview = void 0;
-        }
-      }
-    });
+      this.currentError = "";
+      this.displayBytes(bytes);
+      if (isText(this.path))
+        this.currentText = this.preview;
+    } catch (error) {
+      this.currentError = error instanceof Error ? error.message : String(error);
+    }
+  }
+  async loadOlder(keep) {
+    const snapshot = this.snapshot, revision = this.selected;
+    const bytes = await this.actions.open(snapshot, revision, keep);
+    if (this.closed)
+      return;
+    this.selected = { ...revision, keepForever: true };
+    this.revisions = this.revisions.map((item) => item.id === revision.id ? this.selected : item);
+    this.confirmation = void 0;
+    this.displayBytes(bytes);
+  }
+  openVersion(keep) {
+    return this.task(() => this.loadOlder(keep));
   }
   restore(asCopy) {
     return this.task(async () => {
@@ -6022,108 +6139,165 @@ var VersionHistoryModal = class extends import_obsidian9.Modal {
         return;
       this.success = "Saved " + path + ". Tether will sync the change.";
       this.confirmation = void 0;
-      this.loaded = false;
+      this.clearPreview();
       this.selected = void 0;
-      this.preview = void 0;
+      this.currentText = void 0;
       this.snapshot = void 0;
       this.revisions = [];
     });
   }
-  button(parent, text, action, primary = false) {
+  copyText() {
+    if (this.preview === void 0)
+      return;
+    return this.task(async () => {
+      var _a;
+      if (!((_a = navigator.clipboard) == null ? void 0 : _a.writeText))
+        throw new Error("Clipboard access is unavailable. Select the text to copy it.");
+      await navigator.clipboard.writeText(this.preview);
+      this.success = "Copied text.";
+    });
+  }
+  button(parent, text, action, primary = false, disabled = false) {
     const button = parent.createEl("button", { text, cls: primary ? "mod-cta" : "" });
-    button.disabled = this.busy;
+    button.disabled = this.busy || disabled;
     button.addEventListener("click", () => {
-      if (!this.busy)
+      if (!this.busy && !disabled)
         void action();
     });
     return button;
   }
+  renderComparison(panel) {
+    const previous = this.preview, current = this.currentText;
+    const groups = historyDiff(previous, current);
+    if (!groups) {
+      panel.createEl("p", { cls: "tether-history-muted", text: "The note is too large to compare safely here. View the original text or save a copy." });
+      this.renderText(panel, previous);
+      return;
+    }
+    const added = groups.filter((g) => g.kind === "added").reduce((n, g) => n + g.lines.length, 0);
+    const removed = groups.filter((g) => g.kind === "removed").reduce((n, g) => n + g.lines.length, 0);
+    const summary = panel.createDiv({ cls: "tether-history-legend" });
+    summary.createEl("span", { text: "Selected version compared with current Drive version" });
+    summary.createEl("span", { cls: "tether-history-added-count", text: "+" + added + " added" });
+    summary.createEl("span", { cls: "tether-history-removed-count", text: "-" + removed + " removed" });
+    if (!added && !removed)
+      panel.createEl("p", { cls: "tether-history-muted", text: previous === current ? "No changes." : "Only line endings differ." });
+    const diff = panel.createDiv({ cls: "tether-history-diff" });
+    for (const group of groups) {
+      const prefix = group.kind === "added" ? "+ " : group.kind === "removed" ? "- " : "  ";
+      diff.createEl("pre", { cls: "tether-history-diff-" + group.kind, text: group.lines.map((line) => prefix + line).join("\n") });
+    }
+  }
+  renderText(panel, value) {
+    panel.createEl("pre", { cls: "tether-history-preview", text: value.length > TEXT_LIMIT ? value.slice(0, TEXT_LIMIT) : value || "(Empty file)" });
+    if (value.length > TEXT_LIMIT)
+      panel.createEl("p", { cls: "tether-history-muted", text: "Preview shortened. Copy the text or save a copy to see the complete version." });
+  }
   render() {
+    var _a, _b, _c, _d;
     if (this.closed)
       return;
     const el = this.contentEl;
+    const previousScroll = (_b = (_a = el.querySelector(".tether-history-list")) == null ? void 0 : _a.scrollTop) != null ? _b : 0;
     el.empty();
-    el.createEl("h2", { text: "Version history" });
-    el.createEl("p", { cls: "tether-history-path", text: this.path });
-    const tools = el.createDiv({ cls: "tether-history-actions" });
-    this.button(tools, "Refresh", () => this.refresh());
-    if (this.message)
-      el.createEl("p", { cls: "tether-history-error", text: this.message });
-    if (this.success)
-      el.createEl("p", { cls: "tether-history-success", text: this.success });
-    if (this.busy)
-      el.createEl("p", { cls: "tether-history-muted", text: "Working\u2026" });
-    if (!this.snapshot)
-      return;
-    el.createEl("p", { cls: "tether-history-muted", text: "Versions are stored in your Google Drive. Unkept versions can expire after about 30 days or sooner. Keeping a version counts toward your Drive storage and its 200 kept versions per file." });
-    if (!this.selected) {
-      const list = el.createDiv({ cls: "tether-history-list" });
-      for (const revision2 of this.revisions) {
-        const current = revision2.id === this.snapshot.file.headRevisionId;
-        const row = list.createEl("button", { cls: "tether-history-row" });
-        row.disabled = this.busy || current;
-        row.createEl("strong", { text: formatDate(revision2.modifiedTime) });
-        row.createEl("span", { text: [current ? "Current version" : revision2.keepForever ? "Kept" : "Available", formatSize(revision2.size)].join(" \xB7 ") });
-        row.addEventListener("click", () => {
-          if (!this.busy && !current)
-            this.choose(revision2);
-        });
-      }
-      if (!this.revisions.length && !this.busy)
-        list.createEl("p", { text: "No versions returned by Drive." });
-      if (this.nextToken)
-        this.button(el, "Load more versions", () => this.task(() => this.readPage(this.snapshot, this.nextToken)));
-      return;
+    const layout = el.createDiv({ cls: "tether-history-layout" });
+    const sidebar = layout.createDiv({ cls: "tether-history-sidebar" });
+    const sideHeader = sidebar.createDiv({ cls: "tether-history-side-header" });
+    sideHeader.createEl("strong", { text: "Drive history" });
+    this.button(sideHeader, "Refresh", () => this.refresh());
+    const list = sidebar.createDiv({ cls: "tether-history-list" });
+    if (!this.revisions.length)
+      list.createEl("p", { cls: "tether-history-muted", text: this.busy ? "Loading versions..." : "No versions available." });
+    for (const revision2 of this.revisions) {
+      const current2 = this.isCurrent(revision2), selected = ((_c = this.selected) == null ? void 0 : _c.id) === revision2.id;
+      const row = list.createEl("button", { cls: "tether-history-row" + (selected ? " is-selected" : ""), attr: { "aria-pressed": String(selected) } });
+      row.disabled = this.busy;
+      row.createEl("strong", { text: formatDate(revision2.modifiedTime) });
+      row.createEl("span", { text: [current2 ? "Current version" : revision2.keepForever ? "Kept" : "Available", formatSize(revision2.size)].join(" / ") });
+      row.addEventListener("click", () => {
+        if (!this.busy)
+          this.choose(revision2);
+      });
     }
-    const revision = this.selected;
-    this.button(el, "Back to versions", () => {
-      this.selected = void 0;
-      this.loaded = false;
-      this.preview = void 0;
-      this.confirmation = void 0;
+    list.scrollTop = previousScroll;
+    if (this.nextToken && this.snapshot)
+      this.button(sidebar, "Load more versions", () => this.task(() => this.readPage(this.snapshot, this.nextToken)));
+    sidebar.createEl("p", { cls: "tether-history-retention", text: "Unkept Drive versions may expire. Keeping older versions counts toward storage." });
+    const main = layout.createDiv({ cls: "tether-history-main" });
+    const toolbar = main.createDiv({ cls: "tether-history-toolbar" });
+    const name = toolbar.createDiv({ cls: "tether-history-name" });
+    name.createEl("strong", { text: this.path.split("/").pop() || this.path });
+    name.createEl("span", { text: this.selected ? this.isCurrent(this.selected) ? "Current version" : formatDate(this.selected.modifiedTime) : "Version history", cls: "tether-history-muted" });
+    const revision = this.selected, current = this.isCurrent(revision);
+    const tools = toolbar.createDiv({ cls: "tether-history-actions" });
+    const toggle = tools.createEl("label", { cls: "tether-history-toggle" });
+    toggle.createEl("span", { text: "Show changes" });
+    const checkbox = toggle.createEl("input", { attr: { type: "checkbox", "aria-label": "Show changes compared with current Drive version" } });
+    checkbox.checked = this.showChanges && !current;
+    checkbox.disabled = this.busy || current || this.preview === void 0 || this.currentText === void 0;
+    checkbox.addEventListener("change", () => {
+      this.showChanges = checkbox.checked;
       this.render();
     });
-    el.createEl("h3", { text: formatDate(revision.modifiedTime) });
-    el.createEl("p", { cls: "tether-history-muted", text: formatSize(revision.size) + " on Drive \xB7 " + (revision.keepForever ? "Kept" : "Not kept") });
+    this.button(tools, "Copy text", () => this.copyText(), false, this.preview === void 0);
+    if (revision && !current) {
+      this.button(tools, "Save a copy", () => {
+        this.confirmation = "copy";
+        this.render();
+      }, false, !this.loaded || !!this.confirmation);
+      this.button(tools, "Restore", () => {
+        this.confirmation = "restore";
+        this.render();
+      }, true, !this.loaded || !((_d = this.snapshot) == null ? void 0 : _d.localHash) || this.preview === void 0 || !/\.md$/i.test(this.path) || !!this.confirmation);
+    }
+    const panel = main.createDiv({ cls: "tether-history-panel" });
+    if (this.message)
+      panel.createEl("p", { cls: "tether-history-error", text: this.message });
+    if (this.success)
+      panel.createEl("p", { cls: "tether-history-success", text: this.success });
+    if (this.busy)
+      panel.createEl("p", { cls: "tether-history-muted", text: "Loading version..." });
+    if (!this.snapshot || !revision)
+      return;
     if (this.confirmation) {
-      const asCopy = this.confirmation === "copy";
-      const keep = this.confirmation === "keep";
-      const description = keep ? "Drive requires this revision to be kept permanently before it can be downloaded. It counts toward storage and cannot be unpinned; it can only be deleted manually." : asCopy ? "Create a separate file with the older content. The current file will not be replaced." : "Replace this note with the older content? The current Drive revision will first be kept permanently. If either copy changed during review, Tether will stop instead of overwriting it.";
-      el.createEl("p", { text: description });
-      const confirm = el.createDiv({ cls: "tether-history-actions" });
+      const asCopy = this.confirmation === "copy", keep = this.confirmation === "keep";
+      const box = panel.createDiv({ cls: "tether-history-confirm" });
+      box.createEl("p", { text: keep ? "Drive requires this revision to be kept permanently before it can be downloaded. It counts toward storage and cannot be unpinned; it can only be deleted manually." : asCopy ? "Create a separate file with the older content. The current file will not be replaced." : "Replace this note with the older content? The current Drive revision will first be kept permanently. If either copy changed during review, Tether will stop instead of overwriting it." });
+      const confirm = box.createDiv({ cls: "tether-history-actions" });
       this.button(confirm, "Cancel", () => {
         this.confirmation = void 0;
         this.render();
       });
       this.button(confirm, keep ? "Keep and preview" : asCopy ? "Save copy" : "Restore version", () => keep ? this.openVersion(true) : this.restore(asCopy), true);
-      return;
     }
-    const size = revision.size === void 0 ? NaN : Number(revision.size);
-    if (!Number.isSafeInteger(size) || size < 0 || size > HISTORY_DOWNLOAD_LIMIT) {
-      el.createEl("p", { text: "In-app version downloads are limited to 8 MB to keep your device responsive. Use Manage versions in Google Drive to inspect retention. Older large encrypted versions cannot yet be opened in Tether." });
+    if (!canDownload(revision)) {
+      panel.createEl("p", { text: "In-app version downloads are limited to 8 MiB to keep your device responsive. Use Manage versions in Google Drive to inspect retention." });
       return;
     }
     if (!this.loaded) {
-      this.button(el, revision.keepForever ? "Preview" : "Keep to preview", () => revision.keepForever ? this.openVersion(false) : (this.confirmation = "keep", this.render()), true);
+      if (this.busy || this.confirmation)
+        return;
+      if (current) {
+        panel.createEl("p", { text: this.currentError || "Current version preview is unavailable." });
+        this.button(panel, "Retry preview", () => this.task(() => this.loadCurrent()));
+      } else {
+        panel.createEl("p", { text: revision.keepForever ? "Open the saved Drive version to view its content." : "To view this older version, first keep it in Drive. This only happens when you confirm." });
+        this.button(panel, revision.keepForever ? "Preview" : "Keep to preview", () => revision.keepForever ? this.openVersion(false) : (this.confirmation = "keep", this.render()), true);
+      }
       return;
     }
-    if (this.preview !== void 0)
-      el.createEl("pre", { cls: "tether-history-preview", text: this.preview || "(Empty file)" });
+    if (this.showChanges && !current && this.preview !== void 0 && this.currentText !== void 0)
+      this.renderComparison(panel);
+    else if (this.preview !== void 0)
+      this.renderText(panel, this.preview);
+    else if (this.picture)
+      panel.createEl("img", { cls: "tether-history-image", attr: { src: this.picture, alt: "Selected version of " + this.path } });
     else
-      el.createEl("p", { text: "Version verified. A text preview is not available for this file type; save a separate copy to open it." });
-    const actions = el.createDiv({ cls: "tether-history-actions" });
-    this.button(actions, "Save a copy", () => {
-      this.confirmation = "copy";
-      this.render();
-    });
-    if (this.snapshot.localHash && this.preview !== void 0 && /\.md$/i.test(this.path)) {
-      this.button(actions, "Restore this version", () => {
-        this.confirmation = "restore";
-        this.render();
-      }, true);
-    } else if (/\.md$/i.test(this.path)) {
-      el.createEl("p", { cls: "tether-history-muted", text: "Sync the current note and refresh to enable safe replacement." });
-    }
+      panel.createEl("p", { text: current ? "A preview is not available for this file type." : "Version verified. Save a separate copy to open this file type." });
+    if (!current && this.preview !== void 0 && this.currentText === void 0)
+      panel.createEl("p", { cls: "tether-history-muted", text: "Comparison unavailable: " + (this.currentError || "The current Drive version could not be previewed.") });
+    if (!current && /\.md$/i.test(this.path) && !this.snapshot.localHash)
+      panel.createEl("p", { cls: "tether-history-muted", text: "Sync the current note and refresh to enable safe replacement." });
   }
 };
 
@@ -7362,6 +7536,10 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
       page: async (snapshot, token) => {
         check();
         return engine.historyPage(snapshot, token);
+      },
+      current: async (snapshot) => {
+        check();
+        return engine.historyCurrent(snapshot);
       },
       open: async (snapshot, revision, keep) => {
         check();

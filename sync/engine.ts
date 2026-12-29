@@ -337,6 +337,20 @@ export class SyncEngine {
 		return this.client.listRevisionsPage(snapshot.file.id, pageToken);
 	}
 
+
+	// Current Drive head preview is read-only and never pins a revision.
+	async historyCurrent(snapshot: HistorySnapshot): Promise<ArrayBuffer> {
+		const file = await this.verifyHistorySnapshot(snapshot);
+		const size = file.size === undefined ? NaN : Number(file.size);
+		if (!Number.isSafeInteger(size) || size < 0 || size > HISTORY_DOWNLOAD_LIMIT || !file.sha256Checksum) {
+			throw new Error('The current Drive version is too large or cannot be verified for preview.');
+		}
+		const bytes = await this.client.downloadFile(file.id);
+		if (bytes.byteLength !== size || digest(bytes) !== file.sha256Checksum) throw new Error('The current Drive version failed integrity verification.');
+		await this.verifyHistorySnapshot(snapshot);
+		return bytes;
+	}
+
 	async openHistoryVersion(snapshot: HistorySnapshot, revision: DriveRevision, keep: boolean): Promise<ArrayBuffer> {
 		await this.verifyHistorySnapshot(snapshot);
 		if (revision.id === snapshot.file.headRevisionId) throw new Error('This is the current version.');

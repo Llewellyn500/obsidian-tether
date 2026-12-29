@@ -70,6 +70,7 @@ async function fixture(t: import('node:test').TestContext, filePath = 'Note.md')
 		async listRevisionsPage(id: string, token?: string) { requests.push('list:' + id + (token || '')); return { revisions: [old] }; },
 		async getRevision(_id: string, revisionId: string) { return { ...old, id: revisionId, keepForever: pinned.includes(revisionId) }; },
 		async pinRevision(_id: string, revisionId: string) { if (!pinned.includes(revisionId)) pinned.push(revisionId); },
+		async downloadFile(id: string) { requests.push('download:' + id); return currentBytes.slice(0); },
 		async downloadRevision(_id: string, revisionId: string) {
 			assert.ok(pinned.includes(revisionId));
 			return historicalBytes.slice(0);
@@ -164,4 +165,16 @@ test('a Drive change while pinning the current revision prevents stale replaceme
 	};
 	await assert.rejects(engine.restoreHistoryVersion(snapshot, old, false), /changed while preserving/);
 	assert.equal(await local.adapter.read(filePath), 'current content');
+});
+
+test('current history head is previewed without pinning and rejects corrupt or stale data', async t => {
+ const f = await fixture(t);
+ const snapshot = await f.engine.historySnapshot(f.filePath);
+ assert.deepEqual(await f.engine.historyCurrent(snapshot),currentBytes);
+ assert.deepEqual(f.pinned,[]);
+ f.client.downloadFile = async () => historicalBytes;
+ await assert.rejects(f.engine.historyCurrent(snapshot),/integrity verification/);
+ f.drive.headRevisionId = 'changed';
+ await assert.rejects(f.engine.historyCurrent(snapshot),/newer version/);
+ assert.deepEqual(f.pinned,[]);
 });
