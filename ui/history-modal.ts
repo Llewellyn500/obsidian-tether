@@ -234,11 +234,11 @@ export class VersionHistoryModal extends Modal {
 		}
 		const added = groups.filter(g => g.kind === 'added').reduce((n, g) => n + g.lines.length, 0);
 		const removed = groups.filter(g => g.kind === 'removed').reduce((n, g) => n + g.lines.length, 0);
-		const summary = panel.createDiv({ cls: 'tether-history-legend' });
-		summary.createEl('span', { text: 'Selected version compared with current Drive version' });
-		summary.createEl('span', { cls: 'tether-history-added-count', text: '+' + added + ' added' });
-		summary.createEl('span', { cls: 'tether-history-removed-count', text: '-' + removed + ' removed' });
-		if (!added && !removed) panel.createEl('p', { cls: 'tether-history-muted', text: previous === current ? 'No changes.' : 'Only line endings differ.' });
+		if (added || removed) {
+			const summary = panel.createDiv({ cls: 'tether-history-legend', attr: { 'aria-label': 'Changes from selected version to current Drive version' } });
+			if (added) summary.createEl('span', { cls: 'tether-history-added-count', text: '+' + added + ' added' });
+			if (removed) summary.createEl('span', { cls: 'tether-history-removed-count', text: '-' + removed + ' removed' });
+		} else panel.createEl('p', { cls: 'tether-history-muted', text: previous === current ? 'No changes.' : 'Only line endings differ.' });
 		const diff = panel.createDiv({ cls: 'tether-history-diff' });
 		for (const group of groups) {
 			const prefix = group.kind === 'added' ? '+ ' : group.kind === 'removed' ? '- ' : '  ';
@@ -282,12 +282,18 @@ export class VersionHistoryModal extends Modal {
 		name.createEl('span', { text: this.selected ? (this.isCurrent(this.selected) ? 'Current version' : formatDate(this.selected.modifiedTime)) : 'Version history', cls: 'tether-history-muted' });
 		const revision = this.selected, current = this.isCurrent(revision);
 		const tools = toolbar.createDiv({ cls: 'tether-history-actions' });
-		const toggle = tools.createEl('label', { cls: 'tether-history-toggle' });
+		const showChanges = this.showChanges && !current;
+		const toggle = tools.createEl('button', { cls: 'tether-history-toggle' + (showChanges ? ' is-on' : ''),
+			attr: { type: 'button', role: 'switch', 'aria-checked': String(showChanges), 'aria-label': 'Show changes compared with current Drive version' } });
 		toggle.createEl('span', { text: 'Show changes' });
-		const checkbox = toggle.createEl('input', { attr: { type: 'checkbox', 'aria-label': 'Show changes compared with current Drive version' } });
-		checkbox.checked = this.showChanges && !current;
-		checkbox.disabled = this.busy || current || this.preview === undefined || this.currentText === undefined;
-		checkbox.addEventListener('change', () => { this.showChanges = checkbox.checked; this.render(); });
+		toggle.createEl('span', { cls: 'tether-history-switch-track', attr: { 'aria-hidden': 'true' } });
+		toggle.disabled = this.busy || current || this.preview === undefined || this.currentText === undefined;
+		toggle.addEventListener('click', () => {
+			if (toggle.disabled) return;
+			this.showChanges = !showChanges;
+			this.render();
+			this.contentEl.querySelector<HTMLButtonElement>('.tether-history-toggle')?.focus();
+		});
 		this.button(tools, 'Copy text', () => this.copyText(), false, this.preview === undefined);
 		if (revision && !current) {
 			this.button(tools, 'Save a copy', () => { this.confirmation = 'copy'; this.render(); }, false, !this.loaded || !!this.confirmation);

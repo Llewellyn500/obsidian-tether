@@ -582,9 +582,14 @@ test('history modal lists dates, respects manual preview mode, safely renders te
  assert.equal(content.walk().find(el => el.tag === 'pre')?.text, '<script>alert(1)</script> historical text');
  assert.equal(content.walk().filter(el => el.tag === 'script').length, 0);
  assert.equal(content.walk().filter(el => el.cls.startsWith('tether-history-row')).length, 2);
- const toggle = content.walk().find(el => el.tag === 'input')! as any;
- toggle.checked = true; toggle.fire('change');
- assert.match(content.allText, /Selected version compared with current Drive version/);
+ const toggle = content.walk().find(el => el.cls === 'tether-history-toggle')!;
+ assert.equal(toggle.tag, 'button');
+ assert.equal(content.walk().some(el => el.tag === 'input'), false);
+ toggle.fire('click');
+ assert.ok(content.walk().some(el => el.cls === 'tether-history-toggle is-on'));
+ assert.doesNotMatch(content.allText, /Selected version compared with current Drive version/);
+ assert.match(content.allText, /\+1 added/);
+ assert.match(content.allText, /-1 removed/);
  assert.match(content.allText, /- <script>alert\(1\)<\/script> historical text/);
  assert.match(content.allText, /\+ current text/);
  content.button('Restore').fire('click');
