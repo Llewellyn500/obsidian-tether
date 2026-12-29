@@ -6276,7 +6276,7 @@ var VersionHistoryModal = class extends import_obsidian9.Modal {
       panel.createEl("p", { cls: "tether-history-muted", text: "Preview shortened. Copy the text or save a copy to see the complete version." });
   }
   render() {
-    var _a, _b, _c, _d;
+    var _a, _b, _c, _d, _e;
     if (this.closed)
       return;
     const el = this.contentEl;
@@ -6380,8 +6380,8 @@ var VersionHistoryModal = class extends import_obsidian9.Modal {
       }
       return;
     }
-    if (!current && this.previewProtection)
-      panel.createEl("p", { cls: "tether-history-muted", text: this.previewProtection === "encrypted" ? "Encrypted historical version \xB7 authenticated on this device." : "Historical version stored without Tether encryption." });
+    if (!current && this.previewProtection === "readable" && ((_e = this.snapshot.file.properties) == null ? void 0 : _e[ENCRYPTED_HEADER_PROPERTY]))
+      panel.createEl("p", { cls: "tether-history-muted", text: "Historical version stored without Tether encryption." });
     if (this.showChanges && !current && this.preview !== void 0 && this.currentText !== void 0)
       this.renderComparison(panel);
     else if (this.preview !== void 0)

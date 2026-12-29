@@ -2,6 +2,7 @@ import { App, Modal } from 'obsidian';
 import type { HistorySnapshot } from '../sync/engine';
 import { DriveRevision, HISTORY_DOWNLOAD_LIMIT, type HistoryProtection } from '../sync/gdrive';
 import { changedSections } from './conflict-view';
+import { ENCRYPTED_HEADER_PROPERTY } from '../sync/encryption';
 
 export interface VersionHistoryActions {
 	snapshot(): Promise<HistorySnapshot>;
@@ -330,9 +331,10 @@ export class VersionHistoryModal extends Modal {
 			}
 			return;
 		}
-		if (!current && this.previewProtection) panel.createEl('p', { cls: 'tether-history-muted', text: this.previewProtection === 'encrypted'
-			? 'Encrypted historical version · authenticated on this device.'
-			: 'Historical version stored without Tether encryption.' });
+		// Successful authentication needs no banner. Only surface the meaningful
+		// exception: a readable older revision of a currently encrypted file.
+		if (!current && this.previewProtection === 'readable' && this.snapshot.file.properties?.[ENCRYPTED_HEADER_PROPERTY])
+			panel.createEl('p', { cls: 'tether-history-muted', text: 'Historical version stored without Tether encryption.' });
 		if (this.showChanges && !current && this.preview !== undefined && this.currentText !== undefined) this.renderComparison(panel);
 		else if (this.preview !== undefined) this.renderText(panel, this.preview);
 		else if (this.picture) panel.createEl('img', { cls: 'tether-history-image', attr: { src: this.picture, alt: 'Selected version of ' + this.path } });

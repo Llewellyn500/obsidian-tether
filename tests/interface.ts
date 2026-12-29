@@ -673,7 +673,7 @@ test('history shows verified current head even when Drive lists only older versi
  history.onClose();
 });
 test('history opens older versions by selection automatically, without prompting, and lets users opt out', async () => {
- const snapshot={path:'Note.md',rootId:'vault',file:{id:'file',headRevisionId:'head',size:'3',modifiedTime:'2026-01-03'}};
+ const snapshot={path:'Note.md',rootId:'vault',file:{id:'file',headRevisionId:'head',size:'3',modifiedTime:'2026-01-03',properties:{tetherCrypt:'encrypted-header'}}};
  const old=[{id:'a',modifiedTime:'2026-01-02',size:'3'},{id:'b',modifiedTime:'2026-01-01',size:'3'}];
  const calls:any[]=[];
  let saved=true;
@@ -699,7 +699,7 @@ test('history opens older versions by selection automatically, without prompting
  rows=content.walk().filter(el=>el.cls.startsWith('tether-history-row')); rows[2].fire('click'); await wait();
  assert.deepEqual(calls,[['open','a',true],['open','b',true]]);
  assert.equal(content.walk().find(el=>el.tag==='pre')?.text,'b');
- assert.match(content.allText,/authenticated on this device/);
+ assert.doesNotMatch(content.allText,/authenticated on this device|Historical version stored without Tether encryption/);
  content.button('Turn off auto previews').fire('click'); await wait(); assert.equal(saved,false);
  history.onClose();
  assert.equal((history as any).preview,undefined);
