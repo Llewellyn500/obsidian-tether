@@ -1385,8 +1385,10 @@ var GoogleDriveClient = class {
         throw new Error("Encrypted Drive file. Unlock its Tether vault before syncing.");
       return file;
     }
-    if (!property || file.mimeType !== ENCRYPTED_MIME)
-      throw new Error("Unexpected unencrypted file in an encrypted vault. Move it outside the vault before syncing.");
+    if (!property)
+      throw new Error(`Unexpected unencrypted file in an encrypted vault: ${file.name}. Move it outside the vault before syncing.`);
+    if (!file.mimeType || file.mimeType.startsWith("application/vnd.google-apps."))
+      throw new Error(`Unsupported Drive item in an encrypted vault: ${file.name}. Only encrypted binary files can sync.`);
     const header = await this.vaultCipher.readHeader(file.id, property);
     if (!file.size || Number(file.size) !== header.wireSize)
       throw new Error("Encrypted file metadata does not match its content length.");
