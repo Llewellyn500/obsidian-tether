@@ -6008,7 +6008,7 @@ function historyDiff(previous, current) {
   return groups;
 }
 var VersionHistoryModal = class extends import_obsidian9.Modal {
-  constructor(app, path, actions, autoKeep = false) {
+  constructor(app, path, actions, autoKeep = true) {
     super(app);
     this.path = path;
     this.actions = actions;
@@ -6074,7 +6074,7 @@ var VersionHistoryModal = class extends import_obsidian9.Modal {
   }
   refresh() {
     return this.task(async () => {
-      var _a;
+      var _a, _b;
       this.selected = void 0;
       this.clearPreview();
       this.currentText = void 0;
@@ -6092,8 +6092,8 @@ var VersionHistoryModal = class extends import_obsidian9.Modal {
       this.selected = (_a = this.revisions.find((r) => this.isCurrent(r))) != null ? _a : this.revisions[0];
       if (this.isCurrent(this.selected))
         await this.loadCurrent();
-      else if (this.selected && canDownload(this.selected) && (this.selected.keepForever || this.autoKeep))
-        await this.loadOlder(!this.selected.keepForever);
+      else if (((_b = this.selected) == null ? void 0 : _b.keepForever) && canDownload(this.selected))
+        await this.loadOlder(false);
     });
   }
   async readPage(snapshot, token) {
@@ -6275,9 +6275,9 @@ var VersionHistoryModal = class extends import_obsidian9.Modal {
     list.scrollTop = previousScroll;
     if (this.nextToken && this.snapshot)
       this.button(sidebar, "Load more versions", () => this.task(() => this.readPage(this.snapshot, this.nextToken)));
-    if (this.autoKeep && this.actions.setAutoKeep)
-      this.button(sidebar, "Turn off auto previews", () => this.changeAutoKeep(false));
-    sidebar.createEl("p", { cls: "tether-history-retention", text: this.autoKeep ? "Viewed versions are kept in Drive. Preview contents stay in memory only." : "Unkept Drive versions may expire. Keeping older versions counts toward storage." });
+    sidebar.createEl("p", { cls: "tether-history-retention", text: this.autoKeep ? "Opening older versions keeps them permanently in Drive (storage, max 200 per file). Previews stay in memory." : "Auto previews off. Keeping older versions counts toward Drive storage." });
+    if (this.actions.setAutoKeep)
+      this.button(sidebar, this.autoKeep ? "Turn off auto previews" : "Turn on auto previews", () => this.changeAutoKeep(!this.autoKeep, !this.autoKeep && !!this.selected && !this.isCurrent(this.selected) && !this.loaded && canDownload(this.selected)));
     const main = layout.createDiv({ cls: "tether-history-main" });
     const toolbar = main.createDiv({ cls: "tether-history-toolbar" });
     const name = toolbar.createDiv({ cls: "tether-history-name" });
@@ -6341,7 +6341,7 @@ var VersionHistoryModal = class extends import_obsidian9.Modal {
           this.button(panel, "Retry preview", () => this.openVersion(!revision.keepForever), true);
         } else {
           const offer = panel.createDiv({ cls: "tether-history-confirm" });
-          offer.createEl("strong", { text: "Open older versions automatically?" });
+          offer.createEl("strong", { text: "Preview older version" });
           offer.createEl("p", { text: "Drive requires an older version to be kept permanently before it can be opened. Kept versions use Drive storage, are limited to 200 per file and cannot be unpinned. Tether never creates a local preview file. Close or change the selected version to discard the preview." });
           const choices = offer.createDiv({ cls: "tether-history-actions" });
           if (this.actions.setAutoKeep)
@@ -7626,7 +7626,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     const folderChanged = !!this.settings.folderId && (this.settings.folderId !== (old == null ? void 0 : old.folderId) || this.settings.vaultRootId !== ((old == null ? void 0 : old.vaultRootId) || "") || this.settings.vaultMode !== ((old == null ? void 0 : old.vaultMode) || "legacy") || JSON.stringify(this.settings.encryption) !== JSON.stringify(old == null ? void 0 : old.encryption));
     if (folderChanged) {
       if (this.settings.folderId !== (old == null ? void 0 : old.folderId) || this.settings.vaultRootId !== ((old == null ? void 0 : old.vaultRootId) || ""))
-        this.settings.historyAutoKeep = false;
+        this.settings.historyManualPreview = false;
       this.settings.initialPullComplete = false;
     }
     if (folderChanged) {
@@ -7867,12 +7867,12 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
       },
       setAutoKeep: async (enabled) => {
         check();
-        const previous = this.settings.historyAutoKeep;
-        this.settings.historyAutoKeep = enabled;
+        const previous = this.settings.historyManualPreview;
+        this.settings.historyManualPreview = !enabled;
         try {
           await this.saveData(this.settings);
         } catch (error) {
-          this.settings.historyAutoKeep = previous;
+          this.settings.historyManualPreview = previous;
           throw error;
         }
       },
@@ -7884,7 +7884,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
         check();
         return this.applyHistoryVersion(snapshot, revision, asCopy, check);
       }
-    }, !!this.settings.historyAutoKeep).open();
+    }, this.settings.historyManualPreview !== true).open();
   }
   async applyHistoryVersion(snapshot, revision, asCopy, check) {
     while (this.activeSync)

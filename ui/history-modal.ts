@@ -74,7 +74,7 @@ export class VersionHistoryModal extends Modal {
 	private message = '';
 	private success = '';
 
-	constructor(app: App, private path: string, private actions: VersionHistoryActions, private autoKeep = false) { super(app); }
+	constructor(app: App, private path: string, private actions: VersionHistoryActions, private autoKeep = true) { super(app); }
 
 	onOpen() {
 		this.closed = false;
@@ -124,7 +124,8 @@ export class VersionHistoryModal extends Modal {
 			if (this.closed) return;
 			this.selected = this.revisions.find(r => this.isCurrent(r)) ?? this.revisions[0];
 			if (this.isCurrent(this.selected)) await this.loadCurrent();
-			else if (this.selected && canDownload(this.selected) && (this.selected.keepForever || this.autoKeep)) await this.loadOlder(!this.selected.keepForever);
+			// Opening/listing history must never retain an older version by itself.
+			else if (this.selected?.keepForever && canDownload(this.selected)) await this.loadOlder(false);
 		});
 	}
 
@@ -266,8 +267,8 @@ export class VersionHistoryModal extends Modal {
 		}
 		list.scrollTop = previousScroll;
 		if (this.nextToken && this.snapshot) this.button(sidebar, 'Load more versions', () => this.task(() => this.readPage(this.snapshot!, this.nextToken)));
-		if (this.autoKeep && this.actions.setAutoKeep) this.button(sidebar, 'Turn off auto previews', () => this.changeAutoKeep(false));
-		sidebar.createEl('p', { cls: 'tether-history-retention', text: this.autoKeep ? 'Viewed versions are kept in Drive. Preview contents stay in memory only.' : 'Unkept Drive versions may expire. Keeping older versions counts toward storage.' });
+		sidebar.createEl('p', { cls: 'tether-history-retention', text: this.autoKeep ? 'Opening older versions keeps them permanently in Drive (storage, max 200 per file). Previews stay in memory.' : 'Auto previews off. Keeping older versions counts toward Drive storage.' });
+		if (this.actions.setAutoKeep) this.button(sidebar, this.autoKeep ? 'Turn off auto previews' : 'Turn on auto previews', () => this.changeAutoKeep(!this.autoKeep, !this.autoKeep && !!this.selected && !this.isCurrent(this.selected) && !this.loaded && canDownload(this.selected)));
 
 		const main = layout.createDiv({ cls: 'tether-history-main' });
 		const toolbar = main.createDiv({ cls: 'tether-history-toolbar' });
@@ -316,7 +317,7 @@ export class VersionHistoryModal extends Modal {
 					this.button(panel, 'Retry preview', () => this.openVersion(!revision.keepForever), true);
 				} else {
 					const offer = panel.createDiv({ cls: 'tether-history-confirm' });
-					offer.createEl('strong', { text: 'Open older versions automatically?' });
+					offer.createEl('strong', { text: 'Preview older version' });
 					offer.createEl('p', { text: 'Drive requires an older version to be kept permanently before it can be opened. Kept versions use Drive storage, are limited to 200 per file and cannot be unpinned. Tether never creates a local preview file. Close or change the selected version to discard the preview.' });
 					const choices = offer.createDiv({ cls: 'tether-history-actions' });
 					if (this.actions.setAutoKeep) this.button(choices, 'Always open on selection', () => this.changeAutoKeep(true, true), true);

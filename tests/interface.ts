@@ -552,7 +552,7 @@ test('a blocked choice retains its conflict and a persistent retry instruction',
 });
 
 
-test('history modal lists dates, requests explicit keep before preview, safely renders text and confirms restore separately', async () => {
+test('history modal lists dates, respects manual preview mode, safely renders text and confirms restore separately', async () => {
  const old = { id: 'old', modifiedTime: '2026-01-01', size: '40', md5Checksum: 'fake' };
  const snapshot = { path: 'Note.md', rootId: 'vault', localHash: 'hash', file: { id: 'file', headRevisionId: 'current', size: '40', modifiedTime: '2026-01-02' } };
  const requests: any[] = [];
@@ -562,7 +562,7 @@ test('history modal lists dates, requests explicit keep before preview, safely r
   current: async () => new TextEncoder().encode('current text').buffer,
   open: async (_, revision, keep) => { requests.push(['open', revision.id, keep]); return new TextEncoder().encode('<script>alert(1)</script> historical text').buffer; },
   restore: async (_, revision, asCopy) => { requests.push(['restore', revision.id, asCopy]); return 'Note.md'; }
- });
+ }, false);
  const content = new ElementStub();
  (history as any).contentEl = content;
  const wait = () => new Promise(resolve => setTimeout(resolve, 0));
@@ -672,11 +672,11 @@ test('history shows verified current head even when Drive lists only older versi
  assert.equal(content.walk().filter(el=>el.cls.startsWith('tether-history-row')).length,2);
  history.onClose();
 });
-test('history asks once before automatic retention and opens subsequent revisions by selection', async () => {
+test('history opens older versions by selection automatically, without prompting, and lets users opt out', async () => {
  const snapshot={path:'Note.md',rootId:'vault',file:{id:'file',headRevisionId:'head',size:'3',modifiedTime:'2026-01-03'}};
  const old=[{id:'a',modifiedTime:'2026-01-02',size:'3'},{id:'b',modifiedTime:'2026-01-01',size:'3'}];
  const calls:any[]=[];
- let saved=false;
+ let saved=true;
  const history=new VersionHistoryModal({} as any,'Note.md',{
   snapshot:async()=>snapshot as any,
   page:async()=>({revisions:old}),
@@ -684,18 +684,19 @@ test('history asks once before automatic retention and opens subsequent revision
   setAutoKeep:async enabled=>{saved=enabled;calls.push(['consent',enabled]);},
   open:async(_,version,keep)=>{calls.push(['open',version.id,keep]);return new TextEncoder().encode(version.id).buffer;},
   restore:async()=>{throw new Error('unexpected restore');}
- },false);
+ });
  const content=new ElementStub(); (history as any).contentEl=content;
  const wait=()=>new Promise(resolve=>setTimeout(resolve,0));
  history.onOpen(); await wait();
+ assert.deepEqual(calls,[], 'listing history never pins versions');
  let rows=content.walk().filter(el=>el.cls.startsWith('tether-history-row'));
- rows[1].fire('click');
- assert.deepEqual(calls,[]);
- content.button('Always open on selection').fire('click'); await wait();
- assert.equal(saved,true); assert.deepEqual(calls,[['consent',true],['open','a',true]]);
+ rows[1].fire('click'); await wait();
+ assert.equal(saved,true); assert.deepEqual(calls,[['open','a',true]]);
+ assert.doesNotMatch(content.allText,/Open older versions automatically|Always open on selection/);
+ assert.match(content.allText,/permanently in Drive/);
  assert.equal(content.walk().find(el=>el.tag==='pre')?.text,'a');
  rows=content.walk().filter(el=>el.cls.startsWith('tether-history-row')); rows[2].fire('click'); await wait();
- assert.deepEqual(calls,[['consent',true],['open','a',true],['open','b',true]]);
+ assert.deepEqual(calls,[['open','a',true],['open','b',true]]);
  assert.equal(content.walk().find(el=>el.tag==='pre')?.text,'b');
  content.button('Turn off auto previews').fire('click'); await wait(); assert.equal(saved,false);
  history.onClose();

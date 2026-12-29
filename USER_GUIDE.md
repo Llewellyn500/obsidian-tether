@@ -8,7 +8,7 @@ Detailed setup, sync behaviour, recovery, troubleshooting and privacy informatio
 
 This feature-branch preview supports [encrypted Drive vaults](docs/encryption.md) and in-place Lock/Unlock conversion of current Drive files. Enter the encryption password when connecting a new device. Tether remembers a derived key in the device's app profile and resumes sync automatically on restart. If that key is unavailable, only cloud sync pauses, not local editing. Previous Drive revisions are not converted. The passphrase itself is never stored. File and folder names are not encrypted, and local files remain readable.
 
-Open a synced note or attachment's file menu or command palette and choose **Version history**. Review earlier versions retained by Drive, keep a selected version and preview it, then restore safely or save a separate copy. Read [version history details and retention limits](docs/version-history.md).
+Open a synced note or attachment's file menu or command palette and choose **Version history**. Select an earlier version to open it automatically (Drive permanently retains a version before it can be downloaded). Preview it in memory, then restore safely or save a separate copy. Read [version history details and retention limits](docs/version-history.md).
 
 ## How sync works
 

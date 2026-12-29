@@ -48,7 +48,7 @@ interface GoogleDriveSyncSettings {
 	conversionPending?: boolean;
 	conversionAutoResume?: boolean;
 	conversionResume?: { rootId: string; direction: ConversionDirection; config: EncryptionConfig };
-	historyAutoKeep?: boolean;
+	historyManualPreview?: boolean;
 	syncInterval: number;
 	pollPolicyVersion: number;
 	syncOnStartup: boolean;
@@ -580,7 +580,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			this.settings.vaultRootId !== (old?.vaultRootId || '') || this.settings.vaultMode !== (old?.vaultMode || 'legacy') ||
 			JSON.stringify(this.settings.encryption) !== JSON.stringify(old?.encryption));
 		if (folderChanged) {
-			if (this.settings.folderId !== old?.folderId || this.settings.vaultRootId !== (old?.vaultRootId || '')) this.settings.historyAutoKeep = false;
+			if (this.settings.folderId !== old?.folderId || this.settings.vaultRootId !== (old?.vaultRootId || '')) this.settings.historyManualPreview = false;
 			this.settings.initialPullComplete = false;
 		}
 		if (folderChanged) {
@@ -817,13 +817,13 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			current: async snapshot => { check(); return engine.historyCurrent(snapshot); },
 			setAutoKeep: async enabled => {
 				check();
-				const previous = this.settings.historyAutoKeep;
-				this.settings.historyAutoKeep = enabled;
-				try { await this.saveData(this.settings); } catch (error) { this.settings.historyAutoKeep = previous; throw error; }
+				const previous = this.settings.historyManualPreview;
+				this.settings.historyManualPreview = !enabled;
+				try { await this.saveData(this.settings); } catch (error) { this.settings.historyManualPreview = previous; throw error; }
 			},
 			open: async (snapshot, revision, keep) => { check(); return engine.openHistoryVersion(snapshot, revision, keep); },
 			restore: async (snapshot, revision, asCopy) => { check(); return this.applyHistoryVersion(snapshot, revision, asCopy, check); }
-		}, !!this.settings.historyAutoKeep).open();
+		}, this.settings.historyManualPreview !== true).open();
 	}
 
 	private async applyHistoryVersion(snapshot: HistorySnapshot, revision: DriveRevision, asCopy: boolean, check: () => void) {
