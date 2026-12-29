@@ -2,6 +2,7 @@ import { App, Modal } from 'obsidian';
 import type { HistorySnapshot } from '../sync/engine';
 import { DriveRevision, HISTORY_DOWNLOAD_LIMIT, type HistoryProtection } from '../sync/gdrive';
 import { changedSections } from './conflict-view';
+import { showSelectableText } from './selectable-text';
 import { ENCRYPTED_HEADER_PROPERTY } from '../sync/encryption';
 
 export interface VersionHistoryActions {
@@ -210,11 +211,7 @@ export class VersionHistoryModal extends Modal {
 	}
 	private copyText() {
 		if (this.preview === undefined) return;
-		return this.task(async () => {
-			if (!navigator.clipboard?.writeText) throw new Error('Clipboard access is unavailable. Select the text to copy it.');
-			await navigator.clipboard.writeText(this.preview!);
-			this.success = 'Copied text.';
-		});
+		showSelectableText(this.app, 'Version text', 'Copy the selected text using your normal copy action.', this.preview, 14);
 	}
 
 	private button(parent: HTMLElement, text: string, action: () => unknown, primary = false, disabled = false) {

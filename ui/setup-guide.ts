@@ -1,5 +1,6 @@
-import { App, Modal, Notice } from 'obsidian';
+import { App, Modal } from 'obsidian';
 import { PERSONAL_MODE_SETUP_URL, TETHER_REDIRECT_URI, DRIVE_API_SETUP_URL } from '../auth/setup';
+import { showSelectableText } from './selectable-text';
 
 export class SetupGuideModal extends Modal {
 	constructor(app: App) {
@@ -34,12 +35,8 @@ export class SetupGuideModal extends Modal {
 		const redirect = createClient.createEl('code', { text: TETHER_REDIRECT_URI });
 		redirect.setAttr('style', 'display: block; margin: 8px 0; padding: 8px; overflow-wrap: anywhere; user-select: all;');
 
-		createClient.createEl('button', { text: 'Copy redirect URI' }).onClickEvent(async () => {
-			try {
-				await navigator.clipboard.writeText(TETHER_REDIRECT_URI);
-				new Notice('Redirect URI copied.');
-			} catch { new Notice('Select and copy the redirect URI above.'); }
-		});
+		createClient.createEl('button', { text: 'Copy redirect URI' }).onClickEvent(() =>
+			showSelectableText(this.app, 'Redirect URI', 'Copy the selected URI into Google Cloud.', TETHER_REDIRECT_URI, 2));
 		steps.createEl('li', { text: 'Create the client and select Download JSON before closing the dialog. Keep that file private.' });
 		const enable = steps.createEl('li');
 		enable.createEl('a', { text: 'Enable Google Drive API', href: DRIVE_API_SETUP_URL, cls: 'external-link' });

@@ -1,3 +1,8 @@
+## Tether 2.1.1
+
+- Use selectable text for redirect URIs and historical notes instead of direct plugin clipboard access. Copying remains available through the normal device copy action.
+- Fix version-history switch styling in older Obsidian versions without losing right-to-left support.
+
 ## Tether 2.1 (2.1.0)
 
 ### Optional Drive encryption (beta)
