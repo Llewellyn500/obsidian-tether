@@ -7,6 +7,7 @@ import type { DriveRevision } from './sync/gdrive';
 import { VersionHistoryModal } from './ui/history-modal';
 import { showSelectableText } from './ui/selectable-text';
 import { FolderSuggestModal } from './ui/folder-modal';
+import { requestOtherPluginDataConsent } from './ui/plugin-data-consent';
 import { SetupGuideModal } from './ui/setup-guide';
 import { VaultCipher, encryptionConfig, ENCRYPTED_PROTOCOL, sameEncryption, type EncryptionConfig } from './sync/encryption';
 import { requestVaultPassphrase } from './ui/encryption-modal';
@@ -118,6 +119,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 	private folderIdReservations = new Map<string, Promise<string>>();
 	private verifyConfigurationAfterRestart = false;
 	private restoreRestartNoticeShown = false;
+	private otherPluginDataPrompted = false;
 
 	async onload() {
 		await this.loadSettings();
@@ -270,6 +272,9 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			this.scheduleBackgroundSync();
 		}
 
+		// One choice for previously-linked devices that never decided. Do not
+		// hold up ordinary note sync while a person reviews or dismisses it.
+		this.app.workspace.onLayoutReady(() => { void this.offerOtherPluginDataDefault(); });
 		console.log('Google Drive Sync plugin loaded');
 	}
 
@@ -364,7 +369,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		this.syncEngine.createNewVault = this.settings.vaultMode === 'new';
 		this.syncEngine.protectConfiguration = !!this.settings.configurationRestorePending ||
 			(this.settings.vaultMode === 'existing' && !this.settings.initialPullComplete);
-		this.syncEngine.syncOtherPluginData = !!this.settings.syncOtherPluginData;
+		this.syncEngine.syncOtherPluginData = this.settings.syncOtherPluginData === true;
 		this.syncEngine.encryption = this.settings.encryption;
 		if (this.settings.conversionPending) this.syncEngine.updateStatus('Drive conversion paused', { detail: 'Resume conversion in Tether settings.' }, true);
 		else if (this.encryptionLocked()) this.syncEngine.updateStatus('Encrypted sync needs password', undefined, true);
@@ -602,7 +607,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		}
 	}
 
-	async saveSettings() {
+	async saveSettings(confirmedPluginData?: boolean) {
 		const hadStartupPullPending = this.startupPullTimeoutId !== null;
 		const old = await this.loadData();
 		const folderChanged = !!this.settings.folderId && (this.settings.folderId !== old?.folderId ||
@@ -611,7 +616,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		if (folderChanged) {
 			if (this.settings.folderId !== old?.folderId || this.settings.vaultRootId !== (old?.vaultRootId || '')) {
 				this.settings.historyManualPreview = false;
-				this.settings.syncOtherPluginData = false;
+				this.settings.syncOtherPluginData = confirmedPluginData === true;
 			}
 			this.settings.initialPullComplete = false;
 			this.settings.configurationRestorePending = this.settings.vaultMode === 'existing';
@@ -632,6 +637,9 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			}
 			this.syncEngine = undefined as any;
 		}
+		// Only the explicit folder-confirmation path supplies this value. An upgrade,
+		// unrelated save, or background sync must not opt an existing vault in.
+		if (confirmedPluginData !== undefined) this.settings.syncOtherPluginData = confirmedPluginData;
 		await this.saveData(this.settings);
 
 		if (this.settings.accessToken) {
@@ -644,7 +652,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		this.refreshAutomaticSyncTimers(shouldKeepStartupPullPending);
 	}
 
-	async selectVault(folder: DriveFile, mode: 'new' | 'existing', encryptedNew = false) {
+	async selectVault(folder: DriveFile, mode: 'new' | 'existing', encryptedNew = false, confirmedPluginData = false) {
 		if (this.privacyBusy || this.settings.conversionPending || this.isSyncing) throw new Error('Wait for the current sync or conversion to finish.');
 		if (this.settings.folderId && this.stateManager.pending.size) throw new Error('Resolve or sync all pending changes before changing vaults.');
 		const selected = await this.client.getFile(folder.id);
@@ -683,7 +691,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		this.settings.syncPaused = false;
 		this.settings.syncOnStartup = true;
 		if (this.settings.syncInterval <= 0) this.settings.syncInterval = DEFAULT_CLOUD_CHECK_MINUTES;
-		try { await this.saveSettings(); } catch (error) { this.settings = previousSettings; this.vaultCipher = previousCipher; this.initializeClient(); this.setupSyncEngine(); throw error; }
+		try { await this.saveSettings(confirmedPluginData); } catch (error) { this.settings = previousSettings; this.vaultCipher = previousCipher; this.initializeClient(); this.setupSyncEngine(); throw error; }
 		if (cipher) await this.rememberTrustedDevice(cipher);
 		void this.initialSync(mode === 'existing' ? selected : undefined);
 	}
@@ -781,13 +789,38 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		await this.runSync('push');
 	}
 
+	// Existing connections with no saved choice can review the new default.
+	// A dismissed prompt does not change the setting and does not block sync.
+	private async offerOtherPluginDataDefault(request = () => requestOtherPluginDataConsent(this.app)) {
+		if (this.otherPluginDataPrompted || this.disposed || !this.settings.folderId ||
+			!this.settings.accessToken || this.settings.syncOtherPluginData !== undefined ||
+			this.settings.conversionPending || this.privacyBusy) return;
+		this.otherPluginDataPrompted = true;
+		const folder = this.settings.folderId, root = this.settings.vaultRootId, account = this.settings.userEmail;
+		const stillApplicable = () => !this.disposed && this.settings.folderId === folder &&
+			this.settings.vaultRootId === root && this.settings.userEmail === account &&
+			!!this.settings.accessToken && this.settings.syncOtherPluginData === undefined;
+		try {
+			const choice = await request();
+			if (choice === undefined || !stillApplicable()) return;
+			// Normal sync continues while this prompt is being read. Apply a
+			// choice between passes, not by changing an active engine.
+			if (this.activeSync) await this.activeSync;
+			if (!stillApplicable()) return;
+			await this.setOtherPluginDataSync(choice);
+		} catch (error) {
+			new Notice('Plugin settings choice not saved. You can change it in Tether settings: ' +
+				(error instanceof Error ? error.message : String(error)));
+		}
+	}
+
 	// Keep this preference on the specific linked vault/device, never Drive.
 	// On activation, persist a restore guard before exposing additional files
 	// to the engine, so a previously skipped cloud copy wins over local defaults.
 	async setOtherPluginDataSync(enabled: boolean) {
 		if (this.isSyncing || this.activeSync || this.privacyBusy || this.settings.conversionPending)
 			throw new Error('Wait for sync or conversion to finish.');
-		if (enabled === !!this.settings.syncOtherPluginData) return;
+		if (enabled === this.settings.syncOtherPluginData) return;
 		const previous = { ...this.settings };
 		this.clearAutomaticSyncTimers();
 		this.isSyncing = true;
@@ -1349,10 +1382,10 @@ class GoogleDriveSyncSettingTab extends PluginSettingTab {
 		this.conversionPanel = undefined;
 		const choose = async (mode: 'new' | 'existing', encrypted = false) => {
 			if (!(await this.plugin.ensureValidSession(true))) { this.display(); return; }
-			new FolderSuggestModal(this.app, this.plugin.client, async folder => {
-				await this.plugin.selectVault(folder, mode, encrypted);
+			new FolderSuggestModal(this.app, this.plugin.client, async (folder, otherPluginData) => {
+				await this.plugin.selectVault(folder, mode, encrypted, otherPluginData);
 				this.display();
-			}, mode).open();
+			}, mode, settings.folderId ? !!settings.syncOtherPluginData : true).open();
 		};
 		renderVaultSettings(section, state, choose, id => window.open('https://drive.google.com/open?id=' + encodeURIComponent(id)));
 		if (state.linked) {

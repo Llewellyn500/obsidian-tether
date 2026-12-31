@@ -1,3 +1,8 @@
+## Tether 2.1.4
+
+- New connections preselect **Sync other plugin settings** and show the privacy implications before the user confirms the Drive folder. Turn it off before linking if you do not want to copy additional plugin data.
+- Already linked devices keep their saved settings. If no choice was previously saved, startup offers the preselected option and privacy disclosure; unknown plugin data stays excluded until confirmation. Dismiss it to decide later or choose Keep off. Existing-vault configuration restore remains protected, and Tether credentials, device layouts and backup files stay excluded.
+
 ## Tether 2.1.3
 
 - Restore Homepage dashboard preferences and Iconize folder icon assignments from Drive when connecting an existing vault.
