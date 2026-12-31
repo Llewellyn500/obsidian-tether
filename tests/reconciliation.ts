@@ -1746,3 +1746,179 @@ test('restoring an older version creates a normal new Drive revision and converg
  assert.equal(await b.adapter.read('Note.md'), 'original');
  assert.equal(left.stateManager.pending.size, 0);
 });
+
+test('mobile existing-vault restore includes Homepage and Iconize settings without leaking device secrets', async t => {
+ const drive=new Drive();
+ const root=await drive.createFolder('Vault','parent','vault-root');
+ await drive.patchFile(root.id,{properties:{tetherSync:'2'}});
+ const config=await drive.createFolder('.obsidian',root.id,'config-root');
+ const plugins=await drive.createFolder('plugins',config.id,'plugins-root');
+ const fixture=[
+  ['homepage','{"homepages":{"Main":{"value":"00 - Maps of Content/Dashboard"}},"separateMobile":false}'],
+  ['obsidian-icon-folder','{"01 - Projects":"BoBxsPen","02 - Operations":"BoBxsPackage"}']
+ ];
+ const vault=await disposableVault(drive as any,'parent');t.after(()=>vault.cleanup());
+ for(const [name,value] of fixture) {
+  const folder=await drive.createFolder(name,plugins.id,name+'-folder');
+  drive.commit({id:name,name:'data.json',parents:[folder.id],mimeType:'application/json',modifiedTime:'2020-01-01'},encode(value));
+  await vault.adapter.mkdir('.obsidian/plugins/'+name);
+  await vault.adapter.write('.obsidian/plugins/'+name+'/data.json','{}');
+  await vault.adapter.write('.obsidian/plugins/'+name+'/data.json.bak','PRIVATE LOCAL BACKUP');
+ }
+ const unknown=await drive.createFolder('unknown',plugins.id,'unknown-folder');
+ drive.commit({id:'unknown-data',name:'data.json',parents:[unknown.id],mimeType:'application/json',modifiedTime:'2020-01-01'},encode('REMOTE SECRET'));
+ await vault.adapter.mkdir('.obsidian/plugins/unknown');await vault.adapter.write('.obsidian/plugins/unknown/data.json','LOCAL SECRET');
+ await vault.adapter.mkdir('.obsidian/plugins/tether');await vault.adapter.write('.obsidian/plugins/tether/data.json','LOCAL AUTH');
+ await vault.adapter.write('.obsidian/workspace-mobile.json','LOCAL WORKSPACE');
+ const iconFolder=await drive.createFolder('icons',config.id,'icon-folder');
+ drive.commit({id:'icon-svg',name:'Pen.svg',parents:[iconFolder.id],mimeType:'image/svg+xml',modifiedTime:'2020-01-01'},encode('<svg/>'));
+ const engine=await vault.restart();engine.selectedRootId=root.id;engine.protectConfiguration=true;
+ const before=Platform.isMobileApp;
+ try {
+  (Platform as any).isMobileApp=true;
+  await engine.sync();
+  for(const [name,value] of fixture){
+   assert.equal(await vault.adapter.read('.obsidian/plugins/'+name+'/data.json'),value);
+   assert.equal(new TextDecoder().decode(drive.bytes.get(name)),value);
+   assert.ok(!(await drive.listFiles(name+'-folder')).some(file=>file.name==='data.json.bak'));
+  }
+  assert.equal(await vault.adapter.read('.obsidian/icons/Pen.svg'),'<svg/>');
+  assert.equal(await vault.adapter.read('.obsidian/plugins/unknown/data.json'),'LOCAL SECRET');
+  assert.equal(new TextDecoder().decode(drive.bytes.get('unknown-data')),'REMOTE SECRET');
+  assert.equal(await vault.adapter.read('.obsidian/plugins/tether/data.json'),'LOCAL AUTH');
+  assert.ok(!(await drive.listFiles(plugins.id)).some(file=>file.name==='tether'));
+  assert.ok(!(await drive.listFiles(config.id)).some(file=>file.name==='workspace-mobile.json'));
+  assert.equal(engine.stats.status,'Synced');assert.equal(await engine.configurationMatchesState(),true);
+ } finally { (Platform as any).isMobileApp=before; }
+});
+
+test('explicit restore command repairs previously excluded Homepage and Iconize settings when the Drive cursor is current',async t=>{
+ const {a,b,left,right,drive}=await pair(t);
+ const files=[
+  ['.obsidian/plugins/homepage/data.json','{"homepages":{"Main":{"value":"Dashboard"}}}'],
+  ['.obsidian/plugins/obsidian-icon-folder/data.json','{"01 - Projects":"BoBxsPen"}']
+ ];
+ // The old version skipped these files even when the cloud already held them.
+ const originalExcluded=(right as any).isExcluded.bind(right);
+ (right as any).isExcluded=(path:string)=>files.some(([file])=>file===path)||originalExcluded(path);
+ for(const [path,value] of files){
+  await a.adapter.mkdir(path.slice(0,path.lastIndexOf('/')));await a.adapter.write(path,value);await left.queueChange(path,{kind:'write'});
+ }
+ await left.sync();await right.sync();
+ for(const [path] of files){
+  assert.equal(await b.adapter.exists(path),false);
+  await b.adapter.mkdir(path.slice(0,path.lastIndexOf('/')));await b.adapter.write(path,'{}');
+ }
+ const engine=await b.restart();
+ assert.equal(engine.stateManager.get(ROOT)?.changeToken,await drive.getStartPageToken());
+ const heads=files.map(([path])=>drive.files.get(left.stateManager.get(path)!.driveId)!.headRevisionId);
+ const plugin=new (GoogleDriveSyncPlugin as any)();
+ let persisted=false;
+ Object.assign(plugin,{syncEngine:engine,stateManager:engine.stateManager,
+  settings:{accessToken:'fake',folderId:'parent',vaultRootId:'plugin-presentation-test',vaultMode:'existing',initialPullComplete:true,lastPluginVersion:'2.1.3'},
+  manifest:{version:'2.1.3'},ensureValidSession:async()=>true,activateView:async()=>{},
+  setupSyncEngine:()=>{engine.protectConfiguration=!!plugin.settings.configurationRestorePending;},
+  saveData:async()=>{persisted=!!plugin.settings.configurationRestorePending;},
+  saveSettings:async()=>{persisted=!!plugin.settings.configurationRestorePending;},
+  clearAutomaticSyncTimers:()=>{},scheduleBackgroundSync:()=>{},refreshStatusViews:()=>{}});
+ const sync=engine.sync.bind(engine);
+ engine.sync=async options=>{assert.ok(persisted);assert.ok(engine.protectConfiguration);await sync(options);};
+ await plugin.restoreDriveConfiguration();
+ assert.equal(engine.stats.status,'Synced');assert.equal(persisted,true);
+ for(const [i,[path,value]] of files.entries()){
+  const id=left.stateManager.get(path)!.driveId;
+  assert.equal(await b.adapter.read(path),value);
+  assert.equal(drive.files.get(id)!.headRevisionId,heads[i]);
+  assert.equal(new TextDecoder().decode(drive.bytes.get(id)),value);
+ }
+ assert.equal(await engine.configurationMatchesState(),true);
+ assert.equal(await b.adapter.read('Note.md'),await a.adapter.read('Note.md'));
+});
+
+test('normal linked desktop changes sync presentation settings while unknown plugin settings and backups stay excluded',async t=>{
+ const {a,b,left,right,drive}=await pair(t);
+ const paths=['.obsidian/plugins/homepage/data.json','.obsidian/plugins/obsidian-icon-folder/data.json','.obsidian/plugins/handwriting/data.json'];
+ for(const path of paths){
+  await a.adapter.mkdir(path.slice(0,path.lastIndexOf('/')));await a.adapter.write(path,'{"initial":true}');await left.queueChange(path,{kind:'write'});
+ }
+ await left.sync();await right.sync();
+ for(const path of paths){
+  assert.equal(await b.adapter.read(path),'{"initial":true}');
+  await a.adapter.write(path,'{"intentionalChange":true}');await left.queueChange(path,{kind:'write'});
+ }
+ const excluded=['.obsidian/plugins/homepage/data.json.bak','.obsidian/plugins/obsidian-icon-folder/data.json.backup','.obsidian/plugins/unknown/data.json','.obsidian/plugins/tether/data.json','.obsidian/workspace.json','.obsidian/workspace-mobile.json','.obsidian/workspaces.json'];
+ for(const path of excluded) {
+  await a.adapter.mkdir(path.slice(0,path.lastIndexOf('/')));await a.adapter.write(path,'DO NOT SYNC');assert.equal(left.shouldScheduleLocalChange(path),false);await left.queueChange(path,{kind:'write'});
+ }
+ await left.sync({scan:true});await right.sync();
+ for(const path of paths) assert.equal(await b.adapter.read(path),'{"intentionalChange":true}');
+ for(const path of excluded) assert.equal(await b.adapter.exists(path),false);
+ assert.ok(![...drive.bytes.values()].some(bytes=>new TextDecoder().decode(bytes)==='DO NOT SYNC'));
+ assert.equal(left.stats.failed,0);assert.equal(right.stats.failed,0);
+});
+
+
+test('other plugin data is opt-in, activation first imports unchanged Drive settings with durable protection and hidden conflicts remain automatic', async t=>{
+ const {a,b,left,right,drive}=await pair(t);
+ const path='.obsidian/plugins/example/data.json', remote='{"preference":"desktop"}';
+ const localOnly='.obsidian/plugins/local-example/data.json';
+ await a.adapter.mkdir('.obsidian/plugins/example');await a.adapter.write(path,remote);
+ left.syncOtherPluginData=true;await left.queueChange(path,{kind:'write'});await left.sync();
+ await right.sync();assert.equal(await b.adapter.exists(path),false);
+ assert.equal(right.stateManager.get(ROOT)?.changeToken,await drive.getStartPageToken());
+ await b.adapter.mkdir('.obsidian/plugins/example');await b.adapter.write(path,'{"default":"mobile"}');
+ await b.adapter.mkdir('.obsidian/plugins/local-example');await b.adapter.write(localOnly,'{"newPreference":true}');
+ const plugin=new (GoogleDriveSyncPlugin as any)();
+ let persisted=false, persistedGuard=false;
+ Object.assign(plugin,{syncEngine:right,stateManager:right.stateManager,
+  settings:{accessToken:'fake',folderId:'parent',vaultRootId:'plugin-opt-in-test',vaultMode:'existing',initialPullComplete:true,lastPluginVersion:'2.1.3'},
+  manifest:{version:'2.1.3'},ensureValidSession:async()=>true,activateView:async()=>{},
+  setupSyncEngine:()=>{right.protectConfiguration=!!plugin.settings.configurationRestorePending;right.syncOtherPluginData=!!plugin.settings.syncOtherPluginData;},
+  saveData:async()=>{persisted=!!plugin.settings.syncOtherPluginData;persistedGuard=!!plugin.settings.configurationRestorePending;},
+  saveSettings:async()=>{persistedGuard=!!plugin.settings.configurationRestorePending;plugin.setupSyncEngine();},
+  clearAutomaticSyncTimers:()=>{},scheduleBackgroundSync:()=>{},refreshStatusViews:()=>{}});
+ const sync=right.sync.bind(right);
+ right.sync=async options=>{assert.equal(persisted,true);assert.equal(persistedGuard,true);assert.equal(right.protectConfiguration,true);await sync(options);};
+ await plugin.setOtherPluginDataSync(true);
+ assert.equal(right.stats.status,'Synced');
+ assert.equal(await b.adapter.read(path),remote);
+ assert.equal(right.stateManager.get(localOnly),undefined,'local-only settings must wait for the verified restart');
+ assert.equal(persistedGuard,true);
+ plugin.verifyConfigurationAfterRestart=true;
+ await plugin.runSync('sync',{silent:true,revealStatus:false});
+ assert.equal(persistedGuard,false);assert.equal(right.protectConfiguration,false);
+ right.sync=sync;
+ await right.sync();assert.ok(right.stateManager.get(localOnly)?.driveId,'first unguarded inventory includes permitted local settings');
+ const id=left.stateManager.get(path)!.driveId;
+ await b.adapter.write(path,'{"preference":"local"}');await right.queueChange(path,{kind:'write'});
+ const time=(await b.adapter.stat(path))!.mtime-60_000;
+ drive.commit({...await drive.getFile(id),modifiedTime:new Date(time).toISOString()},encode('{"preference":"remote"}'));
+ await right.sync();
+ assert.equal(right.stats.conflicts.length,0);
+ assert.equal(await b.adapter.read(path),'{"preference":"remote"}');
+ // Opting out before pending changes replay cannot push or delete old copies.
+ await b.adapter.write(path,'{"pendingLocalEdit":true}');await right.queueChange(path,{kind:'write'});
+ await plugin.setOtherPluginDataSync(false);assert.equal(persisted,false);
+ await right.sync();assert.equal(right.stateManager.pending.has(path),false);
+ assert.equal(new TextDecoder().decode(drive.bytes.get(id)),'{"preference":"remote"}');
+ assert.equal(await b.adapter.read(path),'{"pendingLocalEdit":true}');
+ assert.equal(right.shouldScheduleLocalChange(path),false);
+ drive.commit(await drive.getFile(id),encode('{"updatedOnDrive":true}'));
+ await right.sync();assert.equal(await b.adapter.read(path),'{"pendingLocalEdit":true}');
+});
+
+test('the unrestricted plugin-data opt-in never includes Tether auth, backups, workspace layouts or explicitly named credential files',async t=>{
+ const {a,b,left,right,drive}=await pair(t);
+ left.syncOtherPluginData=true;right.syncOtherPluginData=true;
+ const permitted='.obsidian/plugins/unknown/data.json';
+ const blocked=['.obsidian/plugins/tether/data.json','.obsidian/plugins/unknown/data.json.bak','.obsidian/plugins/unknown/credentials.json','.obsidian/plugins/unknown/.env','.obsidian/plugins/unknown/.ssh/key','.obsidian/workspace.json','.obsidian/workspace-mobile.json','.obsidian/workspaces.json','.obsidian/gdrive-sync.json.journal'];
+ await a.adapter.mkdir('.obsidian/plugins/unknown');await a.adapter.write(permitted,'{"colour":"green"}');await left.queueChange(permitted,{kind:'write'});
+ for(const path of blocked.filter(path=>!path.endsWith('gdrive-sync.json.journal'))){
+  await a.adapter.mkdir(path.slice(0,path.lastIndexOf('/')));await a.adapter.write(path,'DO NOT SHARE');await left.queueChange(path,{kind:'write'});
+ }
+ for(const path of blocked)assert.equal(left.shouldScheduleLocalChange(path),false,path);
+ await left.sync();await right.sync();
+ assert.equal(await b.adapter.read(permitted),'{"colour":"green"}');
+ assert.ok(![...drive.bytes.values()].some(bytes=>new TextDecoder().decode(bytes)==='DO NOT SHARE'));
+ for(const path of blocked.filter(path=>!path.endsWith('gdrive-sync.json.journal'))) assert.equal(await b.adapter.exists(path),false,path);
+});

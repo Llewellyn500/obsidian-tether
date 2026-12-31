@@ -1,7 +1,7 @@
 {
   "id": "tether",
   "name": "Tether",
-  "version": "2.1.2",
+  "version": "2.1.3",
   "minAppVersion": "0.15.0",
   "description": "Sync your vault with Google Drive using your own Google Cloud credentials.",
   "author": "Llewellyn Paintsil",

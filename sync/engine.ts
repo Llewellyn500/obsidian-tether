@@ -96,6 +96,8 @@ export class SyncEngine {
 	// During an existing-vault restore, this device's live Obsidian defaults
 	// are never allowed to become the authoritative Drive settings.
 	protectConfiguration = false;
+	// Explicit local opt-in only. Other plugin data can contain account tokens.
+	syncOtherPluginData = false;
 	private configurationInventoryComplete = false;
 	private actualDriveRoot = '';
 	statusBarItem: HTMLElement;
@@ -153,6 +155,7 @@ export class SyncEngine {
 	}
 
 	resetConfigurationInventory() { this.configurationInventoryComplete = false; }
+	requestLocalInventory() { this.lastLocalScanAt = 0; }
 
 	// On a fresh app launch, verify the actual restored bytes before permitting
 	// configuration uploads again. File timestamps alone are not sufficient.
@@ -516,7 +519,9 @@ export class SyncEngine {
 			for (const [path, op] of operations) {
 				const original = op.id && state.paths.get(op.id);
 				if (this.isProtectedConfig(path) || (op.from && this.isProtectedConfig(op.from)) ||
-					(original && this.isProtectedConfig(original))) {
+					(original && this.isProtectedConfig(original)) ||
+					this.isExcluded(path) || (op.from && this.isExcluded(op.from)) ||
+					(original && this.isExcluded(original))) {
 					operations.delete(path);
 					state.ack(path, op);
 				}
@@ -1386,7 +1391,13 @@ export class SyncEngine {
 			if (relative === 'workspace.json' || relative === 'workspace-mobile.json' ||
 				relative === 'tether-diagnostics.txt' || relative === 'plugins/tether' || relative === 'workspaces.json' ||
 				relative.startsWith('plugins/tether/')) return true;
-			if (/^plugins\/[^/]+\/data\.json(?:\.|$)/i.test(relative) && relative !== 'plugins/handwriting/data.json') return true;
+			// Explicitly allow presentation settings whose format is known. Do not
+			// sync other plugins' account tokens or device-local data, nor backup copies.
+			if (/^plugins\/[^/]+\/data\.json(?:\.|$)/i.test(relative) &&
+				relative !== 'plugins/handwriting/data.json' &&
+				relative !== 'plugins/homepage/data.json' &&
+				relative !== 'plugins/obsidian-icon-folder/data.json' &&
+				!(this.syncOtherPluginData && /^plugins\/[^/]+\/data\.json$/i.test(relative))) return true;
 		}
 
 		for (const segment of segments) {
