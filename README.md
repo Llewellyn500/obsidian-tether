@@ -83,7 +83,7 @@ On your other devices, use **Copy credentials** and **Paste credentials** to reu
 | **Another device** | Create an empty Obsidian vault, install Tether and sign in. Select **Choose vault**, open the existing Drive vault and choose **Use this vault**. Tether downloads the contents. |
 | **A vault you already copied** | Link it to its existing Drive folder. Matching files need no upload; different copies are protected for review. |
 
-Open the Tether sidebar and wait until it says **Up to date** before switching devices. No manual copying or renaming of an existing Drive vault is needed.
+Open the Tether sidebar and wait until it says **Up to date** before switching devices. After restoring an existing vault, close and reopen Obsidian when prompted so restored settings take effect. No manual copying or renaming of an existing Drive vault is needed.
 
 > [!IMPORTANT]
 > Upgrading from Tether 1.x? Back up your vault, pause sync and update all your devices to the latest version before resuming. Older versions can overwrite files. See the [upgrade guide](USER_GUIDE.md#upgrading-an-existing-vault).

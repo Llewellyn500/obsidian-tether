@@ -1365,6 +1365,154 @@ test('hidden conflicts prefer Drive within two minutes, otherwise use newer loca
 });
 
 
+test('restoring an existing vault never uploads newer Obsidian defaults or device-only settings', async t => {
+ const drive=new Drive();
+ const root=await drive.createFolder('Arcarium','parent','vault-root');
+ await drive.patchFile(root.id,{properties:{tetherSync:'2'}});
+ const config=await drive.createFolder('.obsidian',root.id,'config-root');
+ const originals: Record<string,string>={'appearance.json':'{"cssTheme":"Vanilla AMOLED"}','app.json':'{"attachmentFolderPath":"99 - Meta/attachments"}','community-plugins.json':'["tether","obsidian-icon-folder"]','core-plugins.json':'{"file-explorer":true}','graph.json':'{"showOrphans":false}'};
+ for(const [name,body] of Object.entries(originals))drive.commit({id:name,name,parents:[config.id],mimeType:'application/json',modifiedTime:'2020-01-01'},encode(body));
+ const vault=await disposableVault(drive as any,'parent');t.after(()=>vault.cleanup());
+ for(const name of Object.keys(originals))await vault.adapter.write('.obsidian/'+name,'{}');
+ await vault.adapter.write('.obsidian/mobile-only.json','{"default":true}');
+ await vault.adapter.write('My local note.md','Keep this note');
+ const engine=await vault.restart();engine.selectedRootId=root.id;engine.protectConfiguration=true;
+ const before=Platform.isMobileApp;
+ try {
+  (Platform as any).isMobileApp=true;
+  await engine.sync();
+  for(const [name,body] of Object.entries(originals)){
+   assert.equal(await vault.adapter.read('.obsidian/'+name),body);
+   assert.equal(new TextDecoder().decode(drive.bytes.get(name)),body);
+  }
+  assert.ok(!(await drive.listFiles(config.id)).some(item=>item.name==='mobile-only.json'));
+  assert.ok((await drive.listFiles(root.id)).some(item=>item.name==='My local note.md'));
+  assert.equal(engine.stats.status,'Synced');assert.equal(await engine.configurationMatchesState(),true);
+ }finally{(Platform as any).isMobileApp=before;}
+});
+
+test('a guarded restore repairs tracked defaults, drops stale config moves/deletes, and survives a restart', async t=>{
+ const {a,b,left,right,drive}=await pair(t);
+ const paths=['.obsidian/appearance.json','.obsidian/app.json','.obsidian/graph.json'];
+ const values=['{"cssTheme":"Vanilla AMOLED"}','{"attachmentFolderPath":"99 - Meta"}','{"showOrphans":false}'];
+ for(const [i,path] of paths.entries()){await a.adapter.write(path,values[i]);await left.queueChange(path,{kind:'write'});}
+ await left.sync();await right.sync();
+ // Simulate a previously interrupted restore: persisted operations include
+ // a default write, a delete, and moving a configuration file.
+ await b.adapter.write(paths[0],'{}');await right.queueChange(paths[0],{kind:'write'});
+ await b.adapter.remove(paths[1]);await right.queueChange(paths[1],{kind:'delete'});
+ await b.adapter.rename(paths[2],'.obsidian/old-graph.json');
+ await right.queueChange('.obsidian/old-graph.json',{kind:'move',from:paths[2]});
+ const guarded=await b.restart();guarded.protectConfiguration=true;
+ assert.equal(await guarded.configurationMatchesState(),false);
+ await guarded.sync();
+ for(const [i,path] of paths.entries()){
+  assert.equal(await b.adapter.read(path),values[i]);
+  const id=left.stateManager.get(path)!.driveId;
+  assert.equal(new TextDecoder().decode(drive.bytes.get(id)),values[i]);assert.ok(!(await drive.getFile(id)).trashed);
+ }
+ assert.equal(guarded.stateManager.pending.size,0);
+ assert.equal(await guarded.configurationMatchesState(),true);
+ // Runtime rewrites after the pull cannot escape in a later scan or queued event.
+ await b.adapter.write(paths[0],'{}');
+ assert.equal(guarded.shouldScheduleLocalChange(paths[0]),false);
+ await guarded.queueChange(paths[0],{kind:'write'});assert.equal(guarded.stateManager.pending.size,0);
+ const restarted=await b.restart();restarted.protectConfiguration=true;
+ assert.equal(await restarted.configurationMatchesState(),false);
+ await restarted.sync();
+ assert.equal(await b.adapter.read(paths[0]),values[0]);
+ // The guard can end after the next verified app restart, without blocking
+ // everyday intentional changes on an already synced device.
+ assert.equal(await restarted.configurationMatchesState(),true);
+ restarted.protectConfiguration=false;
+ await b.adapter.write(paths[0],'{"cssTheme":"Intentional new theme"}');
+ await restarted.queueChange(paths[0],{kind:'write'});await restarted.sync();
+ assert.equal(new TextDecoder().decode(drive.bytes.get(left.stateManager.get(paths[0])!.driveId)),'{"cssTheme":"Intentional new theme"}');
+});
+
+test('Obsidian rewriting a setting just after a protected download cannot become the agreed checksum', async t=>{
+ const drive=new Drive();
+ const root=await drive.createFolder('Arcarium','parent','vault-root');
+ await drive.patchFile(root.id,{properties:{tetherSync:'2'}});
+ const config=await drive.createFolder('.obsidian',root.id,'config-root');
+ const value='{"cssTheme":"Vanilla AMOLED"}',path='.obsidian/appearance.json';
+ drive.commit({id:'appearance',name:'appearance.json',parents:[config.id],mimeType:'application/json',modifiedTime:'2020-01-01'},encode(value));
+ const vault=await disposableVault(drive as any,'parent');t.after(()=>vault.cleanup());
+ await vault.adapter.write(path,'{}');
+ const engine=await vault.restart();engine.selectedRootId=root.id;engine.protectConfiguration=true;
+ const rename=vault.adapter.rename.bind(vault.adapter);
+ let rewritten=false;
+ vault.adapter.rename=async (from,to)=>{await rename(from,to);if(to===path&&!rewritten){rewritten=true;await vault.adapter.write(path,'{}');}};
+ await engine.sync();
+ assert.equal(new TextDecoder().decode(drive.bytes.get('appearance')),value);
+ assert.equal(await engine.configurationMatchesState(),false);
+ assert.ok(engine.stateManager.get(ROOT)?.remoteRetries?.some(item=>item.id==='appearance'));
+ const retry=await vault.restart();retry.selectedRootId=root.id;retry.protectConfiguration=true;
+ await retry.sync();
+ assert.equal(await vault.adapter.read(path),value);
+ assert.equal(await retry.configurationMatchesState(),true);
+ assert.equal(new TextDecoder().decode(drive.bytes.get('appearance')),value);
+});
+
+test('plugin persists protection before existing-vault reconciliation and releases only on a verified fresh app launch', async t=>{
+ const {a,b,left,right,drive}=await pair(t);
+ const path='.obsidian/app.json',value='{"attachmentFolderPath":"99 - Meta"}';
+ await a.adapter.write(path,value);await left.queueChange(path,{kind:'write'});await left.sync();await right.sync();
+ await b.adapter.write(path,'{}');await right.queueChange(path,{kind:'write'});
+ const plugin=new (GoogleDriveSyncPlugin as any)();
+ let durablePending=false;
+ Object.assign(plugin,{syncEngine:right,stateManager:right.stateManager,
+  settings:{accessToken:'fake',folderId:'parent',vaultRootId:'plugin-test-root',vaultMode:'existing',initialPullComplete:false,lastPluginVersion:'2.1.1'},
+  manifest:{version:'2.1.1'},ensureValidSession:async()=>true,
+  setupSyncEngine:()=>{right.protectConfiguration=!!plugin.settings.configurationRestorePending;},
+  saveData:async()=>{durablePending=!!plugin.settings.configurationRestorePending;},
+  saveSettings:async()=>{durablePending=!!plugin.settings.configurationRestorePending;},
+  refreshStatusViews:()=>{}});
+ const original=right.sync.bind(right);
+ right.sync=async options=>{assert.equal(durablePending,true);assert.equal(right.protectConfiguration,true);await original(options);};
+ await plugin.runSync('sync',{silent:true,revealStatus:false});
+ assert.equal(plugin.settings.initialPullComplete,true);assert.equal(durablePending,true);
+ assert.equal(await b.adapter.read(path),value);
+ await plugin.runSync('sync',{silent:true,revealStatus:false});
+ assert.equal(durablePending,true,'a second sync in the same app session must not release the guard');
+ // This flag is only set on plugin startup in a genuinely new window.
+ plugin.verifyConfigurationAfterRestart=true;
+ await plugin.runSync('sync',{silent:true,revealStatus:false});
+ assert.equal(durablePending,false);
+ assert.equal(new TextDecoder().decode(drive.bytes.get(left.stateManager.get(path)!.driveId)),value);
+});
+
+test('a verified restart cannot release settings protection if a different Drive configuration arrived during startup', async t=>{
+ const {a,b,left,right,drive}=await pair(t);
+ const path='.obsidian/appearance.json',defaultSettings='{}',restored='{"cssTheme":"Vanilla AMOLED"}';
+ await a.adapter.write(path,defaultSettings);await left.queueChange(path,{kind:'write'});await left.sync();await right.sync();
+ assert.equal(await right.configurationMatchesState(),true);
+ const id=left.stateManager.get(path)!.driveId;drive.commit(await drive.getFile(id),encode(restored));
+ const plugin=new (GoogleDriveSyncPlugin as any)();
+ let durablePending=true;
+ Object.assign(plugin,{syncEngine:right,stateManager:right.stateManager,verifyConfigurationAfterRestart:true,
+  settings:{accessToken:'fake',folderId:'parent',vaultRootId:'changed-config-root',vaultMode:'existing',configurationRestorePending:true,initialPullComplete:true,lastPluginVersion:'2.1.1'},
+  manifest:{version:'2.1.1'},ensureValidSession:async()=>true,
+  setupSyncEngine:()=>{right.protectConfiguration=!!plugin.settings.configurationRestorePending;},
+  saveSettings:async()=>{durablePending=!!plugin.settings.configurationRestorePending;},refreshStatusViews:()=>{}});
+ await plugin.runSync('sync',{silent:true,revealStatus:false});
+ assert.equal(await b.adapter.read(path),restored);
+ assert.equal(plugin.settings.configurationRestorePending,true);
+ assert.equal(durablePending,true,'a different Drive head must be loaded in a fresh window first');
+});
+
+test('a legacy first pull also prefers the existing Drive settings when no local checksum was agreed', async t=>{
+ const {a,left,drive}=await pair(t);
+ const path='.obsidian/appearance.json';
+ await a.adapter.write(path,'{"cssTheme":"Vanilla AMOLED"}');await left.queueChange(path,{kind:'write'});await left.sync();
+ const vault=await disposableVault(drive as any,'parent');t.after(()=>vault.cleanup());
+ await vault.adapter.write(path,'{}');
+ const engine=await vault.restart();
+ await engine.sync();
+ assert.equal(await vault.adapter.read(path),'{"cssTheme":"Vanilla AMOLED"}');
+ assert.equal(new TextDecoder().decode(drive.bytes.get(left.stateManager.get(path)!.driveId)),'{"cssTheme":"Vanilla AMOLED"}');
+});
+
 test('a replacement hidden Drive file at the same path repairs an unavailable tracked ID without deleting local data',async t=>{
  const {a,b,left,right,drive}=await pair(t);
  const path='.obsidian/settings.json';await a.adapter.write(path,'old');

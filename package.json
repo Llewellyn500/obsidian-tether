@@ -1,6 +1,6 @@
 {
   "name": "tether",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "description": "A high-performance Google Drive sync engine by Llewellyn Paintsil.",
   "main": "main.js",
   "scripts": {

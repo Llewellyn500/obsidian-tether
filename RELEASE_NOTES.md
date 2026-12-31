@@ -1,3 +1,10 @@
+## Tether 2.1.2
+
+- Protect existing vault settings during new-device restores. Fresh Obsidian defaults can no longer win just because their timestamps are newer.
+- Keep configuration uploads, moves and deletions protected across interrupted restores. Close and reopen Obsidian after the initial restore; Tether verifies the restored settings before normal configuration sync resumes.
+- Repair settings on an already linked device using **Tether: Restore vault settings from Drive** in the command palette. This does not reset note history or unlink the vault.
+- Update all devices before reconnecting a newly restored device. If the wrong settings were already uploaded, recover the correct Drive versions or a backup first; the patch cannot infer which old settings were correct.
+
 ## Tether 2.1.1
 
 - Use selectable text for redirect URIs and historical notes instead of direct plugin clipboard access. Copying remains available through the normal device copy action.

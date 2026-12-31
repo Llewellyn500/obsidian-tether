@@ -3423,6 +3423,8 @@ var SyncEngine = class {
     this.confirmAction = confirmAction;
     this.selectedRootId = "";
     this.createNewVault = false;
+    this.protectConfiguration = false;
+    this.configurationInventoryComplete = false;
     this.actualDriveRoot = "";
     this.folderCache = /* @__PURE__ */ new Map();
     this.folderEnsurePromises = /* @__PURE__ */ new Map();
@@ -3474,8 +3476,44 @@ var SyncEngine = class {
     this.stopRequested = true;
     this.updateStatus("Stopping...", void 0, true);
   }
+  isConfigurationPath(path) {
+    const config = (this.app.vault.configDir || ".obsidian").toLowerCase();
+    const lower = path.toLowerCase();
+    return lower === config || lower.startsWith(config + "/");
+  }
+  isProtectedConfig(path) {
+    return this.protectConfiguration && this.isConfigurationPath(path);
+  }
+  resetConfigurationInventory() {
+    this.configurationInventoryComplete = false;
+  }
+  configurationFingerprint() {
+    const entries = Object.entries(this.stateManager.state).filter(([path, entry]) => this.isConfigurationPath(path) && !this.isExcluded(path) && !entry.deletedAt && !entry.folder).map(([path, entry]) => [path, entry.driveId, entry.etag]).sort((a, b) => a[0].localeCompare(b[0]));
+    return JSON.stringify(entries);
+  }
+  async configurationMatchesState() {
+    var _a, _b;
+    if ((_b = (_a = this.stateManager.get(ROOT)) == null ? void 0 : _a.remoteRetries) == null ? void 0 : _b.some((retry) => this.isConfigurationPath(retry.path)))
+      return false;
+    for (const [path, entry] of Object.entries(this.stateManager.state)) {
+      if (!this.isConfigurationPath(path) || this.isExcluded(path) || entry.deletedAt || entry.folder)
+        continue;
+      const stat = await this.safeStat(path);
+      if (!entry.etag || !stat || stat.type !== "file")
+        return false;
+      try {
+        const local = await localContent(this.app.vault.adapter, path, stat, () => {
+        }, entry.etag);
+        if (local.checksum !== entry.etag || !this.sameLocalFile(stat, await this.safeStat(path)))
+          return false;
+      } catch (e) {
+        return false;
+      }
+    }
+    return true;
+  }
   shouldScheduleLocalChange(path, stat) {
-    if (this.isExcluded(path) || this.applyingRemotePaths.has(path))
+    if (this.isProtectedConfig(path) || this.isExcluded(path) || this.applyingRemotePaths.has(path))
       return false;
     const previous = this.stateManager.get(path);
     return !stat || !previous || !previous.etag || previous.lastSyncedMtime !== stat.mtime || previous.localCtime !== stat.ctime || previous.localSize !== stat.size;
@@ -3525,7 +3563,7 @@ var SyncEngine = class {
   }
   async queueChange(path, op) {
     var _a, _b;
-    if (this.isExcluded(path) || this.applyingRemotePaths.has(path))
+    if (this.isProtectedConfig(path) || op.from && this.isProtectedConfig(op.from) || this.isExcluded(path) || this.applyingRemotePaths.has(path))
       return;
     if (((_a = op.from) == null ? void 0 : _a.endsWith(PARTIAL_DOWNLOAD_SUFFIX)) || ((_b = op.from) == null ? void 0 : _b.endsWith(".tether-backup")))
       return;
@@ -3741,7 +3779,7 @@ var SyncEngine = class {
     return path;
   }
   async reconcile(options) {
-    var _a, _b, _c, _d, _e, _f, _g;
+    var _a, _b, _c, _d, _e, _f, _g, _h;
     if (!this.folderId)
       throw new Error("Select a Drive folder in Tether settings.");
     this.silent = !!options.silent;
@@ -3780,6 +3818,15 @@ var SyncEngine = class {
       const root = await this.ensureVaultRoot(this.app.vault.getName(), options.selectedVault);
       this.folderCache.set("", root);
       const operations = new Map(state.pending);
+      for (const [path, op] of operations) {
+        const original = op.id && state.paths.get(op.id);
+        if (this.isProtectedConfig(path) || op.from && this.isProtectedConfig(op.from) || original && this.isProtectedConfig(original)) {
+          operations.delete(path);
+          state.ack(path, op);
+        }
+      }
+      await state.save();
+      const hadCursor = !!((_c = state.get(ROOT)) == null ? void 0 : _c.changeToken);
       const writes = new Set(options.localPaths);
       for (const [path, op] of operations) {
         this.forceRead.add(path);
@@ -3815,7 +3862,7 @@ var SyncEngine = class {
         if (!this.blocked.has(path)) {
           const agreed = state.get(path);
           const expected = decision.choice === "local" ? decision.conflict.hash : decision.choice === "merged" && decision.draft !== void 0 ? digest(new TextEncoder().encode(decision.draft).buffer) : void 0;
-          if ((agreed == null ? void 0 : agreed.etag) && !agreed.deletedAt && !((_c = agreed.preserved) == null ? void 0 : _c.length) && (expected ? agreed.etag === expected : agreed.revision === decision.conflict.revision)) {
+          if ((agreed == null ? void 0 : agreed.etag) && !agreed.deletedAt && !((_d = agreed.preserved) == null ? void 0 : _d.length) && (expected ? agreed.etag === expected : agreed.revision === decision.conflict.revision)) {
             state.ack(path, op);
             await state.save();
             this.checked.add(path);
@@ -3827,6 +3874,11 @@ var SyncEngine = class {
         this.refreshConflicts();
       }
       await this.pullFromRemote(root);
+      if (this.protectConfiguration && !this.configurationInventoryComplete) {
+        if (hadCursor)
+          await this.refreshConfiguration(root);
+        this.configurationInventoryComplete = !this.stats.failed && ![...this.hiddenDeferred].some((path) => this.isConfigurationPath(path));
+      }
       for (const [path, op] of operations) {
         if (!op.id || op.kind === "delete")
           continue;
@@ -3844,7 +3896,7 @@ var SyncEngine = class {
       }
       this.throwIfStopped();
       if (!this.stats.failed) {
-        const cursor = (_d = state.get(ROOT)) == null ? void 0 : _d.changeToken;
+        const cursor = (_e = state.get(ROOT)) == null ? void 0 : _e.changeToken;
         if (cursor)
           await this.saveChangeToken(root, cursor);
         for (const [path, op] of operations) {
@@ -3853,14 +3905,14 @@ var SyncEngine = class {
         }
       }
       for (const { path } of this.stats.deferred) {
-        if (!state.pending.has(path) && ((_e = state.get(path)) == null ? void 0 : _e.preserved))
+        if (!state.pending.has(path) && ((_f = state.get(path)) == null ? void 0 : _f.preserved))
           await state.queue(path, { kind: "write", retry: true });
       }
       const visiblePending = [...state.pending.keys()].some((path) => !isHiddenSyncPath(path));
       const success = !this.stats.failed && !this.stats.conflicts.length && !this.stats.deferred.length && !visiblePending;
       if (success) {
         const lastSuccess = new Date().toISOString();
-        if (this.stats.processed || !((_f = state.get(ROOT)) == null ? void 0 : _f.lastSuccess))
+        if (this.stats.processed || !((_g = state.get(ROOT)) == null ? void 0 : _g.lastSuccess))
           state.set(ROOT, { ...state.get(ROOT), lastSuccess });
       }
       await state.save();
@@ -3868,7 +3920,7 @@ var SyncEngine = class {
         await this.cleanupSyncedRecoveryCopies();
       const status = this.stats.failed ? "Failed" : this.stats.conflicts.length ? "Conflict" : this.stats.deferred.length || visiblePending ? "Pending" : "Synced";
       if (status === "Synced") {
-        const lastSuccess = (_g = state.get(ROOT)) == null ? void 0 : _g.lastSuccess;
+        const lastSuccess = (_h = state.get(ROOT)) == null ? void 0 : _h.lastSuccess;
         if (lastSuccess)
           this.stats.lastSync = new Date(lastSuccess).toLocaleString();
       }
@@ -4260,6 +4312,20 @@ var SyncEngine = class {
     if (tombstones.size)
       await this.applyTrash(tombstones);
   }
+  async refreshConfiguration(root) {
+    const config = this.app.vault.configDir || ".obsidian";
+    const folders = (await this.client.listFiles(root)).filter((file) => file.mimeType === GOOGLE_FOLDER_MIME_TYPE && file.name.toLowerCase() === config.toLowerCase());
+    if (folders.length > 1)
+      throw new Error("Duplicate Drive configuration folders. Review them before restoring settings.");
+    if (!folders.length)
+      return;
+    const items = /* @__PURE__ */ new Map([[folders[0].id, folders[0]]]);
+    await this.collectTree(folders[0].id, config, items);
+    for (const [path, entry] of Object.entries(this.stateManager.state))
+      if (this.isConfigurationPath(path) && items.has(entry.driveId))
+        this.forceRead.add(path);
+    await this.applyRemote(root, items);
+  }
   async pushToRemote(root, changed) {
     var _a, _b;
     const local = changed != null ? changed : await this.collectLocalPathSet("");
@@ -4317,7 +4383,7 @@ var SyncEngine = class {
       const candidates = [];
       for (const path of paths.slice(offset, offset + 64)) {
         this.throwIfStopped();
-        if (this.isExcluded(path) || this.blocked.has(path)) {
+        if (this.isProtectedConfig(path) || this.isExcluded(path) || this.blocked.has(path)) {
           await process(path);
           continue;
         }
@@ -4614,6 +4680,10 @@ var SyncEngine = class {
       const remote = await this.client.getFile(entry.driveId);
       if (!remote.trashed)
         continue;
+      if (this.isProtectedConfig(path)) {
+        state.set(path, { ...entry, deletedAt: Date.now() });
+        continue;
+      }
       const stat = await this.safeStat(path);
       if (stat) {
         if (stat.type === "folder") {
@@ -4825,11 +4895,31 @@ var SyncEngine = class {
     }
   }
   async processLocalPath(path, root, parallel = false) {
-    var _a, _b, _c, _d, _e;
+    var _a, _b, _c, _d, _e, _f, _g;
     const stat = await this.safeStat(path);
+    if (this.isProtectedConfig(path)) {
+      const entry2 = this.stateManager.get(path);
+      if (!entry2 || entry2.deletedAt || entry2.pendingCreate || entry2.folder)
+        return;
+      if (stat && entry2.etag && !this.forceRead.has(path) && this.unchanged(entry2, stat))
+        return;
+      const remote2 = await this.lookup(entry2.driveId);
+      if (!remote2) {
+        this.rememberMissing(entry2.driveId, path);
+        return;
+      }
+      if (remote2.trashed)
+        return;
+      if (remote2.name !== nameOf(path) || !((_b = remote2.parents) == null ? void 0 : _b.includes((_a = this.stateManager.get(parentOf(path) || ROOT)) == null ? void 0 : _a.driveId))) {
+        this.addDeferredFile(path, "Drive moved this setting. Retrying after the next Drive check.");
+        return;
+      }
+      await this.processRemoteFile(path, remote2);
+      return;
+    }
     if (!stat)
       return;
-    if (parallel && (stat.type !== "file" || ((_a = this.stateManager.get(path)) == null ? void 0 : _a.deletedAt)))
+    if (parallel && (stat.type !== "file" || ((_c = this.stateManager.get(path)) == null ? void 0 : _c.deletedAt)))
       return false;
     const cached = this.cachedConflicts.get(path);
     if (cached && this.sameLocalFile(cached.stat, stat) && await this.app.vault.adapter.exists(cached.conflict.path)) {
@@ -4840,7 +4930,7 @@ var SyncEngine = class {
     }
     let entry = this.stateManager.get(path);
     if (entry == null ? void 0 : entry.deletedAt) {
-      if (!this.forceRead.has(path) || ((_b = this.stateManager.pending.get(path)) == null ? void 0 : _b.retry)) {
+      if (!this.forceRead.has(path) || ((_d = this.stateManager.pending.get(path)) == null ? void 0 : _d.retry)) {
         this.addDeferredFile(path, "A previously deleted file reappeared. Rename it to restore it as a new file.");
         return;
       }
@@ -4854,7 +4944,7 @@ var SyncEngine = class {
     }
     if ((entry == null ? void 0 : entry.etag) && !entry.upload && !entry.preserved && !this.forceRead.has(path) && this.unchanged(entry, stat))
       return;
-    if ((entry == null ? void 0 : entry.etag) && !entry.upload && !entry.preserved && !this.decisions.has(path) && ((_d = (_c = this.stateManager.pending) == null ? void 0 : _c.get(path)) == null ? void 0 : _d.kind) === "write" && this.unchanged(entry, stat) && stat.size <= 1024 * 1024) {
+    if ((entry == null ? void 0 : entry.etag) && !entry.upload && !entry.preserved && !this.decisions.has(path) && ((_f = (_e = this.stateManager.pending) == null ? void 0 : _e.get(path)) == null ? void 0 : _f.kind) === "write" && this.unchanged(entry, stat) && stat.size <= 1024 * 1024) {
       const verified = await this.readStableLocalFile(path, stat, entry.etag);
       if (!verified || verified.checksum === entry.etag)
         return;
@@ -4879,7 +4969,7 @@ var SyncEngine = class {
       await this.applyTrash(/* @__PURE__ */ new Set([path]));
       return;
     }
-    if (remote && (remote.name !== nameOf(path) || !((_e = remote.parents) == null ? void 0 : _e.includes(parent)))) {
+    if (remote && (remote.name !== nameOf(path) || !((_g = remote.parents) == null ? void 0 : _g.includes(parent)))) {
       this.addDeferredFile(path, "Drive moved this file. Check its location and retry.");
       return;
     }
@@ -4922,7 +5012,7 @@ var SyncEngine = class {
     }
     if (stat.type !== "file")
       throw new Error(`A local folder already exists at ${path}.`);
-    if ((entry == null ? void 0 : entry.etag) && !entry.upload && !entry.preserved && entry.etag === remote.sha256Checksum && entry.driveId === remote.id && !entry.deletedAt && !this.forceRead.has(path) && this.unchanged(entry, stat) && (!this.markdown(path) || entry.revision)) {
+    if ((entry == null ? void 0 : entry.etag) && !entry.upload && !entry.preserved && entry.etag === remote.sha256Checksum && entry.driveId === remote.id && !entry.deletedAt && !this.isProtectedConfig(path) && (!this.forceRead.has(path) && this.unchanged(entry, stat)) && (!this.markdown(path) || entry.revision)) {
       const revision = this.revision(remote);
       if (entry.revision !== revision || entry.remoteMtime !== remote.modifiedTime)
         this.stateManager.set(path, { ...entry, revision, remoteMtime: remote.modifiedTime });
@@ -4976,6 +5066,11 @@ var SyncEngine = class {
     }
     const agreed = (entry == null ? void 0 : entry.driveId) === remote.id && !entry.deletedAt ? entry.etag : void 0;
     const choice = decision == null ? void 0 : decision.choice;
+    if (this.isProtectedConfig(path) || !choice && this.isConfigurationPath(path) && !agreed) {
+      await this.backupLocal(path, local.checksum);
+      await this.download(path, remote, stat);
+      return;
+    }
     if (!choice && isHiddenSyncPath(path) && agreed !== remote.sha256Checksum && agreed !== local.checksum) {
       const driveTime = Date.parse(remote.modifiedTime);
       const preferLocal = Number.isFinite(driveTime) && stat.mtime - driveTime > HIDDEN_LOCAL_NEWER_MS;
@@ -5049,6 +5144,10 @@ var SyncEngine = class {
   }
   async upload(path, local, parent, remote) {
     var _a, _b, _c, _d;
+    if (this.isProtectedConfig(path)) {
+      this.addDeferredFile(path, "Settings uploads are held until Obsidian is reopened after restore.");
+      return;
+    }
     const state = this.stateManager;
     let id = (remote == null ? void 0 : remote.id) || ((_a = state.get(path)) == null ? void 0 : _a.driveId);
     if (!id) {
@@ -5444,6 +5543,9 @@ var SyncEngine = class {
         continue;
       }
       const isFolderGroup = group[0].mimeType === GOOGLE_FOLDER_MIME_TYPE;
+      if (this.isProtectedConfig(this.remotePath(parentPath, group[0].name))) {
+        throw new Error("Duplicate Drive settings at " + this.remotePath(parentPath, group[0].name) + ". Review them before restoring settings.");
+      }
       try {
         canonicalItems.push(isFolderGroup ? await this.mergeDuplicateRemoteFolders(group, parentPath) : await this.mergeDuplicateRemoteFiles(group, parentPath));
       } catch (e) {
@@ -5693,10 +5795,10 @@ var SyncEngine = class {
       this.addDeferredFile(path, "The local file moved during download. Tether will recheck it.");
       return;
     }
-    if (this.markdown(path) && stat.size <= AUTO_MERGE_BYTES) {
+    if (this.markdown(path) && stat.size <= AUTO_MERGE_BYTES || this.isConfigurationPath(path)) {
       const saved = await this.readStableLocalFile(path, stat, remoteFile.sha256Checksum);
       if (!saved || saved.checksum !== remoteFile.sha256Checksum) {
-        this.addDeferredFile(path, "The note changed just after download. Tether will compare both copies.");
+        this.addDeferredFile(path, "The file changed just after download. Tether will compare both copies.");
         return;
       }
       await this.recordAgreement(path, remoteFile, stat, saved.content);
@@ -7145,6 +7247,12 @@ var DEFAULT_SETTINGS = {
   initialPullComplete: false,
   lastPluginVersion: ""
 };
+function configurationRestoreSessions() {
+  var _a;
+  const key = Symbol.for("tether.configurationRestoreSessions");
+  const registry = globalThis;
+  return (_a = registry[key]) != null ? _a : registry[key] = /* @__PURE__ */ new Set();
+}
 var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
   constructor() {
     super(...arguments);
@@ -7164,9 +7272,16 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     this.privacyPauseRequested = false;
     this.loginBusy = false;
     this.folderIdReservations = /* @__PURE__ */ new Map();
+    this.verifyConfigurationAfterRestart = false;
+    this.restoreRestartNoticeShown = false;
   }
   async onload() {
     await this.loadSettings();
+    const session = configurationRestoreSessions();
+    const key = this.settings.vaultRootId || this.settings.folderId;
+    this.verifyConfigurationAfterRestart = !!this.settings.configurationRestorePending && this.settings.initialPullComplete && !session.has(key);
+    if (this.settings.configurationRestorePending)
+      session.add(key);
     this.registerView(VIEW_TYPE_SYNC_STATUS, (leaf) => new SyncStatusView(leaf));
     this.registerView(VIEW_TYPE_CONFLICTS, (leaf) => new ConflictView(leaf));
     this.registerView(VIEW_TYPE_CONFLICT_FILE, (leaf) => new ConflictFileView(leaf));
@@ -7249,6 +7364,17 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     }
     this.addRibbonIcon("cloud", "Tether sync status", () => this.activateView()).addClass("gdrive-sync-ribbon-icon");
     this.addCommand({ id: "sync-google-drive", name: "Sync now", callback: () => this.manualSync() });
+    this.addCommand({
+      id: "restore-drive-configuration",
+      name: "Restore vault settings from Drive",
+      checkCallback: (checking) => {
+        if (!this.settings.folderId || this.privacyBusy || this.isSyncing || this.settings.conversionPending)
+          return false;
+        if (!checking)
+          void this.restoreDriveConfiguration();
+        return true;
+      }
+    });
     this.addCommand({ id: "open-tether-conflicts", name: "Review conflicts", callback: () => this.activateConflictView() });
     this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
       if (!(file instanceof import_obsidian15.TFile) || !this.settings.folderId)
@@ -7276,9 +7402,9 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     this.addSettingTab(this.settingTab);
     this.registerObsidianProtocolHandler("tether-oauth", async (params) => {
       const response = new URLSearchParams();
-      for (const key of ["code", "state", "error"]) {
-        if (typeof params[key] === "string")
-          response.set(key, params[key]);
+      for (const key2 of ["code", "state", "error"]) {
+        if (typeof params[key2] === "string")
+          response.set(key2, params[key2]);
       }
       await this.finalizeLogin(response);
     });
@@ -7374,6 +7500,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     }
     this.syncEngine.selectedRootId = this.settings.vaultRootId;
     this.syncEngine.createNewVault = this.settings.vaultMode === "new";
+    this.syncEngine.protectConfiguration = !!this.settings.configurationRestorePending || this.settings.vaultMode === "existing" && !this.settings.initialPullComplete;
     this.syncEngine.encryption = this.settings.encryption;
     if (this.settings.conversionPending)
       this.syncEngine.updateStatus("Drive conversion paused", { detail: "Resume conversion in Tether settings." }, true);
@@ -7655,6 +7782,11 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
       if (this.settings.folderId !== (old == null ? void 0 : old.folderId) || this.settings.vaultRootId !== ((old == null ? void 0 : old.vaultRootId) || ""))
         this.settings.historyManualPreview = false;
       this.settings.initialPullComplete = false;
+      this.settings.configurationRestorePending = this.settings.vaultMode === "existing";
+      this.verifyConfigurationAfterRestart = false;
+      this.restoreRestartNoticeShown = false;
+      if (this.settings.configurationRestorePending)
+        configurationRestoreSessions().add(this.settings.vaultRootId || this.settings.folderId);
     }
     if (folderChanged) {
       new import_obsidian15.Notice("Sync folder changed. Resetting local sync state...");
@@ -7813,6 +7945,25 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
   }
   async pushSync() {
     await this.runSync("push");
+  }
+  async restoreDriveConfiguration() {
+    if (this.isSyncing || this.activeSync || this.privacyBusy)
+      return;
+    this.clearAutomaticSyncTimers();
+    this.settings.configurationRestorePending = true;
+    this.verifyConfigurationAfterRestart = false;
+    this.restoreRestartNoticeShown = false;
+    configurationRestoreSessions().add(this.settings.vaultRootId || this.settings.folderId);
+    try {
+      await this.saveData(this.settings);
+      this.setupSyncEngine();
+      this.syncEngine.resetConfigurationInventory();
+      await this.runSync("sync", { silent: false });
+    } catch (error) {
+      new import_obsidian15.Notice("Could not restore vault settings: " + (error instanceof Error ? error.message : String(error)));
+    } finally {
+      this.scheduleBackgroundSync();
+    }
   }
   async initialSync(selectedVault) {
     await this.runSync("sync", { selectedVault });
@@ -8049,7 +8200,14 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
       }
       if ((_d = options.revealStatus) != null ? _d : true)
         await this.activateView();
+      if (this.settings.vaultMode === "existing" && !this.settings.initialPullComplete && !this.settings.configurationRestorePending) {
+        this.settings.configurationRestorePending = true;
+        this.verifyConfigurationAfterRestart = false;
+        configurationRestoreSessions().add(this.settings.vaultRootId || this.settings.folderId);
+        await this.saveData(this.settings);
+      }
       this.setupSyncEngine();
+      const loadedConfiguration = this.verifyConfigurationAfterRestart && await this.syncEngine.configurationMatchesState() ? this.syncEngine.configurationFingerprint() : void 0;
       await ((_e = options.prepare) == null ? void 0 : _e.call(options));
       if (!options.silent && ((_f = options.showStartNotice) != null ? _f : true)) {
         new import_obsidian15.Notice("Syncing vault\u2026");
@@ -8060,6 +8218,20 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
       if (!this.settings.initialPullComplete && syncCompleted) {
         this.settings.initialPullComplete = true;
         settingsChanged = true;
+      }
+      if (syncCompleted && this.settings.configurationRestorePending) {
+        if (loadedConfiguration === this.syncEngine.configurationFingerprint() && await this.syncEngine.configurationMatchesState()) {
+          this.settings.configurationRestorePending = false;
+          this.verifyConfigurationAfterRestart = false;
+          configurationRestoreSessions().delete(this.settings.vaultRootId || this.settings.folderId);
+          settingsChanged = true;
+        } else {
+          this.verifyConfigurationAfterRestart = false;
+          if (!this.restoreRestartNoticeShown) {
+            this.restoreRestartNoticeShown = true;
+            new import_obsidian15.Notice("Close and reopen Obsidian to use the restored vault settings. Tether is protecting Drive settings until then.", 1e4);
+          }
+        }
       }
       if (syncCompleted && this.settings.lastPluginVersion !== this.manifest.version) {
         this.settings.lastPluginVersion = this.manifest.version;

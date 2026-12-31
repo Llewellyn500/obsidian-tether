@@ -54,6 +54,7 @@ interface GoogleDriveSyncSettings {
 	syncOnStartup: boolean;
 	syncPaused: boolean;
 	initialPullComplete: boolean;
+	configurationRestorePending?: boolean;
 	lastPluginVersion: string;
 }
 
@@ -77,6 +78,12 @@ const DEFAULT_SETTINGS: GoogleDriveSyncSettings = {
 	syncPaused: false,
 	initialPullComplete: false,
 	lastPluginVersion: '',
+}
+
+function configurationRestoreSessions(): Set<string> {
+	const key = Symbol.for('tether.configurationRestoreSessions');
+	const registry = globalThis as unknown as Record<symbol, Set<string> | undefined>;
+	return registry[key] ?? (registry[key] = new Set<string>());
 }
 
 export default class GoogleDriveSyncPlugin extends Plugin {
@@ -107,9 +114,18 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 	privacyPauseRequested = false;
 	private loginBusy = false;
 	private folderIdReservations = new Map<string, Promise<string>>();
+	private verifyConfigurationAfterRestart = false;
+	private restoreRestartNoticeShown = false;
 
 	async onload() {
 		await this.loadSettings();
+		// A plugin reload is not necessarily an Obsidian reload: its live
+		// settings may still be the old defaults held in memory.
+		const session = configurationRestoreSessions();
+		const key = this.settings.vaultRootId || this.settings.folderId;
+		this.verifyConfigurationAfterRestart = !!this.settings.configurationRestorePending &&
+			this.settings.initialPullComplete && !session.has(key);
+		if (this.settings.configurationRestorePending) session.add(key);
 
 		this.registerView(
 			VIEW_TYPE_SYNC_STATUS,
@@ -192,6 +208,14 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 
 		this.addRibbonIcon('cloud', 'Tether sync status', () => this.activateView()).addClass('gdrive-sync-ribbon-icon');
 		this.addCommand({ id: 'sync-google-drive', name: 'Sync now', callback: () => this.manualSync() });
+		this.addCommand({
+			id: 'restore-drive-configuration', name: 'Restore vault settings from Drive',
+			checkCallback: checking => {
+				if (!this.settings.folderId || this.privacyBusy || this.isSyncing || this.settings.conversionPending) return false;
+				if (!checking) void this.restoreDriveConfiguration();
+				return true;
+			}
+		});
 		this.addCommand({ id: 'open-tether-conflicts', name: 'Review conflicts', callback: () => this.activateConflictView() });
 
 		// File-specific history is reachable from the file menu (desktop and
@@ -336,6 +360,8 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		}
 		this.syncEngine.selectedRootId = this.settings.vaultRootId;
 		this.syncEngine.createNewVault = this.settings.vaultMode === 'new';
+		this.syncEngine.protectConfiguration = !!this.settings.configurationRestorePending ||
+			(this.settings.vaultMode === 'existing' && !this.settings.initialPullComplete);
 		this.syncEngine.encryption = this.settings.encryption;
 		if (this.settings.conversionPending) this.syncEngine.updateStatus('Drive conversion paused', { detail: 'Resume conversion in Tether settings.' }, true);
 		else if (this.encryptionLocked()) this.syncEngine.updateStatus('Encrypted sync needs password', undefined, true);
@@ -582,6 +608,11 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		if (folderChanged) {
 			if (this.settings.folderId !== old?.folderId || this.settings.vaultRootId !== (old?.vaultRootId || '')) this.settings.historyManualPreview = false;
 			this.settings.initialPullComplete = false;
+			this.settings.configurationRestorePending = this.settings.vaultMode === 'existing';
+			this.verifyConfigurationAfterRestart = false;
+			this.restoreRestartNoticeShown = false;
+			if (this.settings.configurationRestorePending)
+				configurationRestoreSessions().add(this.settings.vaultRootId || this.settings.folderId);
 		}
 		if (folderChanged) {
 			new Notice('Sync folder changed. Resetting local sync state...');
@@ -742,6 +773,27 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 
 	async pushSync() {
 		await this.runSync('push');
+	}
+
+	private async restoreDriveConfiguration() {
+		if (this.isSyncing || this.activeSync || this.privacyBusy) return;
+		// Do not reset the sync index or touch note history. This explicit
+		// action also repairs devices that finished an older, unsafe restore.
+		this.clearAutomaticSyncTimers();
+		this.settings.configurationRestorePending = true;
+		this.verifyConfigurationAfterRestart = false;
+		this.restoreRestartNoticeShown = false;
+		configurationRestoreSessions().add(this.settings.vaultRootId || this.settings.folderId);
+		try {
+			await this.saveData(this.settings);
+			this.setupSyncEngine();
+			this.syncEngine.resetConfigurationInventory();
+			await this.runSync('sync', { silent: false });
+		} catch (error) {
+			new Notice('Could not restore vault settings: ' + (error instanceof Error ? error.message : String(error)));
+		} finally {
+			this.scheduleBackgroundSync();
+		}
 	}
 
 	async initialSync(selectedVault?: DriveFile) {
@@ -941,7 +993,17 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 				return false;
 			}
 			if (options.revealStatus ?? true) await this.activateView();
+			if (this.settings.vaultMode === 'existing' && !this.settings.initialPullComplete &&
+				!this.settings.configurationRestorePending) {
+				this.settings.configurationRestorePending = true;
+				this.verifyConfigurationAfterRestart = false;
+				configurationRestoreSessions().add(this.settings.vaultRootId || this.settings.folderId);
+				// Persist the guard before the first network reconciliation.
+				await this.saveData(this.settings);
+			}
 			this.setupSyncEngine();
+			const loadedConfiguration = this.verifyConfigurationAfterRestart &&
+				await this.syncEngine.configurationMatchesState() ? this.syncEngine.configurationFingerprint() : undefined;
 			await options.prepare?.();
 			if (!options.silent && (options.showStartNotice ?? true)) {
 				new Notice('Syncing vault…');
@@ -952,6 +1014,20 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			if (!this.settings.initialPullComplete && syncCompleted) {
 				this.settings.initialPullComplete = true;
 				settingsChanged = true;
+			}
+			if (syncCompleted && this.settings.configurationRestorePending) {
+				if (loadedConfiguration === this.syncEngine.configurationFingerprint() && await this.syncEngine.configurationMatchesState()) {
+					this.settings.configurationRestorePending = false;
+					this.verifyConfigurationAfterRestart = false;
+					configurationRestoreSessions().delete(this.settings.vaultRootId || this.settings.folderId);
+					settingsChanged = true;
+				} else {
+					this.verifyConfigurationAfterRestart = false;
+					if (!this.restoreRestartNoticeShown) {
+						this.restoreRestartNoticeShown = true;
+						new Notice('Close and reopen Obsidian to use the restored vault settings. Tether is protecting Drive settings until then.', 10000);
+					}
+				}
 			}
 			if (syncCompleted && this.settings.lastPluginVersion !== this.manifest.version) {
 				this.settings.lastPluginVersion = this.manifest.version;
