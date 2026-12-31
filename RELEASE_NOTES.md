@@ -1,3 +1,10 @@
+## Tether 2.1.3
+
+- Restore Homepage dashboard preferences and Iconize folder icon assignments from Drive when connecting an existing vault.
+- Sync intentional changes to those two plugins’ settings on linked devices; keep unknown plugin data, backups, workspace layouts, and Tether credentials excluded.
+- Optional **Sync other plugin settings** switch for users who want to copy other plugins’ exact data.json files. Off by default; warns that they may hold credentials and device-specific preferences. Enabling it restores existing cloud copies before ordinary configuration sync resumes.
+- If an already-linked device is missing its dashboard or icons, update to 2.1.3 and run **Tether: Restore vault settings from Drive**, then close and reopen Obsidian after sync. Ensure the correct settings have been synced to Drive first.
+
 ## Tether 2.1.2
 
 - Protect existing vault settings during new-device restores. Fresh Obsidian defaults can no longer win just because their timestamps are newer.

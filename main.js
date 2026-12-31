@@ -3424,6 +3424,7 @@ var SyncEngine = class {
     this.selectedRootId = "";
     this.createNewVault = false;
     this.protectConfiguration = false;
+    this.syncOtherPluginData = false;
     this.configurationInventoryComplete = false;
     this.actualDriveRoot = "";
     this.folderCache = /* @__PURE__ */ new Map();
@@ -3486,6 +3487,9 @@ var SyncEngine = class {
   }
   resetConfigurationInventory() {
     this.configurationInventoryComplete = false;
+  }
+  requestLocalInventory() {
+    this.lastLocalScanAt = 0;
   }
   configurationFingerprint() {
     const entries = Object.entries(this.stateManager.state).filter(([path, entry]) => this.isConfigurationPath(path) && !this.isExcluded(path) && !entry.deletedAt && !entry.folder).map(([path, entry]) => [path, entry.driveId, entry.etag]).sort((a, b) => a[0].localeCompare(b[0]));
@@ -3820,7 +3824,7 @@ var SyncEngine = class {
       const operations = new Map(state.pending);
       for (const [path, op] of operations) {
         const original = op.id && state.paths.get(op.id);
-        if (this.isProtectedConfig(path) || op.from && this.isProtectedConfig(op.from) || original && this.isProtectedConfig(original)) {
+        if (this.isProtectedConfig(path) || op.from && this.isProtectedConfig(op.from) || original && this.isProtectedConfig(original) || this.isExcluded(path) || op.from && this.isExcluded(op.from) || original && this.isExcluded(original)) {
           operations.delete(path);
           state.ack(path, op);
         }
@@ -4768,7 +4772,7 @@ var SyncEngine = class {
       const relative = path.slice(configDir.length + 1);
       if (relative === "workspace.json" || relative === "workspace-mobile.json" || relative === "tether-diagnostics.txt" || relative === "plugins/tether" || relative === "workspaces.json" || relative.startsWith("plugins/tether/"))
         return true;
-      if (/^plugins\/[^/]+\/data\.json(?:\.|$)/i.test(relative) && relative !== "plugins/handwriting/data.json")
+      if (/^plugins\/[^/]+\/data\.json(?:\.|$)/i.test(relative) && relative !== "plugins/handwriting/data.json" && relative !== "plugins/homepage/data.json" && relative !== "plugins/obsidian-icon-folder/data.json" && !(this.syncOtherPluginData && /^plugins\/[^/]+\/data\.json$/i.test(relative)))
         return true;
     }
     for (const segment of segments) {
@@ -7501,6 +7505,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     this.syncEngine.selectedRootId = this.settings.vaultRootId;
     this.syncEngine.createNewVault = this.settings.vaultMode === "new";
     this.syncEngine.protectConfiguration = !!this.settings.configurationRestorePending || this.settings.vaultMode === "existing" && !this.settings.initialPullComplete;
+    this.syncEngine.syncOtherPluginData = !!this.settings.syncOtherPluginData;
     this.syncEngine.encryption = this.settings.encryption;
     if (this.settings.conversionPending)
       this.syncEngine.updateStatus("Drive conversion paused", { detail: "Resume conversion in Tether settings." }, true);
@@ -7779,8 +7784,10 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     const old = await this.loadData();
     const folderChanged = !!this.settings.folderId && (this.settings.folderId !== (old == null ? void 0 : old.folderId) || this.settings.vaultRootId !== ((old == null ? void 0 : old.vaultRootId) || "") || this.settings.vaultMode !== ((old == null ? void 0 : old.vaultMode) || "legacy") || JSON.stringify(this.settings.encryption) !== JSON.stringify(old == null ? void 0 : old.encryption));
     if (folderChanged) {
-      if (this.settings.folderId !== (old == null ? void 0 : old.folderId) || this.settings.vaultRootId !== ((old == null ? void 0 : old.vaultRootId) || ""))
+      if (this.settings.folderId !== (old == null ? void 0 : old.folderId) || this.settings.vaultRootId !== ((old == null ? void 0 : old.vaultRootId) || "")) {
         this.settings.historyManualPreview = false;
+        this.settings.syncOtherPluginData = false;
+      }
       this.settings.initialPullComplete = false;
       this.settings.configurationRestorePending = this.settings.vaultMode === "existing";
       this.verifyConfigurationAfterRestart = false;
@@ -7945,6 +7952,41 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
   }
   async pushSync() {
     await this.runSync("push");
+  }
+  async setOtherPluginDataSync(enabled) {
+    var _a;
+    if (this.isSyncing || this.activeSync || this.privacyBusy || this.settings.conversionPending)
+      throw new Error("Wait for sync or conversion to finish.");
+    if (enabled === !!this.settings.syncOtherPluginData)
+      return;
+    const previous = { ...this.settings };
+    this.clearAutomaticSyncTimers();
+    this.isSyncing = true;
+    try {
+      this.settings.syncOtherPluginData = enabled;
+      if (enabled) {
+        this.settings.configurationRestorePending = true;
+        this.verifyConfigurationAfterRestart = false;
+        this.restoreRestartNoticeShown = false;
+      }
+      await this.saveData(this.settings);
+      if (enabled)
+        configurationRestoreSessions().add(this.settings.vaultRootId || this.settings.folderId);
+      this.setupSyncEngine();
+      if (enabled)
+        (_a = this.syncEngine) == null ? void 0 : _a.resetConfigurationInventory();
+    } catch (error) {
+      this.settings = previous;
+      this.setupSyncEngine();
+      throw error;
+    } finally {
+      this.isSyncing = false;
+      this.scheduleBackgroundSync();
+    }
+    if (enabled)
+      await this.runSync("sync", { silent: false });
+    else
+      new import_obsidian15.Notice("Other plugin settings are no longer synced on this device. Existing Drive copies remain.");
   }
   async restoreDriveConfiguration() {
     if (this.isSyncing || this.activeSync || this.privacyBusy)
@@ -8225,6 +8267,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
           this.verifyConfigurationAfterRestart = false;
           configurationRestoreSessions().delete(this.settings.vaultRootId || this.settings.folderId);
           settingsChanged = true;
+          this.syncEngine.requestLocalInventory();
         } else {
           this.verifyConfigurationAfterRestart = false;
           if (!this.restoreRestartNoticeShown) {
@@ -8755,6 +8798,32 @@ var GoogleDriveSyncSettingTab = class extends import_obsidian15.PluginSettingTab
         await this.plugin.saveSettings();
       });
     });
+    new import_obsidian15.Setting(step4).setName("Sync other plugin settings").setDesc("Optional on each device. Other plugins may store account tokens or device-specific settings in their data.json files. Only enable if you trust their contents. Tether credentials, workspace layouts and backup files remain excluded. Turning this off does not remove existing Drive copies.").addToggle((toggle) => toggle.setValue(!!this.plugin.settings.syncOtherPluginData).onChange(async (on) => {
+      if (on) {
+        const modal = new import_obsidian15.Modal(this.app);
+        modal.titleEl.setText("Sync other plugin settings?");
+        modal.contentEl.createEl("p", { text: "Other plugins may store login tokens, API keys, personal information and device-specific settings in their data.json files. These will be copied to your selected Google Drive vault and any other opted-in device. Enable only if you have reviewed the plugins and trust their contents. Existing cloud copies are restored before uploads resume." });
+        let accepted = false;
+        new import_obsidian15.Setting(modal.contentEl).addButton((b) => b.setButtonText("Cancel").onClick(() => modal.close())).addButton((b) => b.setButtonText("Enable").setWarning().onClick(() => {
+          accepted = true;
+          modal.close();
+        }));
+        modal.onClose = () => {
+          if (accepted)
+            void this.plugin.setOtherPluginDataSync(true).catch((error) => new import_obsidian15.Notice(error.message)).finally(() => this.display());
+          else
+            this.display();
+        };
+        modal.open();
+        return;
+      }
+      try {
+        await this.plugin.setOtherPluginDataSync(false);
+      } catch (error) {
+        new import_obsidian15.Notice(error instanceof Error ? error.message : String(error));
+      }
+      this.display();
+    }));
     new import_obsidian15.Setting(step4).setName("Sync now").setDesc("Check both this device and Google Drive.").addButton((b) => b.setButtonText("Sync now").setCta().onClick(() => this.plugin.manualSync()));
     new import_obsidian15.Setting(step4).setName("Conflicts").setDesc("Compare different versions and choose what to keep.").addButton((b) => b.setButtonText("Review conflicts").onClick(() => this.plugin.activateConflictView()));
     if (hasFolder) {

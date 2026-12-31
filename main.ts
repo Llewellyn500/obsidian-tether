@@ -55,6 +55,8 @@ interface GoogleDriveSyncSettings {
 	syncPaused: boolean;
 	initialPullComplete: boolean;
 	configurationRestorePending?: boolean;
+	/** Device-local opt-in for third-party plugins with potentially sensitive settings. */
+	syncOtherPluginData?: boolean;
 	lastPluginVersion: string;
 }
 
@@ -362,6 +364,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		this.syncEngine.createNewVault = this.settings.vaultMode === 'new';
 		this.syncEngine.protectConfiguration = !!this.settings.configurationRestorePending ||
 			(this.settings.vaultMode === 'existing' && !this.settings.initialPullComplete);
+		this.syncEngine.syncOtherPluginData = !!this.settings.syncOtherPluginData;
 		this.syncEngine.encryption = this.settings.encryption;
 		if (this.settings.conversionPending) this.syncEngine.updateStatus('Drive conversion paused', { detail: 'Resume conversion in Tether settings.' }, true);
 		else if (this.encryptionLocked()) this.syncEngine.updateStatus('Encrypted sync needs password', undefined, true);
@@ -606,7 +609,10 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			this.settings.vaultRootId !== (old?.vaultRootId || '') || this.settings.vaultMode !== (old?.vaultMode || 'legacy') ||
 			JSON.stringify(this.settings.encryption) !== JSON.stringify(old?.encryption));
 		if (folderChanged) {
-			if (this.settings.folderId !== old?.folderId || this.settings.vaultRootId !== (old?.vaultRootId || '')) this.settings.historyManualPreview = false;
+			if (this.settings.folderId !== old?.folderId || this.settings.vaultRootId !== (old?.vaultRootId || '')) {
+				this.settings.historyManualPreview = false;
+				this.settings.syncOtherPluginData = false;
+			}
 			this.settings.initialPullComplete = false;
 			this.settings.configurationRestorePending = this.settings.vaultMode === 'existing';
 			this.verifyConfigurationAfterRestart = false;
@@ -773,6 +779,39 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 
 	async pushSync() {
 		await this.runSync('push');
+	}
+
+	// Keep this preference on the specific linked vault/device, never Drive.
+	// On activation, persist a restore guard before exposing additional files
+	// to the engine, so a previously skipped cloud copy wins over local defaults.
+	async setOtherPluginDataSync(enabled: boolean) {
+		if (this.isSyncing || this.activeSync || this.privacyBusy || this.settings.conversionPending)
+			throw new Error('Wait for sync or conversion to finish.');
+		if (enabled === !!this.settings.syncOtherPluginData) return;
+		const previous = { ...this.settings };
+		this.clearAutomaticSyncTimers();
+		this.isSyncing = true;
+		try {
+			this.settings.syncOtherPluginData = enabled;
+			if (enabled) {
+				this.settings.configurationRestorePending = true;
+				this.verifyConfigurationAfterRestart = false;
+				this.restoreRestartNoticeShown = false;
+			}
+			await this.saveData(this.settings);
+			if (enabled) configurationRestoreSessions().add(this.settings.vaultRootId || this.settings.folderId);
+			this.setupSyncEngine();
+			if (enabled) this.syncEngine?.resetConfigurationInventory();
+		} catch (error) {
+			this.settings = previous;
+			this.setupSyncEngine();
+			throw error;
+		} finally {
+			this.isSyncing = false;
+			this.scheduleBackgroundSync();
+		}
+		if (enabled) await this.runSync('sync', { silent: false });
+		else new Notice('Other plugin settings are no longer synced on this device. Existing Drive copies remain.');
 	}
 
 	private async restoreDriveConfiguration() {
@@ -1021,6 +1060,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 					this.verifyConfigurationAfterRestart = false;
 					configurationRestoreSessions().delete(this.settings.vaultRootId || this.settings.folderId);
 					settingsChanged = true;
+					this.syncEngine.requestLocalInventory();
 				} else {
 					this.verifyConfigurationAfterRestart = false;
 					if (!this.restoreRestartNoticeShown) {
@@ -1546,6 +1586,29 @@ class GoogleDriveSyncSettingTab extends PluginSettingTab {
 				if (!(value in choices)) dropdown.addOption(value, value + ' minutes');
 				dropdown.setValue(value).onChange(async value => { this.plugin.settings.syncInterval = Number(value); await this.plugin.saveSettings(); });
 			});
+		new Setting(step4).setName('Sync other plugin settings')
+			.setDesc('Optional on each device. Other plugins may store account tokens or device-specific settings in their data.json files. Only enable if you trust their contents. Tether credentials, workspace layouts and backup files remain excluded. Turning this off does not remove existing Drive copies.')
+			.addToggle(toggle => toggle.setValue(!!this.plugin.settings.syncOtherPluginData).onChange(async on => {
+				if (on) {
+					// Require the user to explicitly acknowledge that unknown plugin settings
+					// may contain sensitive data; do not change anything on cancellation.
+					const modal = new Modal(this.app);
+					modal.titleEl.setText('Sync other plugin settings?');
+					modal.contentEl.createEl('p', { text: 'Other plugins may store login tokens, API keys, personal information and device-specific settings in their data.json files. These will be copied to your selected Google Drive vault and any other opted-in device. Enable only if you have reviewed the plugins and trust their contents. Existing cloud copies are restored before uploads resume.' });
+					let accepted = false;
+					new Setting(modal.contentEl)
+						.addButton(b => b.setButtonText('Cancel').onClick(() => modal.close()))
+						.addButton(b => b.setButtonText('Enable').setWarning().onClick(() => { accepted = true; modal.close(); }));
+					modal.onClose = () => {
+						if (accepted) void this.plugin.setOtherPluginDataSync(true).catch(error => new Notice(error.message)).finally(() => this.display());
+						else this.display();
+					};
+					modal.open();
+					return;
+				}
+				try { await this.plugin.setOtherPluginDataSync(false); } catch (error) { new Notice(error instanceof Error ? error.message : String(error)); }
+				this.display();
+			}));
 		new Setting(step4).setName('Sync now').setDesc('Check both this device and Google Drive.')
 			.addButton(b => b.setButtonText('Sync now').setCta().onClick(() => this.plugin.manualSync()));
 		new Setting(step4).setName('Conflicts').setDesc('Compare different versions and choose what to keep.')
