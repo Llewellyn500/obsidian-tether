@@ -110,7 +110,7 @@ If you see a conflict, open **Conflicts** in the sidebar. Compare the changed li
 - Obsidian **0.15.0 or later**.
 - Designed for desktop and mobile Obsidian (Windows, macOS, Linux, Android and iOS). Platform-specific behaviour and transfer speeds may vary.
 - Google Drive storage and API limits still apply. Large files have no fixed Tether size cap, but some mobile devices need enough free memory for whole-file reads or writes.
-- Syncs Homepage dashboard settings and Iconize folder icon assignments, New connections preselect additional plugin settings with a privacy warning and an option to turn this off before linking. Existing users retain their saved preference. Those who have never chosen see the same preselected option and disclosure on upgrade; unknown plugin data is never silently enabled.
+- Syncs Homepage dashboard settings and Iconize folder icon assignments. Additional plugin settings are optional under Tether Settings. Existing choices are retained; other plugin data stays excluded unless explicitly enabled. No setup or upgrade prompts.
 - Supports Handwriting's ink files and editor alignment. [Learn more about Handwriting support](USER_GUIDE.md#handwriting-by-alan).
 
 ## Privacy and permissions

@@ -3,18 +3,16 @@ import { GoogleDriveApiError, GoogleDriveClient, DriveFile } from '../sync/gdriv
 
 export class FolderSuggestModal extends Modal {
 	client: GoogleDriveClient;
-	onSelect: (folder: DriveFile, otherPluginData: boolean) => Promise<void> | void;
-	private otherPluginData: boolean;
+	onSelect: (folder: DriveFile) => Promise<void> | void;
 	private selecting = false;
 	currentFolderId: string = 'root';
 	currentFolderName: string = 'My Drive';
 	pathStack: { id: string, name: string }[] = [];
 
-	constructor(app: App, client: GoogleDriveClient, onSelect: (folder: DriveFile, otherPluginData: boolean) => Promise<void> | void, private mode: 'new' | 'existing' = 'new', initialOtherPluginData = true) {
+	constructor(app: App, client: GoogleDriveClient, onSelect: (folder: DriveFile) => Promise<void> | void, private mode: 'new' | 'existing' = 'new') {
 		super(app);
 		this.client = client;
 		this.onSelect = onSelect;
-		this.otherPluginData = initialOtherPluginData;
 	}
 
 	async onOpen() {
@@ -26,15 +24,6 @@ export class FolderSuggestModal extends Modal {
 		contentEl.empty();
 		contentEl.createEl('h2', { text: this.mode === 'existing' ? 'Choose your Drive vault' : 'Choose where to store your vault' });
 		contentEl.createEl('p', { text: this.mode === 'existing' ? 'Open the folder that contains your notes, then select it. Tether will use this exact folder, not create another one.' : 'Choose a parent folder. Tether will create a new subfolder named after your local vault.' });
-		// Each connection starts with an independent preference. The disclosure
-		// is visible before the user can confirm a folder (no sync starts here).
-		const preferences = contentEl.createDiv({ cls: 'tether-picker-preferences' });
-		const label = preferences.createEl('label', { cls: 'tether-picker-plugin-data' });
-		const toggle = label.createEl('input', { cls: 'tether-picker-plugin-data-toggle', attr: { type: 'checkbox', 'aria-label': 'Sync other plugin settings', 'aria-describedby': 'tether-picker-plugin-data-warning' } });
-		toggle.checked = this.otherPluginData;
-		label.createEl('span', { text: 'Sync other plugin settings' });
-		toggle.addEventListener('change', () => { this.otherPluginData = toggle.checked; });
-		preferences.createEl('p', { text: 'Other plugins can store sign-in tokens, API keys and device-specific settings in data.json. With this enabled, those files may be copied to this Google Drive vault and other devices that enable it. Turn it off before connecting if you have not reviewed or do not trust those files. Tether credentials, workspace layouts and backups stay local. Confirming the folder applies this choice.', attr: { id: 'tether-picker-plugin-data-warning' } });
 		const navPath = this.pathStack.map(f => f.name).join(' / ');
 		contentEl.createEl('div', { text: 'My Drive' + (navPath ? ' / ' + navPath : ''), cls: 'gdrive-folder-path' });
 		const actions = contentEl.createDiv({ cls: 'tether-picker-actions' });
@@ -52,13 +41,13 @@ export class FolderSuggestModal extends Modal {
 		select.disabled = this.mode === 'existing' && this.currentFolderId === 'root';
 		select.onClickEvent(async () => {
 			if (this.selecting || select.disabled) return;
-			this.selecting = true; select.disabled = true; toggle.disabled = true; select.setText('Connecting…');
+			this.selecting = true; select.disabled = true; select.setText('Connecting…');
 			try {
-				await this.onSelect({ id: this.currentFolderId, name: this.currentFolderName, mimeType: '', modifiedTime: '' }, this.otherPluginData);
+				await this.onSelect({ id: this.currentFolderId, name: this.currentFolderName, mimeType: '', modifiedTime: '' });
 				this.close();
 			} catch (error) {
 				new Notice(error instanceof Error ? error.message : String(error), 7000);
-				select.disabled = false; toggle.disabled = false;
+				select.disabled = false;
 				select.setText(this.mode === 'existing' ? 'Use this vault' : 'Create vault here');
 			} finally { this.selecting = false; }
 		});
