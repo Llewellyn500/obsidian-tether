@@ -8,7 +8,8 @@ import { VersionHistoryModal } from './ui/history-modal';
 import { showSelectableText } from './ui/selectable-text';
 import { FolderSuggestModal } from './ui/folder-modal';
 import { SetupGuideModal } from './ui/setup-guide';
-import { VaultCipher, encryptionConfig, ENCRYPTED_PROTOCOL, sameEncryption, type EncryptionConfig } from './sync/encryption';
+import { VaultCipher, encryptionConfig, sameEncryption, type EncryptionConfig } from './sync/encryption';
+import { isPlainVaultProtocol, isEncryptedVaultProtocol } from './sync/protocol';
 import { requestVaultPassphrase } from './ui/encryption-modal';
 import { rememberDeviceKey, restoreDeviceKey, forgetDeviceKey } from './sync/device-key';
 import { conversionPlan, convertDriveVault, retainedEncryptionConfig, type ConversionDirection, type ConversionProgress } from './sync/conversion';
@@ -55,7 +56,7 @@ interface GoogleDriveSyncSettings {
 	syncPaused: boolean;
 	initialPullComplete: boolean;
 	configurationRestorePending?: boolean;
-	/** Device-local opt-in for third-party plugins with potentially sensitive settings. */
+	/** Last known vault-wide additional plugin settings preference. */
 	syncOtherPluginData?: boolean;
 	lastPluginVersion: string;
 }
@@ -79,6 +80,7 @@ const DEFAULT_SETTINGS: GoogleDriveSyncSettings = {
 	syncOnStartup: true,
 	syncPaused: false,
 	initialPullComplete: false,
+	syncOtherPluginData: true,
 	lastPluginVersion: '',
 }
 
@@ -313,6 +315,13 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 	async loadSettings() {
 		const saved = await this.loadData();
 		this.settings = Object.assign({}, DEFAULT_SETTINGS, saved);
+		// When upgrading an undecided linked vault, restore the existing Drive
+		// settings before allowing the newly included files to upload.
+		if (saved?.folderId && saved.syncOtherPluginData === undefined) {
+			this.settings.syncOtherPluginData = true;
+			this.settings.configurationRestorePending = true;
+			await this.saveData(this.settings);
+		}
 		if (saved && saved.pollPolicyVersion !== POLL_POLICY_VERSION) {
 			if (this.settings.syncInterval > 0) this.settings.syncInterval = DEFAULT_CLOUD_CHECK_MINUTES;
 			this.settings.pollPolicyVersion = POLL_POLICY_VERSION;
@@ -364,14 +373,26 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		this.syncEngine.createNewVault = this.settings.vaultMode === 'new';
 		this.syncEngine.protectConfiguration = !!this.settings.configurationRestorePending ||
 			(this.settings.vaultMode === 'existing' && !this.settings.initialPullComplete);
-		this.syncEngine.syncOtherPluginData = this.settings.syncOtherPluginData === true;
+		this.syncEngine.syncOtherPluginData = this.settings.syncOtherPluginData !== false;
+		this.syncEngine.onPluginDataPolicyChanged = async enabled => {
+			if (this.settings.syncOtherPluginData === enabled) return;
+			const previous = { ...this.settings };
+			this.settings.syncOtherPluginData = enabled;
+			if (enabled) {
+				this.settings.configurationRestorePending = true;
+				this.verifyConfigurationAfterRestart = false;
+				this.restoreRestartNoticeShown = false;
+				configurationRestoreSessions().add(this.settings.vaultRootId || this.settings.folderId);
+			}
+			try { await this.saveData(this.settings); } catch (error) { this.settings = previous; throw error; }
+		};
 		this.syncEngine.encryption = this.settings.encryption;
 		if (this.settings.conversionPending) this.syncEngine.updateStatus('Drive conversion paused', { detail: 'Resume conversion in Tether settings.' }, true);
 		else if (this.encryptionLocked()) this.syncEngine.updateStatus('Encrypted sync needs password', undefined, true);
 	}
 
 	encryptionLocked() {
-		return (!!this.settings.encryption || this.stateManager?.get(ROOT)?.protocol === ENCRYPTED_PROTOCOL) && !this.vaultCipher;
+		return (!!this.settings.encryption || isEncryptedVaultProtocol(this.stateManager?.get(ROOT)?.protocol)) && !this.vaultCipher;
 	}
 
 	private async restoreTrustedDevice() {
@@ -409,7 +430,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		const pending = conversionPlan(root);
 		const previousConfig = this.settings.encryption;
 		const config = pending ? previousConfig : encryptionConfig(root.properties);
-		if (!pending && root.properties?.tetherSync !== '2' && root.properties?.tetherSync !== ENCRYPTED_PROTOCOL) {
+		if (!pending && !isPlainVaultProtocol(root.properties?.tetherSync) && !isEncryptedVaultProtocol(root.properties?.tetherSync)) {
 			throw new Error('Incompatible Drive vault encryption mode.');
 		}
 		this.settings.conversionPending = !!pending;
@@ -456,7 +477,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			if (root.trashed || root.mimeType !== 'application/vnd.google-apps.folder' || rootId !== this.stateManager.get(ROOT)?.driveId) throw new Error('Drive vault is unavailable.');
 			await this.adoptPrivacyMode(root);
 			const pending = conversionPlan(root);
-			this.privacyStatus = pending ? 'Verified: conversion is unfinished in Drive.' : root.properties?.tetherSync === ENCRYPTED_PROTOCOL
+			this.privacyStatus = pending ? 'Verified: conversion is unfinished in Drive.' : isEncryptedVaultProtocol(root.properties?.tetherSync)
 				? 'Drive reports encrypted mode.' : 'Drive reports readable mode.';
 			new Notice(this.privacyStatus);
 		} catch (error) {
@@ -510,7 +531,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 					return;
 				}
 			}
-			if (!pending && root.properties?.tetherSync !== (direction === 'encrypt' ? '2' : ENCRYPTED_PROTOCOL)) {
+			if (!pending && !(direction === 'encrypt' ? isPlainVaultProtocol(root.properties?.tetherSync) : isEncryptedVaultProtocol(root.properties?.tetherSync))) {
 				await this.adoptPrivacyMode(root);
 				new Notice('Drive encryption mode changed on another device. Review the updated settings.');
 				return;
@@ -611,7 +632,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		if (folderChanged) {
 			if (this.settings.folderId !== old?.folderId || this.settings.vaultRootId !== (old?.vaultRootId || '')) {
 				this.settings.historyManualPreview = false;
-				this.settings.syncOtherPluginData = false;
+				this.settings.syncOtherPluginData = true;
 			}
 			this.settings.initialPullComplete = false;
 			this.settings.configurationRestorePending = this.settings.vaultMode === 'existing';
@@ -650,7 +671,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		const selected = await this.client.getFile(folder.id);
 		if (selected.trashed || selected.mimeType !== 'application/vnd.google-apps.folder') throw new Error('Choose an available Drive folder.');
 		if (mode === 'existing' && !selected.parents?.length) throw new Error('Choose the folder containing the vault, not My Drive itself.');
-		if (mode === 'existing' && selected.properties?.tetherSync && selected.properties.tetherSync !== '2' && selected.properties.tetherSync !== ENCRYPTED_PROTOCOL) {
+		if (mode === 'existing' && selected.properties?.tetherSync && !isPlainVaultProtocol(selected.properties.tetherSync) && !isEncryptedVaultProtocol(selected.properties.tetherSync)) {
 			throw new Error('This vault uses an incompatible Tether version.');
 		}
 		if (mode === 'new') {
@@ -781,17 +802,20 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 		await this.runSync('push');
 	}
 
-	// Keep this preference on the specific linked vault/device, never Drive.
+	// Share explicit changes across the linked Drive vault.
 	// On activation, persist a restore guard before exposing additional files
 	// to the engine, so a previously skipped cloud copy wins over local defaults.
 	async setOtherPluginDataSync(enabled: boolean) {
+		if (this.activeSync) await this.activeSync;
 		if (this.isSyncing || this.activeSync || this.privacyBusy || this.settings.conversionPending)
 			throw new Error('Wait for sync or conversion to finish.');
-		if (enabled === this.settings.syncOtherPluginData) return;
+		if (enabled === (this.settings.syncOtherPluginData !== false)) return;
 		const previous = { ...this.settings };
 		this.clearAutomaticSyncTimers();
 		this.isSyncing = true;
 		try {
+			if (!(await this.ensureValidSession(false))) throw new Error('Connect to Google Drive before changing plugin settings sync.');
+			await this.syncEngine.changeOtherPluginDataPolicy(enabled);
 			this.settings.syncOtherPluginData = enabled;
 			if (enabled) {
 				this.settings.configurationRestorePending = true;
@@ -810,7 +834,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			this.isSyncing = false;
 			this.scheduleBackgroundSync();
 		}
-		if (enabled) await this.runSync('sync', { silent: true, revealStatus: false });
+		await this.runSync('sync', { silent: true, revealStatus: false });
 	}
 
 	private async restoreDriveConfiguration() {
@@ -909,7 +933,7 @@ export default class GoogleDriveSyncPlugin extends Plugin {
 			check();
 			const liveRoot = await engine.client.getRawFile(snapshot.rootId);
 			check();
-			if (liveRoot.trashed || liveRoot.id !== this.stateManager.get(ROOT)?.driveId || liveRoot.properties?.tetherSync !== '2')
+			if (liveRoot.trashed || liveRoot.id !== this.stateManager.get(ROOT)?.driveId || !isPlainVaultProtocol(liveRoot.properties?.tetherSync))
 				throw new Error('Drive vault changed. Refresh history and try again.');
 			const config = retainedEncryptionConfig(liveRoot);
 			if (!config) throw new Error('The original encryption key is unavailable for this historical version.');
@@ -1586,8 +1610,8 @@ class GoogleDriveSyncSettingTab extends PluginSettingTab {
 				dropdown.setValue(value).onChange(async value => { this.plugin.settings.syncInterval = Number(value); await this.plugin.saveSettings(); });
 			});
 		new Setting(step4).setName('Sync other plugin settings')
-			.setDesc('Copy additional plugins’ data.json files to Google Drive and other opted-in devices. These may contain sign-in tokens, API keys or device-specific settings. Only enable if you trust their contents. Tether credentials, workspace layouts and backups stay local. Turning this off leaves existing Drive copies unchanged.')
-			.addToggle(toggle => toggle.setValue(!!this.plugin.settings.syncOtherPluginData).onChange(async on => {
+			.setDesc('Back up additional plugins’ data.json files to your linked Drive vault. They may contain sign-in tokens, API keys or device-specific settings. Tether credentials, workspace layouts and backups stay local. Turning off moves these additional settings to Drive Trash, keeps your local copies, and stops their sync across updated devices. Update Tether on all devices before turning it off; older versions will then be blocked from syncing this vault to protect local settings.')
+			.addToggle(toggle => toggle.setValue(this.plugin.settings.syncOtherPluginData !== false).onChange(async on => {
 				toggle.setDisabled(true);
 				try { await this.plugin.setOtherPluginDataSync(on); } catch (error) { new Notice(error instanceof Error ? error.message : String(error)); }
 				this.display();

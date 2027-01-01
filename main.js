@@ -985,8 +985,17 @@ var sha256 = /* @__PURE__ */ createHasher(() => new SHA256());
 // node_modules/@noble/hashes/esm/sha256.js
 var sha2562 = sha256;
 
-// sync/encryption.ts
+// sync/protocol.ts
+var PLAIN_PROTOCOL = "2";
 var ENCRYPTED_PROTOCOL = "3";
+var GUARDED_PLAIN_PROTOCOL = "5";
+var GUARDED_ENCRYPTED_PROTOCOL = "6";
+var isPlainVaultProtocol = (protocol) => protocol === PLAIN_PROTOCOL || protocol === GUARDED_PLAIN_PROTOCOL;
+var isEncryptedVaultProtocol = (protocol) => protocol === ENCRYPTED_PROTOCOL || protocol === GUARDED_ENCRYPTED_PROTOCOL;
+var isGuardedVaultProtocol = (protocol) => protocol === GUARDED_PLAIN_PROTOCOL || protocol === GUARDED_ENCRYPTED_PROTOCOL;
+var stableVaultProtocol = (encrypted, guarded) => guarded ? encrypted ? GUARDED_ENCRYPTED_PROTOCOL : GUARDED_PLAIN_PROTOCOL : encrypted ? ENCRYPTED_PROTOCOL : PLAIN_PROTOCOL;
+
+// sync/encryption.ts
 var ENCRYPTED_HEADER_PROPERTY = "tetherCrypt";
 var ENCRYPTED_MIME = "application/octet-stream";
 var ENCRYPTED_CHUNK_BYTES = 512 * 1024;
@@ -1005,7 +1014,7 @@ function hasEncryptedHeader(bytes) {
   return bytes.byteLength >= MAGIC.length && equal(new Uint8Array(bytes, 0, MAGIC.length), MAGIC);
 }
 function encryptionConfig(properties) {
-  if ((properties == null ? void 0 : properties.tetherSync) !== ENCRYPTED_PROTOCOL)
+  if (!properties || !isEncryptedVaultProtocol(properties.tetherSync))
     return;
   const salt = properties.tetherSalt, verifier = properties.tetherVerify;
   if (!salt || !verifier || !/^[a-f0-9]{32}$/.test(salt) || !/^[a-f0-9]{64}$/.test(verifier)) {
@@ -3425,6 +3434,7 @@ var SyncEngine = class {
     this.createNewVault = false;
     this.protectConfiguration = false;
     this.syncOtherPluginData = false;
+    this.nextPluginDataCleanup = 0;
     this.configurationInventoryComplete = false;
     this.actualDriveRoot = "";
     this.folderCache = /* @__PURE__ */ new Map();
@@ -3636,7 +3646,7 @@ var SyncEngine = class {
     if (this.encryption) {
       if (!client.vaultCipher || !sameEncryption(this.encryption, client.vaultCipher.config) || !sameEncryption(this.encryption, encryptionConfig(liveRoot.properties)))
         throw new Error("Unlock the correct encrypted vault before opening history.");
-    } else if (((_a = liveRoot.properties) == null ? void 0 : _a.tetherSync) && liveRoot.properties.tetherSync !== "2" || root.protocol === ENCRYPTED_PROTOCOL) {
+    } else if (((_a = liveRoot.properties) == null ? void 0 : _a.tetherSync) && !isPlainVaultProtocol(liveRoot.properties.tetherSync) || isEncryptedVaultProtocol(root.protocol)) {
       throw new Error("Unlock the encrypted vault before opening history.");
     }
     if (liveRoot.trashed || liveRoot.mimeType !== GOOGLE_FOLDER_MIME_TYPE || !((_b = liveRoot.parents) == null ? void 0 : _b.includes(parent))) {
@@ -3821,6 +3831,7 @@ var SyncEngine = class {
       await state.save();
       const root = await this.ensureVaultRoot(this.app.vault.getName(), options.selectedVault);
       this.folderCache.set("", root);
+      await this.cleanupAdditionalPluginData(root);
       const operations = new Map(state.pending);
       for (const [path, op] of operations) {
         const original = op.id && state.paths.get(op.id);
@@ -3878,6 +3889,7 @@ var SyncEngine = class {
         this.refreshConflicts();
       }
       await this.pullFromRemote(root);
+      await this.cleanupAdditionalPluginData(root);
       if (this.protectConfiguration && !this.configurationInventoryComplete) {
         if (hadCursor)
           await this.refreshConfiguration(root);
@@ -4107,6 +4119,7 @@ var SyncEngine = class {
         if (change.fileId === root) {
           if (!file || file.trashed || change.removed)
             throw new Error("The linked vault folder is unavailable.");
+          await this.applyPluginDataPolicy(file);
           continue;
         }
         if (!file || change.removed) {
@@ -4242,6 +4255,10 @@ var SyncEngine = class {
           return;
         }
         const path = this.remotePath(folder, file.name);
+        if (this.cloudPluginDataPolicy === "off" && this.isAdditionalPluginData(path)) {
+          this.nextPluginDataCleanup = 0;
+          return;
+        }
         this.attemptedRemote.set(path, file.id);
         const target = this.stateManager.get(path);
         const hiddenReplacement = isHiddenSyncPath(path) && target && target.driveId !== file.id && this.remoteRetries.has(target.driveId);
@@ -4663,6 +4680,16 @@ var SyncEngine = class {
   async applyTrash(candidates) {
     var _a, _b;
     const state = this.stateManager;
+    if ([...candidates].some((path) => this.isAdditionalPluginData(path))) {
+      const root = state.get(ROOT);
+      if (root)
+        await this.applyPluginDataPolicy(await this.client.getFile(root.driveId));
+      if (this.cloudPluginDataPolicy === "off") {
+        for (const path of candidates)
+          if (this.isAdditionalPluginData(path))
+            candidates.delete(path);
+      }
+    }
     for (const path of candidates) {
       if ((_a = state.get(path)) == null ? void 0 : _a.folder) {
         for (const child in state.state) {
@@ -4752,6 +4779,111 @@ var SyncEngine = class {
       this.stats.detail = detail;
       this.updateStatus("Syncing", { currentFile: path, detail, transfer: { direction: "upload", path, transferred: uploadedBytes, total: totalBytes } });
     };
+  }
+  isAdditionalPluginData(path) {
+    const config = (this.app.vault.configDir || ".obsidian").toLowerCase();
+    const lower = path.toLowerCase();
+    if (!lower.startsWith(config + "/"))
+      return false;
+    const relative = lower.slice(config.length + 1);
+    const plugin = relative.split("/")[1];
+    if (!plugin || EXCLUDED_PATH_SEGMENTS.has(plugin) || /^\.env($|\.)|^\.ssh$|^\.aws$|^credentials\.json$|^\.npmrc$/.test(plugin))
+      return false;
+    return /^plugins\/[^/]+\/data\.json$/.test(relative) && !["plugins/tether/data.json", "plugins/handwriting/data.json", "plugins/homepage/data.json", "plugins/obsidian-icon-folder/data.json"].includes(relative);
+  }
+  async applyPluginDataPolicy(root) {
+    var _a, _b, _c;
+    const policy = (_a = root.properties) == null ? void 0 : _a.tetherPluginData;
+    if (policy !== "on" && policy !== "off")
+      return;
+    const enabled = policy === "on";
+    const changed = this.cloudPluginDataPolicy !== policy;
+    if (enabled !== this.syncOtherPluginData) {
+      await ((_b = this.onPluginDataPolicyChanged) == null ? void 0 : _b.call(this, enabled));
+      this.syncOtherPluginData = enabled;
+      if (enabled) {
+        this.protectConfiguration = true;
+        this.resetConfigurationInventory();
+        this.requestLocalInventory();
+      }
+    }
+    this.cloudPluginDataPolicy = policy;
+    if (!enabled && changed) {
+      this.nextPluginDataCleanup = 0;
+      for (const [path, entry2] of Object.entries(this.stateManager.state)) {
+        if (!this.isAdditionalPluginData(path))
+          continue;
+        this.stateManager.remove(path);
+        this.remoteRetries.delete(entry2.driveId);
+      }
+      const entry = this.stateManager.get(ROOT);
+      if ((_c = entry == null ? void 0 : entry.remoteRetries) == null ? void 0 : _c.some((retry) => this.isAdditionalPluginData(retry.path))) {
+        this.stateManager.set(ROOT, { ...entry, remoteRetries: entry.remoteRetries.filter((retry) => !this.isAdditionalPluginData(retry.path)) });
+      }
+      for (const [path, op] of this.stateManager.pending) {
+        if (this.isAdditionalPluginData(path) || op.from && this.isAdditionalPluginData(op.from))
+          this.stateManager.ack(path, op);
+      }
+      await this.stateManager.save();
+    }
+  }
+  async changeOtherPluginDataPolicy(enabled) {
+    var _a, _b, _c;
+    if (this.running)
+      throw new Error("Wait for sync to finish.");
+    const entry = this.stateManager.get(ROOT);
+    if (!entry || entry.pendingCreate)
+      throw new Error("Finish connecting your vault first.");
+    const rootId = await this.ensureVaultRoot(this.app.vault.getName());
+    const root = await this.client.getFile(rootId);
+    const policy = enabled ? "on" : "off";
+    const guarded = !enabled || isGuardedVaultProtocol((_a = root.properties) == null ? void 0 : _a.tetherSync);
+    const protocol = stableVaultProtocol(!!this.encryption, guarded);
+    const updated = await this.client.patchFile(rootId, { properties: { ...root.properties, tetherSync: protocol, tetherPluginData: policy, ...guarded ? { tetherPluginDataGuard: "1" } : {} } });
+    if (updated.id !== rootId || ((_b = updated.properties) == null ? void 0 : _b.tetherPluginData) !== policy || ((_c = updated.properties) == null ? void 0 : _c.tetherSync) !== protocol)
+      throw new Error("Drive did not confirm the plugin settings preference.");
+    this.nextPluginDataCleanup = 0;
+  }
+  async cleanupAdditionalPluginData(root) {
+    var _a, _b, _c, _d, _e, _f, _g, _h, _i;
+    if (this.cloudPluginDataPolicy !== "off" || Date.now() < this.nextPluginDataCleanup)
+      return;
+    const config = this.app.vault.configDir || ".obsidian";
+    const findFolder = async (parent, name) => {
+      const matches = (await this.client.listFiles(parent)).filter((file) => {
+        var _a2;
+        return file.mimeType === GOOGLE_FOLDER_MIME_TYPE && !file.trashed && ((_a2 = file.parents) == null ? void 0 : _a2.includes(parent)) && file.name.toLowerCase() === name.toLowerCase();
+      });
+      if (matches.length > 1)
+        throw new Error("Duplicate Drive settings folders. Resolve them before removing plugin data.");
+      return matches[0];
+    };
+    const configFolder = await findFolder(root, config);
+    const plugins = configFolder && await findFolder(configFolder.id, "plugins");
+    if (plugins) {
+      for (const folder of await this.client.listFiles(plugins.id)) {
+        this.throwIfStopped();
+        if (folder.mimeType !== GOOGLE_FOLDER_MIME_TYPE || folder.trashed || !((_a = folder.parents) == null ? void 0 : _a.includes(plugins.id)) || !this.isAdditionalPluginData(this.remotePath(this.remotePath(config + "/plugins", folder.name), "data.json")))
+          continue;
+        for (const file of await this.client.listFiles(folder.id)) {
+          if (file.trashed || file.name.toLowerCase() !== "data.json" || ((_b = file.mimeType) == null ? void 0 : _b.startsWith("application/vnd.google-apps.")) || !((_c = file.parents) == null ? void 0 : _c.includes(folder.id)))
+            continue;
+          const currentRoot = await this.client.getFile(root);
+          if (currentRoot.trashed || ((_d = currentRoot.properties) == null ? void 0 : _d.tetherPluginData) !== "off" || !isGuardedVaultProtocol(currentRoot.properties.tetherSync))
+            return;
+          const current = await this.client.getFile(file.id);
+          const owner = await this.client.getFile(folder.id);
+          const livePlugins = await this.client.getFile(plugins.id);
+          const liveConfig = await this.client.getFile(configFolder.id);
+          if (livePlugins.trashed || livePlugins.name.toLowerCase() !== "plugins" || !((_e = livePlugins.parents) == null ? void 0 : _e.includes(liveConfig.id)) || liveConfig.trashed || liveConfig.name.toLowerCase() !== config.toLowerCase() || !((_f = liveConfig.parents) == null ? void 0 : _f.includes(root)))
+            continue;
+          if (!current.trashed && current.name.toLowerCase() === "data.json" && !((_g = current.mimeType) == null ? void 0 : _g.startsWith("application/vnd.google-apps.")) && ((_h = current.parents) == null ? void 0 : _h.includes(folder.id)) && owner.name === folder.name && ((_i = owner.parents) == null ? void 0 : _i.includes(plugins.id)) && !owner.trashed) {
+            await this.client.trashFile(file.id);
+          }
+        }
+      }
+    }
+    this.nextPluginDataCleanup = Date.now() + LOCAL_INVENTORY_INTERVAL_MS;
   }
   isExcluded(path) {
     const statePath = this.stateManager.getStatePath().toLowerCase();
@@ -5147,13 +5279,20 @@ var SyncEngine = class {
     state.set(path, { ...entry, upload: void 0 });
   }
   async upload(path, local, parent, remote) {
-    var _a, _b, _c, _d;
+    var _a, _b, _c, _d, _e;
+    const additional = this.isAdditionalPluginData(path);
+    const rootId = (_a = this.stateManager.get(ROOT)) == null ? void 0 : _a.driveId;
+    if (additional && rootId) {
+      await this.applyPluginDataPolicy(await this.client.getFile(rootId));
+      if (!this.syncOtherPluginData)
+        return;
+    }
     if (this.isProtectedConfig(path)) {
       this.addDeferredFile(path, "Settings uploads are held until Obsidian is reopened after restore.");
       return;
     }
     const state = this.stateManager;
-    let id = (remote == null ? void 0 : remote.id) || ((_a = state.get(path)) == null ? void 0 : _a.driveId);
+    let id = (remote == null ? void 0 : remote.id) || ((_b = state.get(path)) == null ? void 0 : _b.driveId);
     if (!id) {
       id = await this.client.generateFileId();
       state.set(path, { driveId: id, lastSyncedMtime: 0, remoteMtime: "", etag: "", pendingCreate: true });
@@ -5161,7 +5300,7 @@ var SyncEngine = class {
     }
     if (remote) {
       if (remote.headRevisionId) {
-        const entry = (_b = state.get(path)) != null ? _b : { driveId: id, etag: "", remoteMtime: "", lastSyncedMtime: 0 };
+        const entry = (_c = state.get(path)) != null ? _c : { driveId: id, etag: "", remoteMtime: "", lastSyncedMtime: 0 };
         state.set(path, { ...entry, upload: { base: remote.headRevisionId, hash: local.checksum } });
         await state.save();
       }
@@ -5176,7 +5315,7 @@ var SyncEngine = class {
     const progress = this.createUploadProgressHandler(path);
     const base = (remote == null ? void 0 : remote.headRevisionId) || "";
     const key = { hash: local.checksum, base, size: local.stat.size, parent, name: nameOf(path) };
-    const saved = (_c = state.get(path)) == null ? void 0 : _c.transfer;
+    const saved = (_d = state.get(path)) == null ? void 0 : _d.transfer;
     const checkpoint = !this.encryption && local.stat.size > 1024 * 1024 ? {
       url: saved && Object.entries(key).every(([k, v]) => saved[k] === v) ? saved.url : void 0,
       async save(url) {
@@ -5190,7 +5329,16 @@ var SyncEngine = class {
     const result = remote ? await this.client.updateFile(id, local.content, mime, progress, remote.headRevisionId, checkpoint, local.checksum) : await this.client.uploadFile(nameOf(path), parent, local.content, mime, progress, id, checkpoint, local.checksum);
     if (result.id !== id || result.sha256Checksum !== local.checksum)
       throw new Error("Drive did not confirm the uploaded checksum.");
-    if (remote && ((_d = state.get(path)) == null ? void 0 : _d.upload))
+    if (additional && rootId) {
+      await this.applyPluginDataPolicy(await this.client.getFile(rootId));
+      if (!this.syncOtherPluginData) {
+        this.nextPluginDataCleanup = 0;
+        state.remove(path);
+        await state.save();
+        return;
+      }
+    }
+    if (remote && ((_e = state.get(path)) == null ? void 0 : _e.upload))
       await this.auditUpload(path, result);
     const head = await this.client.getFile(id);
     if (head.trashed || !this.sameDriveRevision(result, head)) {
@@ -5717,7 +5865,7 @@ var SyncEngine = class {
     return parent ? `${parent}/${name}` : name;
   }
   async ensureVaultRoot(name, selectedVault) {
-    var _a, _b;
+    var _a, _b, _c, _d, _e;
     const state = this.stateManager;
     const entry = state.get(ROOT);
     const encrypted = this.encryption;
@@ -5751,10 +5899,10 @@ var SyncEngine = class {
       throw new Error("The linked vault folder changed. Check your Drive folder and account.");
     }
     const protocol = (_b = root.properties) == null ? void 0 : _b.tetherSync;
-    if (encrypted && (protocol !== ENCRYPTED_PROTOCOL || !sameEncryption(encrypted, encryptionConfig(root.properties)))) {
+    if (encrypted && (!isEncryptedVaultProtocol(protocol) || !sameEncryption(encrypted, encryptionConfig(root.properties)))) {
       throw new Error("This folder is not the expected encrypted vault. No sync changes were made.");
     }
-    if (!encrypted && (protocol && protocol !== "2" || !protocol && (entry == null ? void 0 : entry.protocol))) {
+    if (!encrypted && (protocol && !isPlainVaultProtocol(protocol) || !protocol && (entry == null ? void 0 : entry.protocol))) {
       throw new Error("Incompatible Drive vault. Check the Tether version on all devices.");
     }
     if (!protocol) {
@@ -5764,12 +5912,13 @@ var SyncEngine = class {
       root = await this.client.patchFile(root.id, { properties: { tetherSync: "2" } });
     }
     if (!(entry == null ? void 0 : entry.protocol) || entry.pendingCreate) {
-      state.set(ROOT, { driveId: root.id, lastSyncedMtime: 0, remoteMtime: root.modifiedTime, etag: "", folder: true, protocol: encrypted ? ENCRYPTED_PROTOCOL : "2", remoteName: root.name });
+      state.set(ROOT, { driveId: root.id, lastSyncedMtime: 0, remoteMtime: root.modifiedTime, etag: "", folder: true, protocol: (_c = root.properties) == null ? void 0 : _c.tetherSync, remoteName: root.name });
       await state.save();
-    } else if (entry.remoteName !== root.name) {
-      state.set(ROOT, { ...entry, remoteName: root.name });
+    } else if (entry.remoteName !== root.name || entry.protocol !== ((_d = root.properties) == null ? void 0 : _d.tetherSync)) {
+      state.set(ROOT, { ...entry, remoteName: root.name, protocol: (_e = root.properties) == null ? void 0 : _e.tetherSync });
       await state.save();
     }
+    await this.applyPluginDataPolicy(root);
     return root.id;
   }
   async createFolder(path, name, parent, properties) {
@@ -6603,7 +6752,7 @@ var FolderSuggestModal = class extends import_obsidian10.Modal {
         const row = new import_obsidian10.Setting(listEl).setName(folder.name);
         rows.push({ name: folder.name.toLocaleLowerCase(), element: row.settingEl });
         if ((_a = folder.properties) == null ? void 0 : _a.tetherSync)
-          row.setDesc(folder.properties.tetherSync === "3" ? "Encrypted Tether vault" : "Tether vault");
+          row.setDesc(isEncryptedVaultProtocol(folder.properties.tetherSync) ? "Encrypted Tether vault" : "Tether vault");
         row.addButton((b) => b.setButtonText("Open").onClick(async () => {
           if (this.selecting)
             return;
@@ -6923,7 +7072,7 @@ async function inventory(client, rootId, check) {
 }
 async function convertDriveVault(client, rootId, direction, cipher, progress, check = () => {
 }, workerLimit = () => 1) {
-  var _a, _b, _c, _d, _e, _f;
+  var _a, _b, _c, _d, _e, _f, _g, _h, _i;
   const encrypted = direction === "encrypt";
   const before = await client.getRawFile(rootId);
   if (before.trashed || before.mimeType !== FOLDER)
@@ -6932,8 +7081,7 @@ async function convertDriveVault(client, rootId, direction, cipher, progress, ch
   if (previous && (previous.direction !== direction || !sameEncryption(previous.config, cipher.config)))
     throw new Error("Finish the current conversion using its original password.");
   if (!previous) {
-    const expected = encrypted ? "2" : ENCRYPTED_PROTOCOL;
-    if (((_a = before.properties) == null ? void 0 : _a.tetherSync) !== expected)
+    if (!(encrypted ? isPlainVaultProtocol((_a = before.properties) == null ? void 0 : _a.tetherSync) : isEncryptedVaultProtocol((_b = before.properties) == null ? void 0 : _b.tetherSync)))
       throw new Error("Drive encryption mode changed. Refresh the settings and try again.");
     const existingConfig = retainedEncryptionConfig(before);
     if (existingConfig && !sameEncryption(existingConfig, cipher.config))
@@ -6943,7 +7091,7 @@ async function convertDriveVault(client, rootId, direction, cipher, progress, ch
   progress(0, 0, void 0, { phase: "inventory", done: 0, total: 0, workers: limit(), active: [] });
   const initial = await inventory(client, rootId, check);
   for (const file of initial) {
-    const property = (_b = file.properties) == null ? void 0 : _b[ENCRYPTED_HEADER_PROPERTY];
+    const property = (_c = file.properties) == null ? void 0 : _c[ENCRYPTED_HEADER_PROPERTY];
     if (property) {
       const header = await cipher.readHeader(file.id, property);
       if (header.wireSize !== Number(file.size))
@@ -6953,10 +7101,11 @@ async function convertDriveVault(client, rootId, direction, cipher, progress, ch
       throw new Error("Unexpected mixed encryption state: " + file.name);
   }
   check();
-  const markerProperties = { ...encryptionProperties(cipher.config), tetherSync: CONVERSION_PROTOCOL, tetherMigration: direction };
+  const guarded = isGuardedVaultProtocol((_d = before.properties) == null ? void 0 : _d.tetherSync) || ((_e = before.properties) == null ? void 0 : _e.tetherPluginDataGuard) === "1";
+  const markerProperties = { ...before.properties, ...encryptionProperties(cipher.config), tetherSync: CONVERSION_PROTOCOL, tetherMigration: direction, ...guarded ? { tetherPluginDataGuard: "1" } : {} };
   if (!previous) {
     const latest = await client.getRawFile(rootId);
-    if (latest.version !== before.version || ((_c = latest.properties) == null ? void 0 : _c.tetherSync) !== ((_d = before.properties) == null ? void 0 : _d.tetherSync))
+    if (latest.version !== before.version || ((_f = latest.properties) == null ? void 0 : _f.tetherSync) !== ((_g = before.properties) == null ? void 0 : _g.tetherSync))
       throw new Error("Drive encryption settings changed. Refresh and retry.");
     await client.patchFile(rootId, { properties: markerProperties });
   }
@@ -7033,7 +7182,7 @@ async function convertDriveVault(client, rootId, direction, cipher, progress, ch
   for (const file of verified) {
     if (expectedHeads.get(file.id) !== file.headRevisionId)
       throw new Error("Drive file changed after conversion: " + file.name);
-    const property = (_e = file.properties) == null ? void 0 : _e[ENCRYPTED_HEADER_PROPERTY];
+    const property = (_h = file.properties) == null ? void 0 : _h[ENCRYPTED_HEADER_PROPERTY];
     if (Boolean(property) !== encrypted)
       throw new Error("A Drive file still needs conversion: " + file.name);
     if (property) {
@@ -7043,8 +7192,9 @@ async function convertDriveVault(client, rootId, direction, cipher, progress, ch
     }
   }
   await checkMarker();
-  const final = await client.patchFile(rootId, { properties: { ...encryptionProperties(cipher.config), tetherSync: encrypted ? ENCRYPTED_PROTOCOL : "2", tetherMigration: null } });
-  if (((_f = final.properties) == null ? void 0 : _f.tetherSync) !== (encrypted ? ENCRYPTED_PROTOCOL : "2") || conversionPlan(final))
+  const protocol = stableVaultProtocol(encrypted, guarded);
+  const final = await client.patchFile(rootId, { properties: { ...markerProperties, tetherSync: protocol, tetherMigration: null } });
+  if (((_i = final.properties) == null ? void 0 : _i.tetherSync) !== protocol || conversionPlan(final))
     throw new Error("Drive did not confirm the new encryption mode.");
   return final;
 }
@@ -7249,6 +7399,7 @@ var DEFAULT_SETTINGS = {
   syncOnStartup: true,
   syncPaused: false,
   initialPullComplete: false,
+  syncOtherPluginData: true,
   lastPluginVersion: ""
 };
 function configurationRestoreSessions() {
@@ -7465,6 +7616,11 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
   async loadSettings() {
     const saved = await this.loadData();
     this.settings = Object.assign({}, DEFAULT_SETTINGS, saved);
+    if ((saved == null ? void 0 : saved.folderId) && saved.syncOtherPluginData === void 0) {
+      this.settings.syncOtherPluginData = true;
+      this.settings.configurationRestorePending = true;
+      await this.saveData(this.settings);
+    }
     if (saved && saved.pollPolicyVersion !== POLL_POLICY_VERSION) {
       if (this.settings.syncInterval > 0)
         this.settings.syncInterval = DEFAULT_CLOUD_CHECK_MINUTES;
@@ -7505,7 +7661,25 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     this.syncEngine.selectedRootId = this.settings.vaultRootId;
     this.syncEngine.createNewVault = this.settings.vaultMode === "new";
     this.syncEngine.protectConfiguration = !!this.settings.configurationRestorePending || this.settings.vaultMode === "existing" && !this.settings.initialPullComplete;
-    this.syncEngine.syncOtherPluginData = this.settings.syncOtherPluginData === true;
+    this.syncEngine.syncOtherPluginData = this.settings.syncOtherPluginData !== false;
+    this.syncEngine.onPluginDataPolicyChanged = async (enabled) => {
+      if (this.settings.syncOtherPluginData === enabled)
+        return;
+      const previous = { ...this.settings };
+      this.settings.syncOtherPluginData = enabled;
+      if (enabled) {
+        this.settings.configurationRestorePending = true;
+        this.verifyConfigurationAfterRestart = false;
+        this.restoreRestartNoticeShown = false;
+        configurationRestoreSessions().add(this.settings.vaultRootId || this.settings.folderId);
+      }
+      try {
+        await this.saveData(this.settings);
+      } catch (error) {
+        this.settings = previous;
+        throw error;
+      }
+    };
     this.syncEngine.encryption = this.settings.encryption;
     if (this.settings.conversionPending)
       this.syncEngine.updateStatus("Drive conversion paused", { detail: "Resume conversion in Tether settings." }, true);
@@ -7514,7 +7688,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
   }
   encryptionLocked() {
     var _a, _b;
-    return (!!this.settings.encryption || ((_b = (_a = this.stateManager) == null ? void 0 : _a.get(ROOT)) == null ? void 0 : _b.protocol) === ENCRYPTED_PROTOCOL) && !this.vaultCipher;
+    return (!!this.settings.encryption || isEncryptedVaultProtocol((_b = (_a = this.stateManager) == null ? void 0 : _a.get(ROOT)) == null ? void 0 : _b.protocol)) && !this.vaultCipher;
   }
   async restoreTrustedDevice() {
     const config = this.settings.encryption, folder = this.settings.folderId;
@@ -7556,7 +7730,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     const pending = conversionPlan(root);
     const previousConfig = this.settings.encryption;
     const config = pending ? previousConfig : encryptionConfig(root.properties);
-    if (!pending && ((_a = root.properties) == null ? void 0 : _a.tetherSync) !== "2" && ((_b = root.properties) == null ? void 0 : _b.tetherSync) !== ENCRYPTED_PROTOCOL) {
+    if (!pending && !isPlainVaultProtocol((_a = root.properties) == null ? void 0 : _a.tetherSync) && !isEncryptedVaultProtocol((_b = root.properties) == null ? void 0 : _b.tetherSync)) {
       throw new Error("Incompatible Drive vault encryption mode.");
     }
     this.settings.conversionPending = !!pending;
@@ -7612,7 +7786,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
         throw new Error("Drive vault is unavailable.");
       await this.adoptPrivacyMode(root);
       const pending = conversionPlan(root);
-      this.privacyStatus = pending ? "Verified: conversion is unfinished in Drive." : ((_c = root.properties) == null ? void 0 : _c.tetherSync) === ENCRYPTED_PROTOCOL ? "Drive reports encrypted mode." : "Drive reports readable mode.";
+      this.privacyStatus = pending ? "Verified: conversion is unfinished in Drive." : isEncryptedVaultProtocol((_c = root.properties) == null ? void 0 : _c.tetherSync) ? "Drive reports encrypted mode." : "Drive reports readable mode.";
       new import_obsidian15.Notice(this.privacyStatus);
     } catch (error) {
       this.privacyStatus = "Could not check Drive. " + (error instanceof Error ? error.message : String(error));
@@ -7637,7 +7811,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     }
   }
   async changeDriveEncryption(direction, automatic = false) {
-    var _a, _b, _c, _d, _e, _f;
+    var _a, _b, _c, _d, _e, _f, _g;
     if (this.privacyBusy)
       throw new Error("Drive conversion is already running.");
     const entry = this.stateManager.get(ROOT), rootId = entry == null ? void 0 : entry.driveId;
@@ -7675,12 +7849,12 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
           return;
         }
       }
-      if (!pending && ((_b = root.properties) == null ? void 0 : _b.tetherSync) !== (direction === "encrypt" ? "2" : ENCRYPTED_PROTOCOL)) {
+      if (!pending && !(direction === "encrypt" ? isPlainVaultProtocol((_b = root.properties) == null ? void 0 : _b.tetherSync) : isEncryptedVaultProtocol((_c = root.properties) == null ? void 0 : _c.tetherSync))) {
         await this.adoptPrivacyMode(root);
         new import_obsidian15.Notice("Drive encryption mode changed on another device. Review the updated settings.");
         return;
       }
-      const actual = (_c = pending == null ? void 0 : pending.direction) != null ? _c : direction;
+      const actual = (_d = pending == null ? void 0 : pending.direction) != null ? _d : direction;
       this.privacyDirection = actual;
       if (!pending && (this.stateManager.pending.size || this.syncEngine.stats.conflicts.length || this.syncEngine.stats.failed))
         throw new Error("Sync all pending changes and resolve conflicts before converting.");
@@ -7699,10 +7873,10 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
       });
       if (!confirmed)
         return;
-      const config = (_d = pending == null ? void 0 : pending.config) != null ? _d : retainedEncryptionConfig(root);
+      const config = (_e = pending == null ? void 0 : pending.config) != null ? _e : retainedEncryptionConfig(root);
       let cipher;
       if (pending && config) {
-        if (sameEncryption(config, (_e = this.vaultCipher) == null ? void 0 : _e.config))
+        if (sameEncryption(config, (_f = this.vaultCipher) == null ? void 0 : _f.config))
           cipher = this.vaultCipher;
         else
           try {
@@ -7765,7 +7939,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
           this.settings.conversionAutoResume = false;
         await this.saveData(this.settings);
         this.privacyStatus = this.privacyPauseRequested ? "Paused. Completed files are saved in Drive." : "Conversion paused. Resume from the remaining files.";
-        (_f = this.syncEngine) == null ? void 0 : _f.updateStatus("Drive conversion paused", { detail: "Resume conversion or check Drive encryption in settings.", activeFiles: [], currentFile: "" }, true);
+        (_g = this.syncEngine) == null ? void 0 : _g.updateStatus("Drive conversion paused", { detail: "Resume conversion or check Drive encryption in settings.", activeFiles: [], currentFile: "" }, true);
       }
       if (!this.privacyPauseRequested)
         throw error;
@@ -7786,7 +7960,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
     if (folderChanged) {
       if (this.settings.folderId !== (old == null ? void 0 : old.folderId) || this.settings.vaultRootId !== ((old == null ? void 0 : old.vaultRootId) || "")) {
         this.settings.historyManualPreview = false;
-        this.settings.syncOtherPluginData = false;
+        this.settings.syncOtherPluginData = true;
       }
       this.settings.initialPullComplete = false;
       this.settings.configurationRestorePending = this.settings.vaultMode === "existing";
@@ -7827,7 +8001,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
       throw new Error("Choose an available Drive folder.");
     if (mode === "existing" && !((_a = selected.parents) == null ? void 0 : _a.length))
       throw new Error("Choose the folder containing the vault, not My Drive itself.");
-    if (mode === "existing" && ((_b = selected.properties) == null ? void 0 : _b.tetherSync) && selected.properties.tetherSync !== "2" && selected.properties.tetherSync !== ENCRYPTED_PROTOCOL) {
+    if (mode === "existing" && ((_b = selected.properties) == null ? void 0 : _b.tetherSync) && !isPlainVaultProtocol(selected.properties.tetherSync) && !isEncryptedVaultProtocol(selected.properties.tetherSync)) {
       throw new Error("This vault uses an incompatible Tether version.");
     }
     if (mode === "new") {
@@ -7955,14 +8129,19 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
   }
   async setOtherPluginDataSync(enabled) {
     var _a;
+    if (this.activeSync)
+      await this.activeSync;
     if (this.isSyncing || this.activeSync || this.privacyBusy || this.settings.conversionPending)
       throw new Error("Wait for sync or conversion to finish.");
-    if (enabled === this.settings.syncOtherPluginData)
+    if (enabled === (this.settings.syncOtherPluginData !== false))
       return;
     const previous = { ...this.settings };
     this.clearAutomaticSyncTimers();
     this.isSyncing = true;
     try {
+      if (!await this.ensureValidSession(false))
+        throw new Error("Connect to Google Drive before changing plugin settings sync.");
+      await this.syncEngine.changeOtherPluginDataPolicy(enabled);
       this.settings.syncOtherPluginData = enabled;
       if (enabled) {
         this.settings.configurationRestorePending = true;
@@ -7983,8 +8162,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
       this.isSyncing = false;
       this.scheduleBackgroundSync();
     }
-    if (enabled)
-      await this.runSync("sync", { silent: true, revealStatus: false });
+    await this.runSync("sync", { silent: true, revealStatus: false });
   }
   async restoreDriveConfiguration() {
     if (this.isSyncing || this.activeSync || this.privacyBusy)
@@ -8076,7 +8254,7 @@ var GoogleDriveSyncPlugin = class extends import_obsidian15.Plugin {
       check();
       const liveRoot = await engine.client.getRawFile(snapshot.rootId);
       check();
-      if (liveRoot.trashed || liveRoot.id !== ((_a = this.stateManager.get(ROOT)) == null ? void 0 : _a.driveId) || ((_b = liveRoot.properties) == null ? void 0 : _b.tetherSync) !== "2")
+      if (liveRoot.trashed || liveRoot.id !== ((_a = this.stateManager.get(ROOT)) == null ? void 0 : _a.driveId) || !isPlainVaultProtocol((_b = liveRoot.properties) == null ? void 0 : _b.tetherSync))
         throw new Error("Drive vault changed. Refresh history and try again.");
       const config = retainedEncryptionConfig(liveRoot);
       if (!config)
@@ -8796,7 +8974,7 @@ var GoogleDriveSyncSettingTab = class extends import_obsidian15.PluginSettingTab
         await this.plugin.saveSettings();
       });
     });
-    new import_obsidian15.Setting(step4).setName("Sync other plugin settings").setDesc("Copy additional plugins\u2019 data.json files to Google Drive and other opted-in devices. These may contain sign-in tokens, API keys or device-specific settings. Only enable if you trust their contents. Tether credentials, workspace layouts and backups stay local. Turning this off leaves existing Drive copies unchanged.").addToggle((toggle) => toggle.setValue(!!this.plugin.settings.syncOtherPluginData).onChange(async (on) => {
+    new import_obsidian15.Setting(step4).setName("Sync other plugin settings").setDesc("Back up additional plugins\u2019 data.json files to your linked Drive vault. They may contain sign-in tokens, API keys or device-specific settings. Tether credentials, workspace layouts and backups stay local. Turning off moves these additional settings to Drive Trash, keeps your local copies, and stops their sync across updated devices. Update Tether on all devices before turning it off; older versions will then be blocked from syncing this vault to protect local settings.").addToggle((toggle) => toggle.setValue(this.plugin.settings.syncOtherPluginData !== false).onChange(async (on) => {
       toggle.setDisabled(true);
       try {
         await this.plugin.setOtherPluginDataSync(on);

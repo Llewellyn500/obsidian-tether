@@ -480,3 +480,42 @@ test('history reads revisions across lock and unlock without weakening current-f
 	assert.deepEqual(storage.contents.get(id),bytes('while encrypted'));
 	assert.equal(storage.files.get(root)?.properties?.tetherSync,'2');
 });
+
+
+test('cloud-only plugin data removal keeps encrypted vault and history compatible through lock and unlock', async t => {
+ const cipher=await VaultCipher.create(passphrase), storage=new Transport(), local=await disposableVault(storage.client(),'parent');
+ t.after(()=>local.cleanup());
+ const engine=await local.restart();engine.createNewVault=true;engine.syncOtherPluginData=true;
+ const extra='.obsidian/plugins/example/data.json';
+ await local.adapter.mkdir('.obsidian/plugins/example');await local.adapter.write(extra,'local plugin settings');
+ await local.adapter.write('Note.md','normal note');await engine.sync();
+ const root=engine.stateManager.get(ROOT)!.driveId,id=engine.stateManager.get(extra)!.driveId,note=engine.stateManager.get('Note.md')!.driveId;
+ await convertDriveVault(storage.client(),root,'encrypt',cipher,()=>{});
+ engine.encryption=cipher.config;engine.client=storage.client(cipher);
+ await engine.sync();
+ await engine.changeOtherPluginDataPolicy(false);await engine.sync();
+ assert.equal(storage.files.get(root)?.properties?.tetherSync,'6');
+ assert.equal(storage.files.get(root)?.properties?.tetherPluginData,'off');
+ assert.deepEqual(encryptionConfig(storage.files.get(root)?.properties),cipher.config);
+ assert.equal(storage.files.get(id)?.trashed,true);
+ assert.equal(await local.adapter.read(extra),'local plugin settings');
+ assert.deepEqual(await cipher.open(note,storage.contents.get(note)!),bytes('normal note'));
+ const encryptedHistory=await engine.historySnapshot('Note.md');assert.equal(encryptedHistory.file.id,note);
+ const copy=await disposableVault(storage.client(cipher),'parent');t.after(()=>copy.cleanup());
+ const fresh=await copy.restart();fresh.encryption=cipher.config;fresh.selectedRootId=root;fresh.syncOtherPluginData=true;await fresh.sync();
+ assert.equal(fresh.syncOtherPluginData,false);assert.equal(await copy.adapter.exists(extra),false);
+ assert.equal(await copy.adapter.read('Note.md'),'normal note');
+ await convertDriveVault(storage.client(),root,'decrypt',cipher,()=>{});
+ assert.equal(storage.files.get(root)?.properties?.tetherSync,'5');
+ assert.equal(storage.files.get(root)?.properties?.tetherPluginData,'off');
+ engine.encryption=undefined;engine.client=storage.client();await engine.sync();
+ const plainHistory=await engine.historySnapshot('Note.md');assert.equal(plainHistory.file.id,note);
+ assert.deepEqual(storage.contents.get(note),bytes('normal note'));
+ assert.equal(await local.adapter.read(extra),'local plugin settings');
+ await engine.changeOtherPluginDataPolicy(true);await engine.sync();
+ assert.equal(storage.files.get(root)?.properties?.tetherSync,'5','old clients remain blocked after enabling again');
+ assert.equal(storage.files.get(root)?.properties?.tetherPluginData,'on');
+ engine.protectConfiguration=false;engine.requestLocalInventory();await engine.sync();
+ const newId=engine.stateManager.get(extra)?.driveId;
+ assert.ok(newId && newId!==id);assert.equal(storage.files.get(newId)?.trashed,undefined);
+});

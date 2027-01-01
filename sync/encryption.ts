@@ -2,7 +2,8 @@ import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils';
 import type { ChunkSource, Content } from './content';
 
-export const ENCRYPTED_PROTOCOL = '3';
+import { ENCRYPTED_PROTOCOL, isEncryptedVaultProtocol } from './protocol';
+export { ENCRYPTED_PROTOCOL } from './protocol';
 export const ENCRYPTED_HEADER_PROPERTY = 'tetherCrypt';
 export const ENCRYPTED_MIME = 'application/octet-stream';
 export const ENCRYPTED_CHUNK_BYTES = 512 * 1024;
@@ -27,7 +28,7 @@ export function hasEncryptedHeader(bytes: ArrayBuffer) {
 type Header = { bytes: Uint8Array; key: CryptoKey; size: number; checksum: string; wireSize: number };
 
 export function encryptionConfig(properties?: Record<string, string>): EncryptionConfig | undefined {
-	if (properties?.tetherSync !== ENCRYPTED_PROTOCOL) return;
+	if (!properties || !isEncryptedVaultProtocol(properties.tetherSync)) return;
 	const salt = properties.tetherSalt, verifier = properties.tetherVerify;
 	if (!salt || !verifier || !/^[a-f0-9]{32}$/.test(salt) || !/^[a-f0-9]{64}$/.test(verifier)) {
 		throw new Error('This encrypted vault has an invalid encryption configuration.');

@@ -1,7 +1,7 @@
 ## Tether 2.1.5
 
 - Removed additional plugin settings prompts from startup, upgrades and vault setup. The switch is available only in Tether settings, with its privacy information inline.
-- Existing preferences are preserved. New or undecided connections keep additional plugin data off until explicitly enabled. Homepage and Iconize still sync as before.
+- Additional plugin settings are enabled by default; existing deliberate choices are preserved. Switching off moves their Drive copies to Trash and stops syncing them across updated devices without deleting local files. Homepage and Iconize still sync as before. Update all linked devices before turning off; older clients are blocked from future syncs of opted-out vaults to protect local settings.
 - Enabling the switch preserves the protected configuration restore; no extra confirmation modal is needed.
 
 ## Tether 2.1.4
