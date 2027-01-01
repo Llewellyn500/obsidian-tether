@@ -1,6 +1,8 @@
 import { GoogleDriveClient, type DriveFile } from './gdrive';
 import { VaultCipher, ENCRYPTED_HEADER_PROPERTY, ENCRYPTED_PROTOCOL, encryptionConfig, encryptionProperties, sameEncryption, type EncryptionConfig } from './encryption';
 
+import { isPlainVaultProtocol, isEncryptedVaultProtocol, isGuardedVaultProtocol, stableVaultProtocol } from './protocol';
+
 export const CONVERSION_PROTOCOL = '4';
 const FOLDER = 'application/vnd.google-apps.folder';
 export type ConversionDirection = 'encrypt' | 'decrypt';
@@ -64,8 +66,7 @@ export async function convertDriveVault(client: GoogleDriveClient, rootId: strin
 	const previous = conversionPlan(before);
 	if (previous && (previous.direction !== direction || !sameEncryption(previous.config, cipher.config))) throw new Error('Finish the current conversion using its original password.');
 	if (!previous) {
-		const expected = encrypted ? '2' : ENCRYPTED_PROTOCOL;
-		if (before.properties?.tetherSync !== expected) throw new Error('Drive encryption mode changed. Refresh the settings and try again.');
+		if (!(encrypted ? isPlainVaultProtocol(before.properties?.tetherSync) : isEncryptedVaultProtocol(before.properties?.tetherSync))) throw new Error('Drive encryption mode changed. Refresh the settings and try again.');
 		const existingConfig = retainedEncryptionConfig(before);
 		if (existingConfig && !sameEncryption(existingConfig, cipher.config)) throw new Error('Use the existing vault encryption password.');
 	}
@@ -83,7 +84,8 @@ export async function convertDriveVault(client: GoogleDriveClient, rootId: strin
 		if (!previous && Boolean(property) === encrypted) throw new Error('Unexpected mixed encryption state: ' + file.name);
 	}
 	check();
-	const markerProperties = { ...encryptionProperties(cipher.config), tetherSync: CONVERSION_PROTOCOL, tetherMigration: direction };
+	const guarded = isGuardedVaultProtocol(before.properties?.tetherSync) || before.properties?.tetherPluginDataGuard === '1';
+	const markerProperties = { ...before.properties, ...encryptionProperties(cipher.config), tetherSync: CONVERSION_PROTOCOL, tetherMigration: direction, ...(guarded ? { tetherPluginDataGuard: '1' } : {}) };
 	if (!previous) {
 		const latest = await client.getRawFile(rootId);
 		if (latest.version !== before.version || latest.properties?.tetherSync !== before.properties?.tetherSync) throw new Error('Drive encryption settings changed. Refresh and retry.');
@@ -162,8 +164,9 @@ export async function convertDriveVault(client: GoogleDriveClient, rootId: strin
 	await checkMarker();
 	// Retain the original password verifier even when decrypting so future
 	// encryption can use the same key and existing encrypted revisions survive.
-	const final = await client.patchFile(rootId, { properties: { ...encryptionProperties(cipher.config), tetherSync: encrypted ? ENCRYPTED_PROTOCOL : '2', tetherMigration: null as unknown as string } });
-	if (final.properties?.tetherSync !== (encrypted ? ENCRYPTED_PROTOCOL : '2') || conversionPlan(final)) throw new Error('Drive did not confirm the new encryption mode.');
+	const protocol = stableVaultProtocol(encrypted, guarded);
+	const final = await client.patchFile(rootId, { properties: { ...markerProperties, tetherSync: protocol, tetherMigration: null as unknown as string } });
+	if (final.properties?.tetherSync !== protocol || conversionPlan(final)) throw new Error('Drive did not confirm the new encryption mode.');
 	return final;
 }
 

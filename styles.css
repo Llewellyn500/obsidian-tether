@@ -177,10 +177,6 @@
 .tether-details summary { cursor: pointer; color: var(--text-muted); margin-bottom: 12px; }
 .sync-action-row { grid-template-columns: 1fr; gap: 8px; }
 .sync-action-row button { min-height: 32px; }
-.tether-picker-preferences { border: 1px solid var(--background-modifier-border); border-radius: 8px; padding: 12px; margin: 12px 0; }
-.tether-picker-plugin-data { display: flex; align-items: center; gap: 8px; font-weight: var(--font-semibold); cursor: pointer; }
-.tether-picker-plugin-data input { flex-shrink: 0; }
-.tether-picker-preferences p { margin: 8px 0 0; color: var(--text-muted); font-size: var(--font-ui-small); line-height: 1.5; }
 .tether-picker-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0; }
 .gdrive-folder-path { overflow-wrap: anywhere; color: var(--text-muted); }
 

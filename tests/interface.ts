@@ -8,7 +8,6 @@ import { ConflictFileView, openConflictFile, VIEW_TYPE_CONFLICT_FILE } from '../
 import { TFile } from 'obsidian';
 import TetherPlugin from '../main';
 import { FolderSuggestModal } from '../ui/folder-modal';
-import { renderOtherPluginDataConsent } from '../ui/plugin-data-consent';
 import { renderVaultSettings } from '../ui/vault-settings';
 import { renderConversionProgress } from '../ui/conversion-progress';
 import { VersionHistoryModal, historyDiff } from '../ui/history-modal';
@@ -785,50 +784,27 @@ test('review compatibility: historical text and setup URI use selectable text, a
  assert.match(css, /tether-history-toggle\.is-on \.tether-history-switch-track::before \{ inset-inline-start: 14px; \}/);
 });
 
-test('new link setup preselects other plugin data and discloses credential risk before any selection',async()=>{
- const calls:{id:string,enabled:boolean}[]=[];
- const client={listFolders:async(id:string)=>id==='root'?[{id:'abc',name:'Vault'}]:[]};
- const picker=new FolderSuggestModal({} as any,client as any,(file,enabled)=>{calls.push({id:file.id,enabled});},'existing');
- const main=new ElementStub();(picker as any).contentEl=main;
- await picker.onOpen();
- assert.equal(main.querySelector('.tether-picker-plugin-data-toggle')!.checked,true);
- assert.match(main.allText,/sign-in tokens, API keys/);
- assert.match(main.allText,/Turn it off before connecting/);
- assert.match(main.allText,/Confirming the folder applies this choice/);
- assert.deepEqual(calls,[]);
- await main.button('Use this vault').callback!();assert.deepEqual(calls,[],'root cannot be confirmed');
- await main.button('Open').callback!();assert.deepEqual(calls,[],'navigation cannot link');
- await main.button('Use this vault').callback!();assert.deepEqual(calls,[{id:'abc',enabled:true}]);
+test('new and existing vault pickers show no additional plugin-settings prompt',async()=>{
+ for(const mode of ['new','existing'] as const){
+  const calls:string[]=[];
+  const client={listFolders:async(id:string)=>id==='root'?[{id:'abc',name:'Vault'}]:[]};
+  const picker=new FolderSuggestModal({} as any,client as any,file=>{calls.push(file.id);},mode);
+  const main=new ElementStub();(picker as any).contentEl=main;
+  await picker.onOpen();
+  assert.doesNotMatch(main.allText,/Sync other plugin settings|sign-in tokens|Keep off/);
+  assert.equal(main.querySelector('.tether-picker-plugin-data-toggle'),undefined);
+  await main.button('Open').callback!();assert.deepEqual(calls,[]);
+  assert.doesNotMatch(main.allText,/Sync other plugin settings|sign-in tokens|Keep off/);
+  await main.button(mode==='new'?'Create vault here':'Use this vault').callback!();
+  assert.deepEqual(calls,['abc']);
+ }
 });
-
-test('setup opt-out persists while browsing; prior opt-out is preserved on setup retry',async()=>{
- const calls:boolean[]=[];
- const client={listFolders:async(id:string)=>id==='root'?[{id:'abc',name:'Vault'}]:[]};
- const picker=new FolderSuggestModal({} as any,client as any,(_,enabled)=>{calls.push(enabled);},'new');
- const main=new ElementStub();(picker as any).contentEl=main;await picker.onOpen();
- const option=main.querySelector('.tether-picker-plugin-data-toggle')!;
- option.checked=false;option.fire('change');
- await main.button('Open').callback!();
- assert.equal(main.querySelector('.tether-picker-plugin-data-toggle')!.checked,false);
- await main.button('Back').callback!();assert.equal(main.querySelector('.tether-picker-plugin-data-toggle')!.checked,false);
- assert.deepEqual(calls,[]);
- await main.button('Create vault here').callback!();assert.deepEqual(calls,[false]);
- const retry=new FolderSuggestModal({} as any,client as any,(_,enabled)=>{calls.push(enabled);},'new',false);
- (retry as any).contentEl=new ElementStub();await retry.onOpen();
- assert.equal((retry as any).contentEl.querySelector('.tether-picker-plugin-data-toggle').checked,false);
- const fresh=new FolderSuggestModal({} as any,client as any,()=>{},'new');
- (fresh as any).contentEl=new ElementStub();await fresh.onOpen();
- assert.equal((fresh as any).contentEl.querySelector('.tether-picker-plugin-data-toggle').checked,true);
-});
-test('upgrade disclosure is preselected and requires explicit continue or keep-off',()=>{
- const decisions:boolean[]=[];
- const render=()=>{const e=new ElementStub();renderOtherPluginDataConsent(e as any,v=>decisions.push(v));return e;};
- let screen=render();
- assert.equal(screen.querySelector('.tether-other-plugin-consent-toggle')!.checked,true);
- assert.match(screen.allText,/sign-in tokens, API keys/);
- assert.deepEqual(decisions,[]);
- screen.button('Continue').callback!();assert.deepEqual(decisions,[true]);
- screen=render();screen.querySelector('.tether-other-plugin-consent-toggle')!.checked=false;
- screen.button('Continue').callback!();assert.deepEqual(decisions,[true,false]);
- screen=render();screen.button('Keep off').callback!();assert.deepEqual(decisions,[true,false,false]);
+test('additional plugin data is offered only as a settings toggle, without modal or startup hook',()=>{
+ const source=readFileSync('main.ts','utf8');
+ assert.doesNotMatch(source,/offerOtherPluginDataDefault|requestOtherPluginDataConsent|otherPluginDataPrompted/);
+ assert.equal(source.match(/setName\('Sync other plugin settings'\)/g)?.length,1);
+ const row=source.slice(source.indexOf("setName('Sync other plugin settings')"),source.indexOf("setName('Sync now')",source.indexOf("setName('Sync other plugin settings')")));
+ assert.match(row,/sign-in tokens, API keys/);
+ assert.match(row,/setOtherPluginDataSync\(on\)/);
+ assert.doesNotMatch(row,/new Modal|\.open\(\)/);
 });

@@ -3,7 +3,8 @@ import type { Stat } from 'obsidian';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { GoogleDriveClient, DriveFile, DriveRevision, HISTORY_DOWNLOAD_LIMIT, GoogleDriveApiError, isSessionExpiredError, type HistoryReadOptions } from './gdrive';
-import { encryptionConfig, encryptionProperties, ENCRYPTED_PROTOCOL, sameEncryption, type EncryptionConfig } from './encryption';
+import { encryptionConfig, encryptionProperties, sameEncryption, type EncryptionConfig } from './encryption';
+import { isPlainVaultProtocol, isEncryptedVaultProtocol, isGuardedVaultProtocol, stableVaultProtocol } from './protocol';
 import { StateManager, Operation, ROOT, isHiddenSyncPath } from './state';
 import { localContent, digest, ChunkSource, openRangeSource, LocalFileChangedError } from './content';
 import { mergeMarkdown } from './merge';
@@ -96,8 +97,12 @@ export class SyncEngine {
 	// During an existing-vault restore, this device's live Obsidian defaults
 	// are never allowed to become the authoritative Drive settings.
 	protectConfiguration = false;
-	// Explicit local opt-in only. Other plugin data can contain account tokens.
+	// The main plugin chooses the default. Explicit vault-wide settings on
+	// Drive override the cached preference on all updated devices.
 	syncOtherPluginData = false;
+	onPluginDataPolicyChanged?: (enabled: boolean) => Promise<void>;
+	private cloudPluginDataPolicy?: 'on' | 'off';
+	private nextPluginDataCleanup = 0;
 	private configurationInventoryComplete = false;
 	private actualDriveRoot = '';
 	statusBarItem: HTMLElement;
@@ -321,7 +326,7 @@ export class SyncEngine {
 		if (this.encryption) {
 			if (!client.vaultCipher || !sameEncryption(this.encryption, client.vaultCipher.config) ||
 				!sameEncryption(this.encryption, encryptionConfig(liveRoot.properties))) throw new Error('Unlock the correct encrypted vault before opening history.');
-		} else if ((liveRoot.properties?.tetherSync && liveRoot.properties.tetherSync !== '2') || root.protocol === ENCRYPTED_PROTOCOL) {
+		} else if ((liveRoot.properties?.tetherSync && !isPlainVaultProtocol(liveRoot.properties.tetherSync)) || isEncryptedVaultProtocol(root.protocol)) {
 			throw new Error('Unlock the encrypted vault before opening history.');
 		}
 		if (liveRoot.trashed || liveRoot.mimeType !== GOOGLE_FOLDER_MIME_TYPE || !liveRoot.parents?.includes(parent)) {
@@ -512,6 +517,7 @@ export class SyncEngine {
 			await state.save();
 			const root = await this.ensureVaultRoot(this.app.vault.getName(), options.selectedVault);
 			this.folderCache.set('', root);
+			await this.cleanupAdditionalPluginData(root);
 			const operations = new Map(state.pending);
 			// Queued writes/deletes/moves from a previously interrupted restore
 			// cannot escape the guard. A cross-boundary move must not move a
@@ -576,6 +582,7 @@ export class SyncEngine {
 				this.refreshConflicts();
 			}
 			await this.pullFromRemote(root);
+			await this.cleanupAdditionalPluginData(root);
 			// Linked devices may already have a change cursor and bad defaults
 			// recorded as the agreed baseline. Re-read the settings subtree once
 			// per guarded session, including unchanged Drive revisions.
@@ -790,6 +797,7 @@ export class SyncEngine {
 				const tracked = paths?.has(change.fileId);
 				if (change.fileId === root) {
 					if (!file || file.trashed || change.removed) throw new Error('The linked vault folder is unavailable.');
+					await this.applyPluginDataPolicy(file);
 					continue;
 				}
 				if (!file || change.removed) {
@@ -909,6 +917,10 @@ export class SyncEngine {
 					return;
 				}
 				const path = this.remotePath(folder, file.name);
+				if (this.cloudPluginDataPolicy === 'off' && this.isAdditionalPluginData(path)) {
+					this.nextPluginDataCleanup = 0;
+					return;
+				}
 				this.attemptedRemote.set(path, file.id);
 				const target = this.stateManager.get(path);
 				const hiddenReplacement = isHiddenSyncPath(path) && target && target.driveId !== file.id && this.remoteRetries.has(target.driveId);
@@ -1291,6 +1303,12 @@ export class SyncEngine {
 
 	private async applyTrash(candidates: Set<string>) {
 		const state = this.stateManager;
+		if ([...candidates].some(path => this.isAdditionalPluginData(path))) {
+			const root = state.get(ROOT);
+			if (root) await this.applyPluginDataPolicy(await this.client.getFile(root.driveId));
+			if (this.cloudPluginDataPolicy === 'off') for (const path of candidates) if (this.isAdditionalPluginData(path)) candidates.delete(path);
+		}
+
 		for (const path of candidates) {
 			if (state.get(path)?.folder) {
 				for (const child in state.state) {
@@ -1372,6 +1390,109 @@ export class SyncEngine {
 			this.stats.detail = detail;
 			this.updateStatus('Syncing', { currentFile: path, detail, transfer: { direction: 'upload', path, transferred: uploadedBytes, total: totalBytes } });
 		};
+	}
+
+	private isAdditionalPluginData(path: string): boolean {
+		const config = (this.app.vault.configDir || '.obsidian').toLowerCase();
+		const lower = path.toLowerCase();
+		if (!lower.startsWith(config + '/')) return false;
+		const relative = lower.slice(config.length + 1);
+		const plugin = relative.split('/')[1];
+		if (!plugin || EXCLUDED_PATH_SEGMENTS.has(plugin) || /^\.env($|\.)|^\.ssh$|^\.aws$|^credentials\.json$|^\.npmrc$/.test(plugin)) return false;
+		return /^plugins\/[^/]+\/data\.json$/.test(relative) &&
+			!['plugins/tether/data.json', 'plugins/handwriting/data.json', 'plugins/homepage/data.json', 'plugins/obsidian-icon-folder/data.json'].includes(relative);
+	}
+
+	// The root has already been validated by ensureVaultRoot. Do not expose a
+	// newly enabled configuration to uploads until its durable restore guard.
+	private async applyPluginDataPolicy(root: DriveFile) {
+		const policy = root.properties?.tetherPluginData;
+		if (policy !== 'on' && policy !== 'off') return;
+		const enabled = policy === 'on';
+		const changed = this.cloudPluginDataPolicy !== policy;
+		if (enabled !== this.syncOtherPluginData) {
+			await this.onPluginDataPolicyChanged?.(enabled);
+			this.syncOtherPluginData = enabled;
+			if (enabled) {
+				this.protectConfiguration = true;
+				this.resetConfigurationInventory();
+				this.requestLocalInventory();
+			}
+		}
+		this.cloudPluginDataPolicy = policy;
+		if (!enabled && changed) {
+			this.nextPluginDataCleanup = 0;
+			// Forget agreements and queued changes, never remove local files.
+			for (const [path, entry] of Object.entries(this.stateManager.state)) {
+				if (!this.isAdditionalPluginData(path)) continue;
+				this.stateManager.remove(path);
+				this.remoteRetries.delete(entry.driveId);
+			}
+			const entry = this.stateManager.get(ROOT);
+			if (entry?.remoteRetries?.some(retry => this.isAdditionalPluginData(retry.path))) {
+				this.stateManager.set(ROOT, { ...entry, remoteRetries: entry.remoteRetries.filter(retry => !this.isAdditionalPluginData(retry.path)) });
+			}
+			for (const [path, op] of this.stateManager.pending) {
+				if (this.isAdditionalPluginData(path) || (op.from && this.isAdditionalPluginData(op.from))) this.stateManager.ack(path, op);
+			}
+			await this.stateManager.save();
+		}
+	}
+
+	// The only write of this Drive preference is the deliberate Settings toggle.
+	async changeOtherPluginDataPolicy(enabled: boolean) {
+		if (this.running) throw new Error('Wait for sync to finish.');
+		const entry = this.stateManager.get(ROOT);
+		if (!entry || entry.pendingCreate) throw new Error('Finish connecting your vault first.');
+		const rootId = await this.ensureVaultRoot(this.app.vault.getName());
+		const root = await this.client.getFile(rootId);
+		const policy = enabled ? 'on' : 'off';
+		const guarded = !enabled || isGuardedVaultProtocol(root.properties?.tetherSync);
+		const protocol = stableVaultProtocol(!!this.encryption, guarded);
+		const updated = await this.client.patchFile(rootId, { properties: { ...root.properties, tetherSync: protocol, tetherPluginData: policy, ...(guarded ? { tetherPluginDataGuard: '1' } : {}) } });
+		if (updated.id !== rootId || updated.properties?.tetherPluginData !== policy || updated.properties?.tetherSync !== protocol) throw new Error('Drive did not confirm the plugin settings preference.');
+		// The reconciliation will adopt the policy, so partial cleanup survives restart.
+		this.nextPluginDataCleanup = 0;
+	}
+
+	private async cleanupAdditionalPluginData(root: string) {
+		if (this.cloudPluginDataPolicy !== 'off' || Date.now() < this.nextPluginDataCleanup) return;
+		// Exact paths under the linked root only. Never trash plugin folders or
+		// the always-synced presentation settings, backups, or named secrets.
+		const config = this.app.vault.configDir || '.obsidian';
+		const findFolder = async (parent: string, name: string) => {
+			const matches = (await this.client.listFiles(parent)).filter(file => file.mimeType === GOOGLE_FOLDER_MIME_TYPE && !file.trashed && file.parents?.includes(parent) && file.name.toLowerCase() === name.toLowerCase());
+			if (matches.length > 1) throw new Error('Duplicate Drive settings folders. Resolve them before removing plugin data.');
+			return matches[0];
+		};
+		const configFolder = await findFolder(root, config);
+		const plugins = configFolder && await findFolder(configFolder.id, 'plugins');
+		if (plugins) {
+			for (const folder of await this.client.listFiles(plugins.id)) {
+				this.throwIfStopped();
+				if (folder.mimeType !== GOOGLE_FOLDER_MIME_TYPE || folder.trashed || !folder.parents?.includes(plugins.id) ||
+					!this.isAdditionalPluginData(this.remotePath(this.remotePath(config + '/plugins', folder.name), 'data.json'))) continue;
+				for (const file of await this.client.listFiles(folder.id)) {
+					if (file.trashed || file.name.toLowerCase() !== 'data.json' || file.mimeType?.startsWith('application/vnd.google-apps.') || !file.parents?.includes(folder.id)) continue;
+					// Recheck the opt-out and exact ancestry before each recoverable trash.
+				const currentRoot = await this.client.getFile(root);
+				if (currentRoot.trashed || currentRoot.properties?.tetherPluginData !== 'off' || !isGuardedVaultProtocol(currentRoot.properties.tetherSync)) return;
+				const current = await this.client.getFile(file.id);
+				const owner = await this.client.getFile(folder.id);
+				const livePlugins = await this.client.getFile(plugins.id);
+				const liveConfig = await this.client.getFile(configFolder!.id);
+				if (livePlugins.trashed || livePlugins.name.toLowerCase() !== 'plugins' || !livePlugins.parents?.includes(liveConfig.id) ||
+					liveConfig.trashed || liveConfig.name.toLowerCase() !== config.toLowerCase() || !liveConfig.parents?.includes(root)) continue;
+				if (!current.trashed && current.name.toLowerCase() === 'data.json' && !current.mimeType?.startsWith('application/vnd.google-apps.') &&
+					current.parents?.includes(folder.id) && owner.name === folder.name && owner.parents?.includes(plugins.id) && !owner.trashed) {
+					await this.client.trashFile(file.id);
+				}
+				}
+			}
+		}
+		// Idle checks don't recurse through every plugin on every poll.
+		// Retry on restart and periodically in case an older client uploaded again.
+		this.nextPluginDataCleanup = Date.now() + LOCAL_INVENTORY_INTERVAL_MS;
 	}
 
 	private isExcluded(path: string): boolean {
@@ -1783,6 +1904,12 @@ export class SyncEngine {
 	}
 
 	private async upload(path: string, local: LocalFile, parent: string, remote?: DriveFile) {
+		const additional = this.isAdditionalPluginData(path);
+		const rootId = this.stateManager.get(ROOT)?.driveId;
+		if (additional && rootId) {
+			await this.applyPluginDataPolicy(await this.client.getFile(rootId));
+			if (!this.syncOtherPluginData) return;
+		}
 		// Defence in depth: no code path may publish device settings during
 		// a restore, even when recovering an interrupted operation.
 		if (this.isProtectedConfig(path)) {
@@ -1827,6 +1954,17 @@ export class SyncEngine {
 			? await this.client.updateFile(id, local.content, mime, progress, remote.headRevisionId, checkpoint, local.checksum)
 			: await this.client.uploadFile(nameOf(path), parent, local.content, mime, progress, id, checkpoint, local.checksum);
 		if (result.id !== id || result.sha256Checksum !== local.checksum) throw new Error('Drive did not confirm the uploaded checksum.');
+		if (additional && rootId) {
+			await this.applyPluginDataPolicy(await this.client.getFile(rootId));
+			if (!this.syncOtherPluginData) {
+				// The policy may have changed while uploading. Re-run exact-path
+				// cleanup on the next pass; do not record or resurrect this copy.
+				this.nextPluginDataCleanup = 0;
+				state.remove(path);
+				await state.save();
+				return;
+			}
+		}
 		if (remote && state.get(path)?.upload) await this.auditUpload(path, result);
 		const head = await this.client.getFile(id);
 		if (head.trashed || !this.sameDriveRevision(result, head)) {
@@ -2421,10 +2559,10 @@ export class SyncEngine {
 			throw new Error('The linked vault folder changed. Check your Drive folder and account.');
 		}
 		const protocol = root.properties?.tetherSync;
-		if (encrypted && (protocol !== ENCRYPTED_PROTOCOL || !sameEncryption(encrypted, encryptionConfig(root.properties)))) {
+		if (encrypted && (!isEncryptedVaultProtocol(protocol) || !sameEncryption(encrypted, encryptionConfig(root.properties)))) {
 			throw new Error('This folder is not the expected encrypted vault. No sync changes were made.');
 		}
-		if (!encrypted && (protocol && protocol !== '2' || !protocol && entry?.protocol)) {
+		if (!encrypted && (protocol && !isPlainVaultProtocol(protocol) || !protocol && entry?.protocol)) {
 			throw new Error('Incompatible Drive vault. Check the Tether version on all devices.');
 		}
 		if (!protocol) {
@@ -2434,12 +2572,13 @@ export class SyncEngine {
 			root = await this.client.patchFile(root.id, { properties: { tetherSync: '2' } });
 		}
 		if (!entry?.protocol || entry.pendingCreate) {
-			state.set(ROOT, { driveId: root.id, lastSyncedMtime: 0, remoteMtime: root.modifiedTime, etag: '', folder: true, protocol: encrypted ? ENCRYPTED_PROTOCOL : '2', remoteName: root.name });
+			state.set(ROOT, { driveId: root.id, lastSyncedMtime: 0, remoteMtime: root.modifiedTime, etag: '', folder: true, protocol: root.properties?.tetherSync, remoteName: root.name });
 			await state.save();
-		} else if (entry.remoteName !== root.name) {
-			state.set(ROOT, { ...entry, remoteName: root.name });
+		} else if (entry.remoteName !== root.name || entry.protocol !== root.properties?.tetherSync) {
+			state.set(ROOT, { ...entry, remoteName: root.name, protocol: root.properties?.tetherSync });
 			await state.save();
 		}
+		await this.applyPluginDataPolicy(root);
 		return root.id;
 	}
 

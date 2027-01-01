@@ -1858,7 +1858,7 @@ test('normal linked desktop changes sync presentation settings while unknown plu
 });
 
 
-test('other plugin data is opt-in, activation first imports unchanged Drive settings with durable protection and hidden conflicts remain automatic', async t=>{
+test('enabling other plugin data imports unchanged Drive settings with durable protection and hidden conflicts remain automatic', async t=>{
  const {a,b,left,right,drive}=await pair(t);
  const path='.obsidian/plugins/example/data.json', remote='{"preference":"desktop"}';
  const localOnly='.obsidian/plugins/local-example/data.json';
@@ -1871,7 +1871,7 @@ test('other plugin data is opt-in, activation first imports unchanged Drive sett
  const plugin=new (GoogleDriveSyncPlugin as any)();
  let persisted=false, persistedGuard=false;
  Object.assign(plugin,{syncEngine:right,stateManager:right.stateManager,
-  settings:{accessToken:'fake',folderId:'parent',vaultRootId:'plugin-opt-in-test',vaultMode:'existing',initialPullComplete:true,lastPluginVersion:'2.1.3'},
+  settings:{accessToken:'fake',folderId:'parent',vaultRootId:'plugin-opt-in-test',vaultMode:'existing',initialPullComplete:true,lastPluginVersion:'2.1.3',syncOtherPluginData:false},
   manifest:{version:'2.1.3'},ensureValidSession:async()=>true,activateView:async()=>{},
   setupSyncEngine:()=>{right.protectConfiguration=!!plugin.settings.configurationRestorePending;right.syncOtherPluginData=!!plugin.settings.syncOtherPluginData;},
   saveData:async()=>{persisted=!!plugin.settings.syncOtherPluginData;persistedGuard=!!plugin.settings.configurationRestorePending;},
@@ -1896,12 +1896,14 @@ test('other plugin data is opt-in, activation first imports unchanged Drive sett
  await right.sync();
  assert.equal(right.stats.conflicts.length,0);
  assert.equal(await b.adapter.read(path),'{"preference":"remote"}');
- // Opting out before pending changes replay cannot push or delete old copies.
+ // Opting out trashes only additional Drive settings and keeps both local copies.
  await b.adapter.write(path,'{"pendingLocalEdit":true}');await right.queueChange(path,{kind:'write'});
  await plugin.setOtherPluginDataSync(false);assert.equal(persisted,false);
  await right.sync();assert.equal(right.stateManager.pending.has(path),false);
+ assert.equal((await drive.getFile(id)).trashed,true);
  assert.equal(new TextDecoder().decode(drive.bytes.get(id)),'{"preference":"remote"}');
  assert.equal(await b.adapter.read(path),'{"pendingLocalEdit":true}');
+ await left.sync();assert.equal(await a.adapter.read(path),remote);assert.equal(left.syncOtherPluginData,false);
  assert.equal(right.shouldScheduleLocalChange(path),false);
  drive.commit(await drive.getFile(id),encode('{"updatedOnDrive":true}'));
  await right.sync();assert.equal(await b.adapter.read(path),'{"pendingLocalEdit":true}');
@@ -1924,8 +1926,8 @@ test('the unrestricted plugin-data opt-in never includes Tether auth, backups, w
 });
 
 
-test('folder-confirmed setup persists selected plugin data before the first sync and protects existing Drive copies',async t=>{
- for(const mode of ['new','existing'] as const)for(const choice of [true,false]){
+test('new and existing vault setup default on for additional plugin data and protect existing Drive copies',async t=>{
+ for(const mode of ['new','existing'] as const){
   const drive=new Drive();
   const parent=await drive.createFolder('Parent','root','parent');
   const path='.obsidian/plugins/example/data.json';
@@ -1960,27 +1962,27 @@ test('folder-confirmed setup persists selected plugin data before the first sync
   plugin.refreshAutomaticSyncTimers=()=>{};plugin.refreshStatusViews=()=>{};plugin.ensureValidSession=async()=>true;plugin.activateView=async()=>{};
   const original=plugin.initialSync.bind(plugin);
   plugin.initialSync=(folder?:DriveFile)=>{
-   began=true;assert.equal(persisted.syncOtherPluginData,choice,'consent must be stored before sync');
+   began=true;assert.equal(persisted.syncOtherPluginData,true,'new links default on');
    assert.equal(!!persisted.configurationRestorePending,mode==='existing');
    initial=original(folder);return initial;
   };
   assert.equal(began,false);
-  await plugin.selectVault(selected,mode,false,choice);await initial;
+  await plugin.selectVault(selected,mode,false);await initial;
   assert.equal(began,true);assert.equal(plugin.syncEngine.stats.status,'Synced');
-  assert.equal(!!persisted.syncOtherPluginData,choice);
+  assert.equal(persisted.syncOtherPluginData,true);
   if(mode==='existing'){
-   assert.equal(await vault.adapter.read(path),choice?'{"remoteSetting":true}':'{"localDefault":true}');
+   assert.equal(await vault.adapter.read(path),'{"remoteSetting":true}');
    assert.equal(new TextDecoder().decode(drive.bytes.get('remote-example')),'{"remoteSetting":true}');
    assert.equal(persisted.configurationRestorePending,true);
   }else{
-   assert.equal(!!plugin.stateManager.get(path)?.driveId,choice);
+   assert.equal(!!plugin.stateManager.get(path)?.driveId,true);
   }
   assert.ok(![...drive.bytes.values()].some(bytes=>['LOCAL AUTH','LOCAL BACKUP','LOCAL LAYOUT'].includes(new TextDecoder().decode(bytes))));
   assert.equal(await vault.adapter.read('.obsidian/plugins/tether/data.json'),'LOCAL AUTH');
  }
 });
 
-test('existing linked users retain absent, false or true plugin data choices; unconfirmed unrelated relink is safe off', async t=>{
+test('existing linked users retain saved plugin data choices; unrelated relink uses default on', async t=>{
  const {left,drive,a}=await pair(t);
  const plugin:any=Object.create(GoogleDriveSyncPlugin.prototype);
  plugin.app=left.app;plugin.stateManager=left.stateManager;plugin.client=drive;
@@ -1991,75 +1993,72 @@ test('existing linked users retain absent, false or true plugin data choices; un
   let persisted={...plugin.settings};plugin.loadData=async()=>({...persisted});plugin.saveData=async(value:any)=>{persisted={...value};};
   plugin.settings.lastPluginVersion='2.1.4';await plugin.saveSettings();
   assert.equal(persisted.syncOtherPluginData,old);
-  await plugin.selectVault(await drive.getFile(plugin.settings.vaultRootId),'existing',false,true);
+  await plugin.selectVault(await drive.getFile(plugin.settings.vaultRootId),'existing',false);
   assert.equal(persisted.syncOtherPluginData,old,'already-linked selection cannot change a saved preference');
  }
  const rootBefore=left.stateManager.get(ROOT)!.driveId;
  let stored={...plugin.settings};plugin.loadData=async()=>({...stored});plugin.saveData=async(value:any)=>{stored={...value};};
  plugin.settings.folderId='differentParent';plugin.settings.vaultRootId='differentRoot';
  await plugin.saveSettings();
- assert.equal(stored.syncOtherPluginData,false,'an unrelated link never inherits old consent');
+ assert.equal(stored.syncOtherPluginData,true,'new link defaults on');
  assert.equal(stored.configurationRestorePending,true);
  assert.equal((await drive.getFile(rootBefore)).trashed,undefined);
  assert.equal(await a.adapter.exists('Note.md'),true);
 });
-test('upgrade prompt preserves saved choices, dismissal leaves notes syncing, and Keep off persists',async t=>{
- const {a,b,left,right,drive}=await pair(t);
- const plugin:any=Object.create(GoogleDriveSyncPlugin.prototype);
- let persisted:any={};let prompts=0;
- Object.assign(plugin,{app:right.app,syncEngine:right,stateManager:right.stateManager,client:drive,
-  settings:{accessToken:'test',folderId:'parent',vaultRootId:right.stateManager.get(ROOT)!.driveId,vaultMode:'existing',initialPullComplete:true,lastPluginVersion:'2.1.4'},
-  manifest:{version:'2.1.4'},setupSyncEngine:()=>{right.syncOtherPluginData=plugin.settings.syncOtherPluginData===true;},
-  saveData:async(s:any)=>{persisted={...s};},clearAutomaticSyncTimers:()=>{},scheduleBackgroundSync:()=>{}});
- for(const value of [false,true]){
-  plugin.settings.syncOtherPluginData=value;
-  await plugin.offerOtherPluginDataDefault(async()=>{prompts++;return !value;});
-  assert.equal(plugin.settings.syncOtherPluginData,value);
+test('upgrading an undecided vault enables additional plugin data with durable restore protection, respecting saved choices',async()=>{
+ for(const choice of [undefined,false,true]){
+  const plugin:any=Object.create(GoogleDriveSyncPlugin.prototype);
+  const saved:any={accessToken:'test',folderId:'parent',vaultRootId:'linked',initialPullComplete:true,syncOtherPluginData:choice};
+  let persisted:any;
+  plugin.loadData=async()=>({...saved});
+  plugin.saveData=async(value:any)=>{persisted={...value};};
+  await plugin.loadSettings();
+  assert.equal(plugin.settings.syncOtherPluginData,choice!==false);
+  assert.equal(persisted.syncOtherPluginData,choice!==false);
+  assert.equal(!!plugin.settings.configurationRestorePending,choice===undefined);
  }
- assert.equal(prompts,0);
- delete plugin.settings.syncOtherPluginData;
- plugin.setupSyncEngine();
- await plugin.offerOtherPluginDataDefault(async()=>{prompts++;return undefined;});
- assert.equal(plugin.settings.syncOtherPluginData,undefined);assert.equal(right.syncOtherPluginData,false);
- await plugin.offerOtherPluginDataDefault(async()=>{prompts++;return true;});
- assert.equal(prompts,1);
- await a.adapter.write('Note.md','Normal edits still sync');await left.queueChange('Note.md',{kind:'write'});await left.sync();await right.sync();
- assert.equal(await b.adapter.read('Note.md'),'Normal edits still sync');
- plugin.otherPluginDataPrompted=false; // a fresh app launch
- await plugin.offerOtherPluginDataDefault(async()=>{prompts++;return false;});
- assert.equal(persisted.syncOtherPluginData,false);assert.equal(right.syncOtherPluginData,false);
- plugin.otherPluginDataPrompted=false;
- await plugin.offerOtherPluginDataDefault(async()=>{prompts++;return true;});
- assert.equal(prompts,2);
 });
-
-test('accepting the upgrade choice waits for active sync then restores existing plugin data before upload',async t=>{
+test('disabling additional settings trashes exact files in linked cloud only, retains local data and prevents another updated device reuploading',async t=>{
  const {a,b,left,right,drive}=await pair(t);
- const path='.obsidian/plugins/example/data.json';
- await a.adapter.mkdir('.obsidian/plugins/example');await a.adapter.write(path,'{"remoteSettings":true}');
- left.syncOtherPluginData=true;await left.queueChange(path,{kind:'write'});await left.sync();await right.sync();
- const id=left.stateManager.get(path)!.driveId,oldHead=drive.files.get(id)!.headRevisionId;
- await b.adapter.mkdir('.obsidian/plugins/example');await b.adapter.write(path,'{"mobileDefaults":true}');
- const plugin:any=Object.create(GoogleDriveSyncPlugin.prototype);
- let persisted:any={},resolveChoice:((value:boolean)=>void)|undefined,started=0;
- Object.assign(plugin,{app:right.app,syncEngine:right,stateManager:right.stateManager,client:drive,
-  settings:{accessToken:'test',folderId:'parent',vaultRootId:right.stateManager.get(ROOT)!.driveId,vaultMode:'existing',initialPullComplete:true,lastPluginVersion:'2.1.4'},
-  manifest:{version:'2.1.4'},ensureValidSession:async()=>true,activateView:async()=>{},
-  setupSyncEngine:()=>{right.syncOtherPluginData=plugin.settings.syncOtherPluginData===true;right.protectConfiguration=!!plugin.settings.configurationRestorePending;},
-  saveData:async(s:any)=>{persisted={...s};},saveSettings:async()=>{persisted={...plugin.settings};},
-  clearAutomaticSyncTimers:()=>{},scheduleBackgroundSync:()=>{},refreshStatusViews:()=>{}});
- const original=right.sync.bind(right);
- right.sync=async opts=>{started++;assert.equal(persisted.syncOtherPluginData,true);assert.equal(persisted.configurationRestorePending,true);assert.equal(right.protectConfiguration,true);await original(opts);};
- const prompt=plugin.offerOtherPluginDataDefault(()=>new Promise(resolve=>{resolveChoice=resolve;}));
- assert.equal(right.syncOtherPluginData,false);assert.equal(started,0);assert.equal(persisted.syncOtherPluginData,undefined);
- let completeOrdinary:(value:boolean)=>void=()=>{};
- const active=new Promise<boolean>(resolve=>{completeOrdinary=resolve;});
- plugin.activeSync=active.finally(()=>{plugin.activeSync=undefined;});
- resolveChoice!(true);
- await Promise.resolve();
- assert.equal(persisted.syncOtherPluginData,undefined);assert.equal(started,0);
- await original();completeOrdinary(true);await prompt;
- assert.equal(started,1);assert.equal(persisted.syncOtherPluginData,true);assert.equal(persisted.configurationRestorePending,true);
- assert.equal(await b.adapter.read(path),'{"remoteSettings":true}');
- assert.equal(drive.files.get(id)!.headRevisionId,oldHead);assert.equal(right.stats.status,'Synced');
+ left.syncOtherPluginData=true;right.syncOtherPluginData=true;
+ const extra='.obsidian/plugins/example/data.json', safe='.obsidian/plugins/homepage/data.json', other='.obsidian/plugins/example/other.json';
+ for(const [path,value] of [[extra,'extra'],[safe,'dashboard'],[other,'other']]){
+  await a.adapter.mkdir(path.slice(0,path.lastIndexOf('/')));await a.adapter.write(path,value);await left.queueChange(path,{kind:'write'});
+ }
+ await left.sync();await right.sync();
+ const id=left.stateManager.get(extra)!.driveId,safeId=left.stateManager.get(safe)!.driveId,otherId=left.stateManager.get(other)!.driveId;
+ const cloudOnlyFolder=await drive.createFolder('cloud-only',left.stateManager.get('.obsidian/plugins')!.driveId,'cloud-only');
+ const cloudOnly=drive.commit({id:'extra-cloud-only',name:'data.json',parents:[cloudOnlyFolder.id],mimeType:'application/json',modifiedTime:'2026-01-01'},encode('cloud only'));
+ const authFolder=await drive.createFolder('tether',left.stateManager.get('.obsidian/plugins')!.driveId,'local-auth');
+ const auth=drive.commit({id:'auth-never-touch',name:'data.json',parents:[authFolder.id],mimeType:'application/json',modifiedTime:'2026-01-01'},encode('AUTH'));
+ const backup=drive.commit({id:'backup-never-touch',name:'data.json.bak',parents:[left.stateManager.get('.obsidian/plugins/example')!.driveId],mimeType:'application/json',modifiedTime:'2026-01-01'},encode('BACKUP'));
+ const outside=drive.commit({id:'other-vault-data',name:'data.json',parents:['another-root'],mimeType:'application/json',modifiedTime:'2026-01-01'},encode('OUTSIDE'));
+ await b.adapter.write(extra,'new local edits');await right.queueChange(extra,{kind:'write'});
+ await left.changeOtherPluginDataPolicy(false);
+ await left.sync();await right.sync();
+ assert.equal(left.syncOtherPluginData,false);assert.equal(right.syncOtherPluginData,false);
+ assert.equal((await drive.getFile(left.stateManager.get(ROOT)!.driveId)).properties?.tetherSync,'5');
+ for(const removedId of [id,cloudOnly.id])assert.equal((await drive.getFile(removedId)).trashed,true);
+ for(const keep of [safeId,otherId,auth.id,backup.id,outside.id])assert.ok(!(await drive.getFile(keep)).trashed,keep);
+ assert.equal(await a.adapter.read(extra),'extra');assert.equal(await b.adapter.read(extra),'new local edits');
+ assert.equal(right.stateManager.pending.has(extra),false);
+ assert.equal(right.shouldScheduleLocalChange(extra),false);
+ await b.adapter.write('Note.md','normal notes still sync');await right.queueChange('Note.md',{kind:'write'});await right.sync();await left.sync();
+ assert.equal(await a.adapter.read('Note.md'),'normal notes still sync');
+ const restarted=await b.restart();restarted.syncOtherPluginData=true;await restarted.sync();
+ assert.equal(restarted.syncOtherPluginData,false);
+ assert.equal(await b.adapter.read(extra),'new local edits');
+ assert.equal((await drive.getFile(id)).trashed,true);
+});
+test('failed Drive trash is retried without deleting local settings',async t=>{
+ const {a,left,drive}=await pair(t);const path='.obsidian/plugins/extra/data.json';
+ left.syncOtherPluginData=true;await a.adapter.mkdir('.obsidian/plugins/extra');await a.adapter.write(path,'keep on disk');await left.queueChange(path,{kind:'write'});await left.sync();
+ const id=left.stateManager.get(path)!.driveId;
+ await left.changeOtherPluginDataPolicy(false);
+ const trash=drive.trashFile.bind(drive);let interrupted=true;
+ drive.trashFile=async fileId=>{if(interrupted && fileId===id){interrupted=false;throw Error('temporary network failure');}await trash(fileId);};
+ await assert.rejects(left.sync(),/temporary network failure/);
+ assert.ok(!(await drive.getFile(id)).trashed);assert.equal(await a.adapter.read(path),'keep on disk');
+ const restarted=await a.restart();restarted.syncOtherPluginData=true;await restarted.sync();
+ assert.equal(restarted.syncOtherPluginData,false);assert.equal((await drive.getFile(id)).trashed,true);assert.equal(await a.adapter.read(path),'keep on disk');
 });
